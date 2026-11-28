@@ -169,33 +169,48 @@ LEADING_TIME = re.compile(r"^\d{4}-\d\d-\d\d[ T][\d:.]+Z?:?\s*")
 LONG_NUMBER = re.compile(r"\d{5,}")
 
 
+# A job's usage ledger line (supervisor.sh logs it at job end, FUT-5837) is
+# data the daily report sums, not a message about the host: every one must
+# arrive. Two jobs of one name in different runs differ only in long numbers,
+# which the repeat key folds, and a chatty runner can spend the ordinary
+# allowance. So it is never folded and it draws on an allowance of its own.
+LEDGER = re.compile(r"^ci-runner\[\d+\]: usage \{")
+
+
 class Gate:
     """Decides which selected lines are shipped: no repeat within `window`
-    seconds of JOURNAL time (exact text for a critical line), and ordinary
-    lines only while their allowance, `hourly_bytes` per hour of journal time,
-    lasts. Journal time, not this process's clock: the first read of a boot,
-    or one after an outage, takes many minutes of lines at once."""
+    seconds of JOURNAL time (exact text for a critical or ledger line), and
+    ordinary lines only while their allowance, `hourly_bytes` per hour of
+    journal time, lasts; ledger lines likewise on `ledger_bytes` an hour.
+    Journal time, not this process's clock: the first read of a boot, or one
+    after an outage, takes many minutes of lines at once."""
 
-    def __init__(self, hourly_bytes, critical_bytes, window=300.0):
+    def __init__(self, hourly_bytes, critical_bytes, window=300.0, ledger_bytes=256 * 1024):
         self.rate = hourly_bytes / 3600.0
         self.burst = float(hourly_bytes)
         self.allowance = float(hourly_bytes)
+        self.ledger_rate = ledger_bytes / 3600.0
+        self.ledger_burst = float(ledger_bytes)
+        self.ledger_allowance = float(ledger_bytes)
+        self.ledger_capped_said = False
         self.critical_left = critical_bytes
         self.window = window
         self.last_tick = None
         self.seen = {}  # key -> (shipped_at, suppressed, the text shipped)
         self.capped_said = False
 
-    def _key(self, source, text, critical):
-        return (source, text if critical else LONG_NUMBER.sub("#", LEADING_TIME.sub("", text)))
+    def _key(self, source, text, exact):
+        return (source, text if exact else LONG_NUMBER.sub("#", LEADING_TIME.sub("", text)))
 
     def admit(self, ts_ms, source, text, critical):
         """The lines to ship for this one: none, it, or a cap notice and it."""
         now = ts_ms / 1000.0
         if self.last_tick is not None and now > self.last_tick:
             self.allowance = min(self.burst, self.allowance + (now - self.last_tick) * self.rate)
+            self.ledger_allowance = min(self.ledger_burst, self.ledger_allowance + (now - self.last_tick) * self.ledger_rate)
         self.last_tick = now if self.last_tick is None else max(self.last_tick, now)
-        key = self._key(source, text, critical)
+        ledger = not critical and bool(LEDGER.match(text))
+        key = self._key(source, text, critical or ledger)
         prev = self.seen.get(key)
         if prev and abs(now - prev[0]) < self.window:
             self.seen[key] = (prev[0], prev[1] + 1, prev[2])
@@ -209,6 +224,15 @@ class Gate:
             if self.critical_left < size:
                 return []
             self.critical_left -= size
+        elif ledger:
+            if self.ledger_allowance < size:
+                if not self.ledger_capped_said:
+                    self.ledger_capped_said = True
+                    out.append(("host-logs", "hourly usage-ledger allowance reached: usage lines are dropped until it refills", True))
+                return out
+            self.ledger_allowance -= size
+            if self.ledger_allowance > self.ledger_burst / 2:
+                self.ledger_capped_said = False
         elif self.allowance < size:
             if not self.capped_said:
                 self.capped_said = True
@@ -519,7 +543,11 @@ def main(env=os.environ):
     instance, region = ident
     endpoint = env.get("CI_RUNNER_LOGS_ENDPOINT", f"https://logs.{region}.amazonaws.com/")
     logs = Logs(endpoint, region, group, instance, meta.credentials)
-    gate = Gate(int(env.get("CI_RUNNER_LOGS_HOURLY_BYTES", 64 * 1024)), int(env.get("CI_RUNNER_LOGS_CRITICAL_BYTES", 32 * 1024)))
+    gate = Gate(
+        int(env.get("CI_RUNNER_LOGS_HOURLY_BYTES", 64 * 1024)),
+        int(env.get("CI_RUNNER_LOGS_CRITICAL_BYTES", 32 * 1024)),
+        ledger_bytes=int(env.get("CI_RUNNER_LOGS_LEDGER_BYTES", 256 * 1024)),
+    )
     shipper = Shipper(env, meta, logs, gate)
     interval = float(env.get("CI_RUNNER_LOGS_INTERVAL", "5"))
 

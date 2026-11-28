@@ -146,6 +146,48 @@ test("every mode exits 0 with no cgroup to read: a hook must never fail the job"
   }
 });
 
+// FUT-5837: the same job as one ledger line the host ships, so the daily
+// report reads every fleet job's minutes from CloudWatch instead of GitHub.
+test("report: one ledger line per job, naming the run, attempt, workflow file and event", () => {
+  const c = cgroup();
+  const env = {
+    ...c.env,
+    GITHUB_REPOSITORY: "12-apps/future-pay",
+    GITHUB_RUN_ID: "45807472782",
+    GITHUB_RUN_ATTEMPT: "2",
+    GITHUB_WORKFLOW_REF: "12-apps/future-pay/.github/workflows/ci.yml@refs/heads/feat/fut-4382-a-branch-name-long-enough-to-look-like-a-token-to-a-scrubber",
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+    GITHUB_JOB: "unit-tests",
+  };
+  const run = (mode) => spawnSync("bash", [SCRIPT, mode], { env, encoding: "utf8" });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(run("start").status, 0);
+    const r = run("report");
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /"run":/, "the job log keeps its one usage line, unchanged");
+  }
+  const lines = readFileSync(path.join(c.dir, "ledger"), "utf8").trim().split("\n");
+  assert.equal(lines.length, 2, "one line per job, appended");
+  const l = JSON.parse(lines[0]);
+  assert.deepEqual(
+    { repo: l.repo, run: l.run, attempt: l.attempt, wf: l.wf, event: l.event, job: l.job, runner: l.runner },
+    { repo: "12-apps/future-pay", run: 45807472782, attempt: 2, wf: "ci.yml", event: "workflow_dispatch", job: "unit-tests", runner: "us-east-2a-ip-10-0-1-5-2" },
+  );
+  assert.ok(l.startMs > 1_700_000_000_000 && l.wallMs >= 0, JSON.stringify(l));
+  assert.ok(lines[0].length < 400, "short enough for host-logs.py's line limit");
+});
+
+test("report: a name with quotes or spaces cannot break the ledger's JSON", () => {
+  const c = cgroup();
+  const env = { ...c.env, GITHUB_REPOSITORY: 'acme/app"}, {"x', GITHUB_JOB: "a job; rm -rf", GITHUB_RUN_ID: "not-a-number" };
+  spawnSync("bash", [SCRIPT, "start"], { env });
+  assert.equal(spawnSync("bash", [SCRIPT, "report"], { env }).status, 0);
+  const l = JSON.parse(readFileSync(path.join(c.dir, "ledger"), "utf8"));
+  assert.equal(l.repo, "acme/appx");
+  assert.equal(l.job, "ajobrm-rf");
+  assert.equal(l.run, 0);
+});
+
 test("report without a start prints no usage line, and still exits 0", () => {
   const c = cgroup();
   const r = c.run("report");

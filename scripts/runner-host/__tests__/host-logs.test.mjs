@@ -315,6 +315,44 @@ test("ordinary lines stop at the hourly allowance; kernel, shutdown and _diag li
   }
 });
 
+// FUT-5837: a job's usage ledger line is data the daily report sums. Every one
+// must arrive: two jobs of one name in different runs differ only in long
+// numbers (run id, start), which the repeat key folds, and a chatty runner can
+// spend the ordinary allowance before the job ends.
+test("every usage ledger line is shipped: never folded as a repeat, never cut by the ordinary allowance", async () => {
+  const ledger = (i) =>
+    `ci-runner[1]: usage {"v":1,"repo":"acme/app","run":${45807470000 + i},"attempt":1,"wf":"ci.yml","event":"pull_request","job":"lint","runner":"host-1-1764150000","startMs":${1764150000000 + i * 60000},"wallMs":61000}`;
+  const h = host([
+    ...Array.from({ length: 40 }, (_, i) => runner(1, `Running job: distinct job ${String.fromCharCode(65 + (i % 26))}${String.fromCharCode(65 + Math.floor(i / 26))}`, i)),
+    ...Array.from({ length: 12 }, (_, i) => unitLine("ci-runner@1.service", ledger(i), 41 + i)),
+  ]);
+  const aws = await fakeAws();
+  try {
+    await ship(h, aws, { env: { CI_RUNNER_LOGS_HOURLY_BYTES: "600" }, until: (c) => shipped(c).filter((m) => m.includes("]: usage {")).length >= 12 });
+    const all = shipped(aws.calls);
+    const usage = all.filter((m) => m.includes("]: usage {"));
+    assert.equal(usage.length, 12, "all twelve, though they differ only in long numbers and the ordinary allowance is spent");
+    assert.ok(usage.every((m, i) => m === `ci-runner@1: ${ledger(i)}`), "shipped whole, nothing scrubbed out of them");
+    assert.ok(all.filter((m) => m.startsWith("ci-runner-1: Running job")).length < 10, "while the ordinary lines are still cut");
+  } finally {
+    await aws.close();
+  }
+});
+
+test("usage ledger lines have an allowance of their own, and say once when it runs out", async () => {
+  const h = host(Array.from({ length: 30 }, (_, i) => unitLine("ci-runner@1.service", `ci-runner[1]: usage {"v":1,"run":${45807470000 + i},"job":"lint","wallMs":61000}`, i)));
+  const aws = await fakeAws();
+  try {
+    await ship(h, aws, { env: { CI_RUNNER_LOGS_LEDGER_BYTES: "1000" }, until: (c) => shipped(c).some((m) => m.includes("usage-ledger allowance reached")) });
+    const all = shipped(aws.calls);
+    const usage = all.filter((m) => m.includes("]: usage {"));
+    assert.ok(usage.length > 0 && usage.length < 30, `cut at its own allowance (${usage.length} shipped)`);
+    assert.equal(all.filter((m) => m.includes("usage-ledger allowance reached")).length, 1);
+  } finally {
+    await aws.close();
+  }
+});
+
 test("a spot interruption notice is shipped once, as soon as the metadata shows it", async () => {
   const notice = '{"action":"terminate","time":"2026-11-25T10:02:00Z"}';
   const h = host([unitLine("ci-runner@1.service", "ci-runner[1]: running job 'Lint' as host-1-1", 0)]);
