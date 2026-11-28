@@ -257,6 +257,11 @@ export async function verifyLedgerDays({ listDay, jobsOf, days, rows, label, che
     e.jobs += r.jobs;
     byRun.set(r.run, e);
   }
+  // The rows hold the covered days only, so GitHub's side is cut the same
+  // way: a run created late on a day runs jobs after midnight, and when the
+  // next day is not covered (it is never, after the window's last day) those
+  // jobs are in neither side's count.
+  const covered = new Set(days);
   for (const day of days) {
     const t = Date.parse(`${day}T00:00:00Z`);
     const runs = (await listDay(new Date(t).toISOString(), new Date(t + DAY).toISOString())).filter((x) => x.conclusion !== "skipped" && !needsGitHub(x));
@@ -265,7 +270,7 @@ export async function verifyLedgerDays({ listDay, jobsOf, days, rows, label, che
     let fleetRuns = 0;
     let miss = null;
     for (const run of picked) {
-      const jobs = (await jobsOf(run)).filter((j) => onFleet(j, label) && j.started_at && j.completed_at);
+      const jobs = (await jobsOf(run)).filter((j) => onFleet(j, label) && j.started_at && j.completed_at && covered.has(j.started_at.slice(0, 10)));
       const ms = jobs.reduce((a, j) => a + Math.max(0, Date.parse(j.completed_at) - Date.parse(j.started_at)), 0);
       if (!ms) continue;
       fleetRuns++;
@@ -1049,14 +1054,28 @@ async function mergesByDay(repo, days, until) {
   }
 }
 
+/**
+ * The aws CLI for the ledger's calls, its error kept: the reason a day was
+ * sampled is the report's to print ("not authorized to perform:
+ * logs:StartQuery"), so it must not be lost to stderr behind "Command failed".
+ */
+function awsLogs(args) {
+  try {
+    return JSON.parse(execFileSync("aws", [...args, "--output", "json"], { encoding: "utf-8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "pipe"] }));
+  } catch (e) {
+    const said = String(e.stderr ?? "").split("\n").map((l) => l.trim()).filter(Boolean).pop();
+    throw new Error(said ? said.replace(/^aws: \[ERROR\]: /, "") : String(e.message).split("\n")[0]);
+  }
+}
+
 /** Sleeps `ms` without leaving the synchronous aws CLI calls around it. */
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /** One Logs Insights query, waited for: its result rows, or a thrown error naming why. */
 function insights({ region, group, query, from, to }) {
-  const { queryId } = aws(["logs", "start-query", "--region", region, "--log-group-name", group, "--start-time", String(Math.floor(from / 1000)), "--end-time", String(Math.floor(to / 1000)), "--query-string", query]);
+  const { queryId } = awsLogs(["logs", "start-query", "--region", region, "--log-group-name", group, "--start-time", String(Math.floor(from / 1000)), "--end-time", String(Math.floor(to / 1000)), "--query-string", query]);
   for (let i = 0; i < 120; i++) {
-    const r = aws(["logs", "get-query-results", "--region", region, "--query-id", queryId]);
+    const r = awsLogs(["logs", "get-query-results", "--region", region, "--query-id", queryId]);
     if (r.status === "Complete") {
       // Insights returns at most 10,000 rows: a full page is a cut, never a total.
       if ((r.results ?? []).length >= 10_000) throw new Error(`${region}: the query returned 10,000 rows, its limit`);
@@ -1078,7 +1097,7 @@ function ledgerCoverage({ regions, group, repo, days, now = Date.now() }) {
     const retentions = [];
     let firstLineMs = Infinity;
     for (const region of regions) {
-      const g = aws(["logs", "describe-log-groups", "--region", region, "--log-group-name-prefix", group]).logGroups?.find((x) => x.logGroupName === group);
+      const g = awsLogs(["logs", "describe-log-groups", "--region", region, "--log-group-name-prefix", group]).logGroups?.find((x) => x.logGroupName === group);
       if (!g) throw new Error(`${region}: no log group ${group}`);
       retentions.push(g.retentionInDays ?? Infinity);
       const query = `${ledgerQuery(repo).split("\n").slice(0, 5).join("\n")}\n| stats min(@timestamp) as first`;

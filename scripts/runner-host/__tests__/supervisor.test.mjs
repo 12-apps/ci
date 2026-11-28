@@ -552,6 +552,12 @@ test("no ledger, a broken line or a runner that never got a job: nothing is logg
     const broken = runOnce({}, { runPolls: 2, logs: done, usage });
     assert.doesNotMatch(broken.stderr, /\]: usage /, "only a whole ledger line, short enough to ship, and only the last one");
   }
-  const idle = runOnce({}, { runPolls: 2, logs: "", usage: `${LEDGER}\n` });
-  assert.equal(idle.calls.filter((c) => c.bin === "docker" && c.argv[0] === "cp").length, 0, "no job, nothing to copy");
+  const idle = runOnce({}, { runPolls: 2, logs: "" });
+  assert.doesNotMatch(idle.stderr, /\]: usage /, "a runner that ran no job has no ledger, and nothing is logged");
+});
+
+test("a job too short for the poll to see still has its ledger line logged", () => {
+  // The container came and went between two polls: no "Running job:" was read.
+  const { stderr } = runOnce({}, { runPolls: 0, logs: "", usage: `${LEDGER}\n` });
+  assert.ok(stderr.includes(`usage ${LEDGER}`), stderr);
 });

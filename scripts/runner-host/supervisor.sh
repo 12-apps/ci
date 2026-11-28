@@ -367,7 +367,9 @@ watch_job() {
     sleep "$poll"
   done
   result=$(docker logs "$container" 2>&1 | grep -o 'completed with result: [A-Za-z]*' | tail -n1 | awk '{print $4}' || true)
-  [[ -n "$job" ]] && usage_out
+  # Whether or not the poll saw "Running job:": a job shorter than the poll
+  # (the light pool's are ~20 s) is still a job, and its line is the ledger.
+  usage_out
   if [[ -n "$job" && "$result" != "Succeeded" ]]; then
     fail "job '${job}' ended with result: ${result:-unknown}"
     # A Failed or Canceled job ended normally; one with no result did not.

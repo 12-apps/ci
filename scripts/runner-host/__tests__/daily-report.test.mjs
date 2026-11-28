@@ -392,6 +392,13 @@ test("verifyLedgerDays trusts a day only when GitHub's sample of its runs agrees
   const whole = await verifyLedgerDays({ listDay, jobsOf: sevenJobs, days: [day], rows: runs.map((r) => ({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: 70 * 60000, jobs: 7 })), label: "future-pay-ci" });
   assert.deepEqual([...whole.ok], [day]);
 
+  // Round 3's case: the day's latest run runs a job after midnight, on a day
+  // the ledger does not cover (always, after the window's last day). Neither
+  // side counts it, so a correct day is not refused.
+  const pastMidnight = async () => [job("unit", `${day}T23:58:00Z`, 10), job("e2e", "2026-12-04T00:05:00Z", 10)];
+  const late = await verifyLedgerDays({ listDay, jobsOf: pastMidnight, days: [day], rows: runs.map((r) => ({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: 10 * 60000, jobs: 1 })), label: "future-pay-ci" });
+  assert.deepEqual([...late.ok], [day], late.why.join(";"));
+
   // A failed or re-run run is never checked (GitHub reads it whole anyway).
   const read = [];
   await verifyLedgerDays({
