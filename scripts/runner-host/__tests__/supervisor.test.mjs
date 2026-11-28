@@ -30,7 +30,7 @@ const INSTALL_TOKEN = "ghs_INSTALLATION_TOKEN_VALUE";
  * docker: `inspect ...Running` answers true for `runPolls` calls, then false;
  * `logs` prints `logs`. That is how a job's life is simulated.
  */
-function stubs({ jitFails = false, runPolls = 0, logs = "", staleImage = false, busy = false, drain = false, state = null, daemonDownPolls = 0, diag = null } = {}) {
+function stubs({ jitFails = false, runPolls = 0, logs = "", staleImage = false, busy = false, drain = false, state = null, daemonDownPolls = 0, diag = null, usage = null } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "supervisor-"));
   const log = path.join(dir, "calls.jsonl");
   const record = (bin) => `#!/usr/bin/env bash
@@ -84,8 +84,12 @@ case "$1" in
       if (( n < ${runPolls} )); then echo true; else echo false; fi
     else echo 4242; fi ;;
   logs) cat "${path.join(dir, "logs.txt")}" ;;
-  # diag: \`docker cp <container>:<dir> -\` streams a tar of the runner's _diag.
-  cp) [[ -f "${dir}/diag.tar" ]] || exit 1; cat "${dir}/diag.tar" ;;
+  # \`docker cp <container>:<path> -\` streams a tar: the runner's _diag, or
+  # the job's usage ledger (FUT-5837).
+  cp) case "$2" in
+        *:/run/ci-runner-usage/ledger) [[ -f "${dir}/usage.tar" ]] || exit 1; cat "${dir}/usage.tar" ;;
+        *) [[ -f "${dir}/diag.tar" ]] || exit 1; cat "${dir}/diag.tar" ;;
+      esac ;;
   info) [[ -e "${downFlag}" ]] && exit 1 ;;
   run) echo cid ;;
 esac
@@ -99,6 +103,12 @@ exit 0
     mkdirSync(src, { recursive: true });
     for (const [name, body] of Object.entries(diag)) writeFileSync(path.join(src, name), body);
     execFileSync("tar", ["-cf", path.join(dir, "diag.tar"), "-C", path.dirname(src), "_diag"]);
+  }
+  if (usage !== null) {
+    const src = path.join(dir, "usage-src");
+    mkdirSync(src, { recursive: true });
+    writeFileSync(path.join(src, "ledger"), usage);
+    execFileSync("tar", ["-cf", path.join(dir, "usage.tar"), "-C", src, "ledger"]);
   }
   if (drain) {
     // install.sh touches it AFTER the slot started: an mtime in the future
@@ -497,7 +507,7 @@ test("a job that ends without a result logs the tail of the runner's _diag befor
   assert.match(stderr, /step 11$/m);
   assert.ok(!stderr.includes(TOKEN_SHAPED), "a token in the _diag never reaches the journal");
   assert.match(stderr, /diag Worker_20261125-100005-utc\.log: .*token <redacted> System/);
-  const cp = calls.findIndex((c) => c.bin === "docker" && c.argv[0] === "cp");
+  const cp = calls.findIndex((c) => c.bin === "docker" && c.argv[0] === "cp" && c.argv[1].endsWith("/_diag"));
   const rm = calls.findIndex((c, i) => i > cp && c.bin === "docker" && c.argv[0] === "rm");
   assert.ok(cp !== -1, "the _diag was read");
   assert.equal(calls[cp].argv[1], "ci-runner-1:/home/runner/actions-runner/_diag");
@@ -507,7 +517,31 @@ test("a job that ends without a result logs the tail of the runner's _diag befor
 test("a job that ends with a result, even a failed one, reads no _diag", () => {
   for (const result of ["Succeeded", "Failed", "Canceled"]) {
     const { calls, stderr } = runOnce({}, { runPolls: 2, logs: `Running job: lint\nJob lint completed with result: ${result}\n`, diag: { "Runner_1.log": "x\n" } });
-    assert.equal(calls.filter((c) => c.bin === "docker" && c.argv[0] === "cp").length, 0, result);
+    // The usage ledger is copied for every job (next tests); the _diag never is here.
+    assert.equal(calls.filter((c) => c.bin === "docker" && c.argv[0] === "cp" && c.argv[1].endsWith("/_diag")).length, 0, result);
     assert.doesNotMatch(stderr, /diag /, result);
   }
+});
+
+// FUT-5837: each job's ledger line reaches the journal, where host-logs.py
+// ships it, so the daily report reads every fleet job from CloudWatch.
+const LEDGER = '{"v":1,"repo":"acme/app","run":45807472782,"attempt":1,"wf":"ci.yml","event":"pull_request","job":"lint","runner":"host-1-1","startMs":1764150000000,"wallMs":61000}';
+test("every job's usage ledger line is logged before the container goes, whatever its result", () => {
+  for (const result of ["Succeeded", "Failed", "Canceled", ""]) {
+    const logs = `Running job: lint\n${result ? `Job lint completed with result: ${result}\n` : ""}`;
+    const { calls, stderr } = runOnce({}, { runPolls: 2, logs, usage: `${LEDGER}\n` });
+    assert.ok(stderr.includes(`ci-runner[1]: usage ${LEDGER}`), `${result || "no result"}:\n${stderr}`);
+    const cp = calls.findIndex((c) => c.bin === "docker" && c.argv[0] === "cp" && c.argv[1] === "ci-runner-1:/run/ci-runner-usage/ledger");
+    const rm = calls.findIndex((c, i) => i > cp && c.bin === "docker" && c.argv[0] === "rm");
+    assert.ok(cp !== -1 && rm > cp, "read before the container is removed");
+  }
+});
+
+test("no ledger, a broken line or a runner that never got a job: nothing is logged and the slot carries on", () => {
+  const none = runOnce({}, { runPolls: 2, logs: "Running job: lint\nJob lint completed with result: Succeeded\n" });
+  assert.doesNotMatch(none.stderr, /usage /);
+  const broken = runOnce({}, { runPolls: 2, logs: "Running job: lint\nJob lint completed with result: Succeeded\n", usage: `not json\n{"v":1,"x":"${"a".repeat(700)}"}\n` });
+  assert.doesNotMatch(broken.stderr, /\]: usage /, "only a whole, short ledger line is logged");
+  const idle = runOnce({}, { runPolls: 2, logs: "", usage: `${LEDGER}\n` });
+  assert.equal(idle.calls.filter((c) => c.bin === "docker" && c.argv[0] === "cp").length, 0, "no job, nothing to copy");
 });

@@ -164,7 +164,29 @@ report() {
   printf '"diskIos":%d,"diskMiB":%d,"peakIops":%d,"peakDiskMiBps":%d,' \
     $(( ios1 - ios0 )) $(( (bytes1 - bytes0) / 1048576 )) "$iops_max" "$mbps_max"
   printf '"netRxMiB":%d,"netTxMiB":%d}\n' $(( (${rx1:-0} - ${rx0:-0}) / 1048576 )) $(( (${tx1:-0} - ${tx0:-0}) / 1048576 ))
+  ledger "$t0" "$wall_ms"
 }
+
+# The same job as one compact line in "$dir/ledger": which run, attempt,
+# workflow and event it served, when it started and how long it ran.
+# supervisor.sh copies the file out once the container exits and logs it, and
+# host-logs.py ships it, so the daily report reads every fleet job's minutes
+# from CloudWatch in one query instead of one GitHub call per run (FUT-5837).
+# The runner gives a job hook the job's GITHUB_* variables. The workflow is its
+# file name alone: a ref (refs/heads/<long branch>) can look like a token to
+# host-logs.py's scrubber, and the report needs only the file.
+ledger() {
+  local wf="${GITHUB_WORKFLOW_REF:-}"
+  wf="${wf%%@*}"
+  wf="${wf##*/}"
+  printf '{"v":1,"repo":"%s","run":%d,"attempt":%d,"wf":"%s","event":"%s","job":"%s","runner":"%s","startMs":%d,"wallMs":%d}\n' \
+    "$(safe "${GITHUB_REPOSITORY:-}")" "$(num "${GITHUB_RUN_ID:-}")" "$(num "${GITHUB_RUN_ATTEMPT:-}")" \
+    "$(safe "$wf")" "$(safe "${GITHUB_EVENT_NAME:-}")" "$(safe "${GITHUB_JOB:-}")" "$(safe "${RUNNER_NAME:-}")" \
+    "$(num "$1")" "$(num "$2")" >> "$dir/ledger" 2>/dev/null
+  return 0
+}
+# A value fit for a JSON string: only the characters names are made of.
+safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9_./-' | cut -c1-100; }
 
 case "${1:-$(basename "$0")}" in
   sample) sample ;;

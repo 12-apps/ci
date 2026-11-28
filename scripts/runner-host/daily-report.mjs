@@ -9,14 +9,21 @@
 //     [--template ci-runner-fleet-future-pay-ci] [--label future-pay-ci] \
 //     [--workflow ci.yml] [--budget 100] [--baseline 0.69] [--out dir] [--pdf]
 //     [--suite-gate full-suite.yml] [--deploys cd.yml,qa-cd.yml] [--deploy-tail post-cd.yml]
-//     [--action-sample 20|all] [--no-actions] [--aws-only | --aws-from aws.json]
+//     [--action-sample 20|all] [--no-actions] [--no-ledger] [--log-group /ci-runner/hosts]
+//     [--aws-only | --aws-from aws.json]
 //
 // The cost per action (merge, full suite, deploy; see "cost per action" below)
-// lists every run of the window and reads the jobs of every suite and deploy
-// run and of --action-sample runs per other workflow a day (runsWithJobs):
-// about 500 calls a day on future-pay, on top of the usage half. `all` reads
-// every run (~1,500 a day). --no-actions skips it and the report falls back
-// to one cost per merge.
+// lists every run of the window. On a day the usage ledger covers (see "the
+// usage ledger"), the minutes of the runs that succeeded on their first attempt
+// come from one Logs Insights query per region over --log-group, and only the
+// failed, cancelled and re-run runs are read from GitHub. That needs
+// logs:DescribeLogGroups, logs:StartQuery and logs:GetQueryResults on the
+// group, and a retention that reaches the window's first day. On any other day
+// it reads every suite and deploy run and --action-sample runs per other
+// workflow a day (runsWithJobs): about 500 calls a day on future-pay, on top
+// of the usage half; `all` reads every run (~1,500 a day). --no-ledger skips
+// the ledger; --no-actions skips the split, and the report falls back to one
+// cost per merge.
 //
 // Writes report.json and report.html into --out (and report.pdf with --pdf,
 // through a headless Chromium: CHROME_PATH, else Playwright's, else
@@ -162,6 +169,92 @@ export function actionsByDay(runs, { label, ...opts }) {
     }
   }
   return { minutes, counts };
+}
+
+// ── the usage ledger (FUT-5837) ──────────────────────────────────────────────
+//
+// Every fleet job writes one ledger line at its end (job-usage.sh), the host
+// logs it (supervisor.sh) and ships it to CloudWatch Logs (host-logs.py):
+//   ci-runner[N]: usage {"v":1,"repo":…,"run":…,"attempt":…,"wf":"ci.yml","event":…,"job":…,"runner":…,"startMs":…,"wallMs":…}
+// So the minutes of a day's runs come from one Logs Insights query per region
+// instead of one GitHub call per run. Not every job reaches its completed hook:
+// one killed at its cap, or on a host that died, writes nothing. Those runs
+// end failed, cancelled or re-run, so a run that did not succeed on its first
+// attempt is read from GitHub as before, and its ledger lines are dropped so no
+// job counts twice.
+
+/** A run the ledger cannot vouch for: it did not succeed on its first attempt. */
+export const needsGitHub = (run) => run.conclusion !== "success" || Number(run.run_attempt ?? 1) > 1;
+
+/** The Logs Insights query for one repository's ledger minutes, per run, attempt, workflow, event and start day. */
+export function ledgerQuery(repo) {
+  const safe = String(repo).replace(/[^A-Za-z0-9_./-]/g, "");
+  return [
+    "fields @message",
+    String.raw`| filter @message like /\]: usage \{"v":1,/`,
+    String.raw`| parse @message /"repo":"(?<repo>[^"]*)","run":(?<run>\d+),"attempt":(?<attempt>\d+),"wf":"(?<wf>[^"]*)","event":"(?<event>[^"]*)"/`,
+    String.raw`| parse @message /"startMs":(?<startMs>\d+),"wallMs":(?<wallMs>\d+)/`,
+    `| filter repo = "${safe}"`,
+    "| stats sum(wallMs) as ms, count(*) as jobs by run, attempt, wf, event, datefloor(fromMillis(startMs), 1d) as day",
+  ].join("\n");
+}
+
+/** get-query-results rows (arrays of {field, value}) as {run, attempt, wf, event, day, ms, jobs}. */
+export function ledgerRows(results) {
+  return (results ?? []).map((row) => {
+    const f = Object.fromEntries(row.map((c) => [c.field, c.value]));
+    return { run: Number(f.run), attempt: Number(f.attempt), wf: f.wf ?? "", event: f.event ?? "", day: String(f.day ?? "").slice(0, 10), ms: Number(f.ms), jobs: Number(f.jobs) };
+  });
+}
+
+/**
+ * The days the ledger covers whole: every region's log group still holds the
+ * day (its retention reaches back past the day's start, with a day to spare
+ * for this run's own length), and the ledger had begun before the day (hosts
+ * launched before the image that writes it keep running for a while, so the
+ * day the first line appears is partial and is not covered).
+ */
+export function coveredDays({ days, now, retentions, firstLineMs }) {
+  if (!Number.isFinite(firstLineMs)) return new Set();
+  const firstWhole = Date.parse(`${new Date(firstLineMs).toISOString().slice(0, 10)}T00:00:00Z`) + DAY;
+  const kept = retentions.map((r) => (Number.isFinite(r) ? now - (r - 1) * DAY : -Infinity));
+  const oldest = Math.max(...kept);
+  return new Set(days.filter((d) => {
+    const start = Date.parse(`${d}T00:00:00Z`);
+    return start >= firstWhole && start >= oldest;
+  }));
+}
+
+/**
+ * Fleet minutes per day and action from ledger rows, leaving out every run
+ * in `skip` (read from GitHub instead) and every day not in `days`.
+ */
+export function ledgerMinutes(rows, { skip = new Set(), days, ...opts }) {
+  const want = new Set(days);
+  const minutes = {};
+  for (const r of rows) {
+    if (skip.has(r.run) || !want.has(r.day) || !(r.ms > 0)) continue;
+    const action = actionOf({ path: r.wf, event: r.event }, opts);
+    (minutes[r.day] ??= {})[action] = (minutes[r.day][action] ?? 0) + r.ms / 60000;
+  }
+  return minutes;
+}
+
+/**
+ * The runs whose ledger lines must not be counted, because their minutes
+ * already come from GitHub: those read whole (needsGitHub), and every run
+ * created on a day the ledger does not cover, which was sampled there (a job
+ * it ran past midnight into a covered day is in its sample's estimate).
+ */
+export function ledgerSkip(runs, ledgerDays) {
+  return new Set(runs.filter(({ run }) => needsGitHub(run) || !ledgerDays.has(String(run.created_at).slice(0, 10))).map(({ run }) => Number(run.id)));
+}
+
+/** Two `minutes[day][action]` maps added together. */
+export function addMinutes(a, b) {
+  const out = structuredClone(a);
+  for (const [d, byAction] of Object.entries(b)) for (const [k, m] of Object.entries(byAction)) (out[d] ??= {})[k] = (out[d][k] ?? 0) + m;
+  return out;
 }
 
 /**
@@ -580,6 +673,24 @@ function utilizationBars(days) {
   return `<svg viewBox="0 0 ${width} ${rows.length * rowH + 6}" class="chart" role="img">${body}</svg>`;
 }
 
+/**
+ * Where each day's split came from, in one sentence: the usage ledger (every
+ * fleet job, exact), or a sample per workflow (an estimate), and why the
+ * ledger did not cover a day.
+ */
+export function actionSourceNote(days, r) {
+  const ledger = days.filter((d) => d.actionsSource === "ledger").map((d) => dm(d.day));
+  const sampled = days.filter((d) => d.actionsSource !== "ledger").map((d) => dm(d.day));
+  const sample =
+    r.actionSample === "all" || r.actionSample === undefined
+      ? "todas as execuções lidas pelo GitHub"
+      : `suítes e deploys lidos inteiros pelo GitHub; merge e outros estimados por uma amostra de ${esc(r.actionSample)} execuções por workflow por dia, então a divisão é aproximada`;
+  const parts = [];
+  if (ledger.length) parts.push(`${ledger.join(", ")}: do registro de uso de cada job da frota, exato; as execuções que não passaram de primeira, lidas pelo GitHub.`);
+  if (sampled.length) parts.push(`${ledger.length ? sampled.join(", ") : "Todos os dias"}: ${sample}${r.ledgerWhy ? ` (registro de uso: ${esc(r.ledgerWhy)})` : ""}.`);
+  return parts.join(" ");
+}
+
 /** The report as printable pages: summary first, detail after. Pure. */
 export function renderHtml(r) {
   const days = r.days;
@@ -709,9 +820,7 @@ ${
 <p class="note">Gasto = conta AWS menos impostos, Route 53 e ${usd(r.baseline)}/dia que a conta custa sem CI. Merges = PRs mesclados no dia (UTC). Pushes = execuções do ${esc(r.workflow)} disparadas por PR.${
   hasActions
     ? ` O gasto do dia é dividido entre as ações pelos minutos de job na frota: merge = execuções de PR e o push em main; suíte = suíte completa em main (a diária, as iniciadas à mão e os re-runs); deploy = deploy de produção ou QA e o smoke depois dele; outros = manutenção agendada, que não entra em nenhuma média. ${
-        r.actionSample === "all" || r.actionSample === undefined
-          ? "Todas as execuções foram lidas."
-          : `Suítes e deploys: todas as execuções lidas. Merge e outros: estimados por uma amostra de ${esc(r.actionSample)} execuções por workflow por dia, então a divisão é aproximada.`
+        actionSourceNote(days, r)
       } Por push = gasto do dia inteiro por push.`
     : ""
 }${estimated.length ? " * provisório." : ""}</p>
@@ -875,6 +984,63 @@ async function mergesByDay(repo, days, until) {
   }
 }
 
+/** Sleeps `ms` without leaving the synchronous aws CLI calls around it. */
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** One Logs Insights query, waited for: its result rows, or a thrown error naming why. */
+function insights({ region, group, query, from, to }) {
+  const { queryId } = aws(["logs", "start-query", "--region", region, "--log-group-name", group, "--start-time", String(Math.floor(from / 1000)), "--end-time", String(Math.floor(to / 1000)), "--query-string", query]);
+  for (let i = 0; i < 120; i++) {
+    const r = aws(["logs", "get-query-results", "--region", region, "--query-id", queryId]);
+    if (r.status === "Complete") {
+      // Insights returns at most 10,000 rows: a full page is a cut, never a total.
+      if ((r.results ?? []).length >= 10_000) throw new Error(`${region}: the query returned 10,000 rows, its limit`);
+      return r.results ?? [];
+    }
+    if (["Failed", "Cancelled", "Timeout", "Unknown"].includes(r.status)) throw new Error(`${region}: query ${r.status}`);
+    sleepSync(1000);
+  }
+  throw new Error(`${region}: query still running after two minutes`);
+}
+
+/**
+ * The window's days the usage ledger covers whole, or none with the reason:
+ * every region's retention, and the first ledger line in the last 30 days.
+ * Any AWS refusal (no logs:StartQuery, no group) means none, never a guess.
+ */
+function ledgerCoverage({ regions, group, repo, days, now = Date.now() }) {
+  try {
+    const retentions = [];
+    let firstLineMs = Infinity;
+    for (const region of regions) {
+      const g = aws(["logs", "describe-log-groups", "--region", region, "--log-group-name-prefix", group]).logGroups?.find((x) => x.logGroupName === group);
+      if (!g) throw new Error(`${region}: no log group ${group}`);
+      retentions.push(g.retentionInDays ?? Infinity);
+      const query = `${ledgerQuery(repo).split("\n").slice(0, 5).join("\n")}\n| stats min(@timestamp) as first`;
+      const [row] = insights({ region, group, query, from: now - 30 * DAY, to: now });
+      const first = Date.parse(`${(row?.find((c) => c.field === "first")?.value ?? "").replace(" ", "T")}Z`);
+      if (Number.isFinite(first)) firstLineMs = Math.min(firstLineMs, first);
+    }
+    const covered = coveredDays({ days, now, retentions, firstLineMs });
+    const why = !Number.isFinite(firstLineMs)
+      ? "no ledger line yet: the hosts' image predates it"
+      : covered.size < days.length
+        ? `ledger from ${new Date(firstLineMs).toISOString().slice(0, 10)}, retention ${Math.min(...retentions)} days`
+        : "";
+    return { days: covered, why };
+  } catch (e) {
+    return { days: new Set(), why: String(e.message).split("\n")[0].slice(0, 200) };
+  }
+}
+
+/** One region's ledger rows for the jobs that started on `day`. */
+function ledgerQueryDay({ region, group, repo, day }) {
+  const from = Date.parse(`${day}T00:00:00Z`);
+  // A job's line is logged when it ends, so a job started late on the day is
+  // looked for until noon the next day; the row's own day keeps it on `day`.
+  return ledgerRows(insights({ region, group, query: ledgerQuery(repo), from, to: from + DAY + 12 * HOUR })).filter((r) => r.day === day);
+}
+
 /**
  * Every workflow run created in [from, to) (ISO instants). The runs list
  * answers at most 1,000 runs for one filter, so a range that holds more is
@@ -912,8 +1078,12 @@ async function listRuns(repo, from, to) {
  *   merges' and the upkeep's minutes are an estimate.
  * Unread runs are kept with no jobs and weight 0, so a suite or rollout among
  * them would still be counted. `sample: Infinity` reads every run.
+ *
+ * On a day in `ledgerDays` (FUT-5837) nothing is sampled: the runs the ledger
+ * cannot vouch for (needsGitHub) are read whole, and every other run is kept
+ * unread, its minutes coming from the ledger.
  */
-export async function runsWithJobs({ listDay, jobsOf, days, until, sample = 20, spare = async () => {}, ...opts }) {
+export async function runsWithJobs({ listDay, jobsOf, days, until, sample = 20, spare = async () => {}, ledgerDays = new Set(), ...opts }) {
   const from = Date.parse(`${days[0]}T00:00:00Z`) - DAY;
   const out = [];
   for (let t = from; t < Date.parse(`${until}T00:00:00Z`); t += DAY) {
@@ -923,7 +1093,10 @@ export async function runsWithJobs({ listDay, jobsOf, days, until, sample = 20, 
     const toRead = [];
     const byWorkflow = new Map();
     for (const run of runs) {
-      if (["suite", "deploy"].includes(actionOf(run, opts))) toRead.push({ run, weight: 1 });
+      if (ledgerDays.has(day)) {
+        if (needsGitHub(run)) toRead.push({ run, weight: 1 });
+        else out.push({ run, jobs: [], weight: 0 });
+      } else if (["suite", "deploy"].includes(actionOf(run, opts))) toRead.push({ run, weight: 1 });
       else byWorkflow.set(run.workflow_id, [...(byWorkflow.get(run.workflow_id) ?? []), run]);
     }
     for (const rs of byWorkflow.values()) {
@@ -931,7 +1104,11 @@ export async function runsWithJobs({ listDay, jobsOf, days, until, sample = 20, 
       const picked = new Set(Array.from({ length: n }, (_, i) => Math.floor((i * rs.length) / n)));
       rs.forEach((run, i) => (picked.has(i) ? toRead.push({ run, weight: rs.length / n }) : out.push({ run, jobs: [], weight: 0 })));
     }
-    console.error(`${day}: ${runs.length} runs in ${byWorkflow.size} workflows; reading the jobs of ${toRead.length}`);
+    console.error(
+      ledgerDays.has(day)
+        ? `${day}: ${runs.length} runs, from the usage ledger; reading the jobs of the ${toRead.length} that did not succeed on their first attempt`
+        : `${day}: ${runs.length} runs in ${byWorkflow.size} workflows; reading the jobs of ${toRead.length}`,
+    );
     for (let i = 0; i < toRead.length; i += 300) {
       if (i) await spare();
       out.push(...(await pool(toRead.slice(i, i + 300), 4, async ({ run, weight }) => ({ run, weight, jobs: await jobsOf(run) }))));
@@ -1085,7 +1262,28 @@ async function main() {
   const actionSample = args["action-sample"] === "all" ? Infinity : Number(args["action-sample"] ?? 20);
   let byAction = null;
   if (!args["no-actions"]) {
-    console.error("cost per action: every run's jobs…");
+    const regions = (args.regions ?? "us-east-1,us-east-2,eu-north-1").split(",");
+    const group = args["log-group"] ?? "/ci-runner/hosts";
+    let ledger = { days: new Set(), why: "--no-ledger" };
+    if (!args["no-ledger"]) {
+      console.error("usage ledger: which days it covers…");
+      ledger = ledgerCoverage({ regions, group, repo, days });
+    }
+    // Each covered day's rows are read BEFORE the runs: a day whose query fails
+    // falls back to sampling, rather than being read from GitHub for its
+    // failed runs alone and silently missing the rest.
+    const rows = [];
+    for (const day of [...ledger.days]) {
+      try {
+        const dayRows = regions.flatMap((region) => ledgerQueryDay({ region, group, repo, day }));
+        rows.push(...dayRows);
+      } catch (e) {
+        ledger.days.delete(day);
+        ledger.why = `${day}: ${String(e.message).split("\n")[0].slice(0, 160)}`;
+      }
+    }
+    console.error(`usage ledger: ${ledger.days.size ? [...ledger.days].join(", ") : "no day"}${ledger.why ? ` (${ledger.why})` : ""}`);
+    console.error("cost per action: the runs, and the jobs of those the ledger does not cover…");
     const runs = await runsWithJobs({
       listDay: (from, to) => listRuns(repo, from, to),
       jobsOf: (run) => runJobs(ghJson, repo, run.id, "all"),
@@ -1093,12 +1291,22 @@ async function main() {
       until,
       sample: actionSample,
       spare: () => spare(reserve),
+      ledgerDays: ledger.days,
       ...actionOpts,
     });
     byAction = actionsByDay(runs, { label, ...actionOpts });
+    if (ledger.days.size) {
+      const skip = ledgerSkip(runs, ledger.days);
+      byAction.minutes = addMinutes(byAction.minutes, ledgerMinutes(rows, { skip, days: [...ledger.days], ...actionOpts }));
+    }
+    byAction.source = Object.fromEntries(days.map((d) => [d, ledger.days.has(d) ? "ledger" : "sample"]));
+    byAction.ledgerWhy = ledger.why;
   }
   const report = { repo, until, generated: new Date().toISOString().slice(0, 16) + "Z", window: `${fromH}:00–${toH}:00`, workflow, baseline, budget, offset, templates: tpl, days: [] };
-  if (byAction) report.actionSample = Number.isFinite(actionSample) ? actionSample : "all";
+  if (byAction) {
+    report.actionSample = Number.isFinite(actionSample) ? actionSample : "all";
+    report.ledgerWhy = byAction.ledgerWhy || null;
+  }
   for (const day of days) {
     console.error(`${day}: counts…`);
     const pushes = (await ghJson(`/repos/${repo}/actions/workflows/${workflow}/runs?event=pull_request&created=${day}&per_page=1`)).total_count;
@@ -1115,7 +1323,7 @@ async function main() {
     const usage = reduceUsage(collected, { from, to, slots: Number(args.slots ?? 2), idleMinutes: Number(args["idle-minutes"] ?? 2) });
     const c = cost.all[day];
     const actions = byAction ? costPerAction({ ci: c?.ci, minutes: byAction.minutes[day], counts: { merge: merges, ...byAction.counts[day] } }) : null;
-    report.days.push({ day, pushes, merges, cost: c, tagged: cost.tagged[day], perPush: c && pushes ? c.ci / pushes : null, perMerge: c && merges ? c.ci / merges : null, actions, usage });
+    report.days.push({ day, pushes, merges, cost: c, tagged: cost.tagged[day], perPush: c && pushes ? c.ci / pushes : null, perMerge: c && merges ? c.ci / merges : null, actions, actionsSource: byAction?.source?.[day] ?? null, usage });
   }
   console.error("dispatches…");
   report.dispatches = await dispatches(repo, workflow, days, until);

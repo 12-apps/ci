@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACTIONS, actionOf, actionsByDay, anomalies, awsFromFile, category, costPerAction, countedAction, defaultUntil, diskChanges, disksInEffect, costByDay, offHours, runsWithJobs, reduceUsage, regionOf, renderHtml, taggedByDay, windowDays, windowUtilization } from "../daily-report.mjs";
+import { ACTIONS, actionOf, actionSourceNote, actionsByDay, addMinutes, anomalies, awsFromFile, category, costPerAction, countedAction, coveredDays, defaultUntil, ledgerMinutes, ledgerQuery, ledgerRows, ledgerSkip, needsGitHub, diskChanges, disksInEffect, costByDay, offHours, runsWithJobs, reduceUsage, regionOf, renderHtml, taggedByDay, windowDays, windowUtilization } from "../daily-report.mjs";
 
 // The report is read as a phone notification and turned into tickets. A day
 // off by one, a cost filed under the wrong category or a rule that never fires
@@ -269,6 +269,113 @@ test("renderHtml shows the cost per merge, per suite and per deploy, and keeps o
   assert.ok(html.includes("repeat(5, 1fr)"));
   const old = renderHtml({ ...base, days: [day("2026-11-26")] });
   assert.ok(old.includes("por push de PR") && !old.includes("por suíte completa") && old.includes("repeat(4, 1fr)"), "a report without actions keeps its old shape");
+});
+
+// FUT-5837: the usage ledger. Every fleet job's minutes come from one query;
+// a run that did not succeed on its first attempt may have lost a job with no
+// line, so it is read from GitHub as before and its ledger lines are dropped.
+test("needsGitHub: a run that failed, was cancelled or was re-run is read from GitHub", () => {
+  assert.equal(needsGitHub({ conclusion: "success", run_attempt: 1 }), false);
+  assert.equal(needsGitHub({ conclusion: "success" }), false);
+  assert.equal(needsGitHub({ conclusion: "success", run_attempt: 2 }), true, "re-run: an earlier attempt failed");
+  for (const c of ["failure", "cancelled", "timed_out", "startup_failure", null]) assert.equal(needsGitHub({ conclusion: c, run_attempt: 1 }), true, String(c));
+});
+
+test("ledgerQuery reads one repository's ledger lines, by run, attempt, workflow, event and start day", () => {
+  const q = ledgerQuery('12-apps/future-pay" | delete');
+  assert.match(q, /filter @message like \/\\\]: usage \\\{"v":1,\//);
+  assert.ok(q.includes('| filter repo = "12-apps/future-paydelete"'), "quotes, spaces and pipes cannot leave the repo's string");
+  assert.match(q, /stats sum\(wallMs\) as ms, count\(\*\) as jobs by run, attempt, wf, event, datefloor\(fromMillis\(startMs\), 1d\) as day/);
+  // The pattern the query parses is the line job-usage.sh writes.
+  const line = 'ci-runner@1: ci-runner[1]: usage {"v":1,"repo":"12-apps/future-pay","run":45807472782,"attempt":2,"wf":"ci.yml","event":"workflow_dispatch","job":"unit","runner":"r","startMs":1764150000000,"wallMs":61000}';
+  const head = /"repo":"(?<repo>[^"]*)","run":(?<run>\d+),"attempt":(?<attempt>\d+),"wf":"(?<wf>[^"]*)","event":"(?<event>[^"]*)"/.exec(line);
+  const tail = /"startMs":(?<startMs>\d+),"wallMs":(?<wallMs>\d+)/.exec(line);
+  assert.deepEqual({ ...head.groups, ...tail.groups }, { repo: "12-apps/future-pay", run: "45807472782", attempt: "2", wf: "ci.yml", event: "workflow_dispatch", startMs: "1764150000000", wallMs: "61000" });
+  assert.ok(q.includes(String.raw`/"repo":"(?<repo>[^"]*)","run":(?<run>\d+),"attempt":(?<attempt>\d+),"wf":"(?<wf>[^"]*)","event":"(?<event>[^"]*)"/`));
+});
+
+test("ledgerRows turns Logs Insights rows into numbers and a day", () => {
+  const rows = ledgerRows([
+    [
+      { field: "run", value: "45807472782" },
+      { field: "attempt", value: "1" },
+      { field: "wf", value: "ci.yml" },
+      { field: "event", value: "pull_request" },
+      { field: "day", value: "2026-11-26 00:00:00.000" },
+      { field: "ms", value: "3660000" },
+      { field: "jobs", value: "12" },
+    ],
+  ]);
+  assert.deepEqual(rows, [{ run: 45807472782, attempt: 1, wf: "ci.yml", event: "pull_request", day: "2026-11-26", ms: 3660000, jobs: 12 }]);
+  assert.deepEqual(ledgerRows(undefined), []);
+});
+
+test("coveredDays: a day is covered once the ledger ran all of it and every region still keeps it", () => {
+  const days = windowDays("2026-12-08", 7); // 01/12 … 07/12
+  const now = Date.parse("2026-12-09T05:00:00Z");
+  // First line mid-day on 02/12: that day is partial (older hosts still ran), 03/12 on is whole.
+  const first = Date.parse("2026-12-02T14:17:00Z");
+  assert.deepEqual([...coveredDays({ days, now, retentions: [14, 14, 14], firstLineMs: first })], ["2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"]);
+  // Seven days of retention, the shortest region's, no longer holds the first days.
+  assert.deepEqual([...coveredDays({ days, now, retentions: [14, 7, 14], firstLineMs: first })], ["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"]);
+  assert.equal(coveredDays({ days, now, retentions: [Infinity], firstLineMs: first }).size, 5, "a group that never expires");
+  assert.equal(coveredDays({ days, now, retentions: [14], firstLineMs: Infinity }).size, 0, "no ledger line yet");
+});
+
+test("ledgerMinutes counts a covered day's runs, leaves out what GitHub read and days not covered", () => {
+  const rows = [
+    { run: 1, attempt: 1, wf: "ci.yml", event: "pull_request", day: "2026-12-03", ms: 600_000 },
+    { run: 2, attempt: 1, wf: "ci.yml", event: "workflow_dispatch", day: "2026-12-03", ms: 6_000_000 },
+    { run: 3, attempt: 1, wf: "qa-cd.yml", event: "schedule", day: "2026-12-03", ms: 900_000 },
+    { run: 4, attempt: 2, wf: "ci.yml", event: "pull_request", day: "2026-12-03", ms: 1_200_000 }, // read from GitHub
+    { run: 5, attempt: 1, wf: "ci.yml", event: "pull_request", day: "2026-12-02", ms: 1_200_000 }, // a day not covered
+    { run: 6, attempt: 1, wf: "memory-tighten.yml", event: "schedule", day: "2026-12-03", ms: 120_000 },
+  ];
+  assert.deepEqual(ledgerMinutes(rows, { skip: new Set([4]), days: ["2026-12-03"] }), { "2026-12-03": { merge: 10, suite: 100, deploy: 15, other: 2 } });
+});
+
+test("ledgerSkip: what GitHub read whole, and every run created on a day the ledger does not cover", () => {
+  const r = (id, created, conclusion = "success", run_attempt = 1) => ({ run: { id, created_at: `${created}T23:50:00Z`, conclusion, run_attempt } });
+  const skip = ledgerSkip([r(1, "2026-12-03"), r(2, "2026-12-03", "failure"), r(3, "2026-12-03", "success", 2), r(4, "2026-12-02")], new Set(["2026-12-03"]));
+  assert.deepEqual([...skip].sort(), [2, 3, 4]);
+});
+
+test("addMinutes adds two day/action maps", () => {
+  assert.deepEqual(addMinutes({ d1: { merge: 1 } }, { d1: { merge: 2, suite: 3 }, d2: { deploy: 4 } }), { d1: { merge: 3, suite: 3 }, d2: { deploy: 4 } });
+});
+
+test("runsWithJobs on a ledger day reads only the runs that did not succeed first time, and samples nothing", async () => {
+  const runs = [
+    ...Array.from({ length: 30 }, (_, i) => run(100 + i, "ci.yml", "pull_request", "2026-12-03T10:00:00Z", "ci")),
+    { ...run(200, "ci.yml", "pull_request", "2026-12-03T10:00:00Z", "ci"), conclusion: "failure" },
+    { ...run(201, "ci.yml", "workflow_dispatch", "2026-12-03T11:00:00Z", "ci"), run_attempt: 2 },
+    run(202, "qa-cd.yml", "schedule", "2026-12-03T08:07:00Z", "qa"),
+  ];
+  const read = [];
+  const out = await runsWithJobs({
+    listDay: async (from) => (from.startsWith("2026-12-03") ? runs : []),
+    jobsOf: async (r) => (read.push(r.id), [job("work", "2026-12-03T12:00:00Z", 10)]),
+    days: ["2026-12-03"],
+    until: "2026-12-04",
+    ledgerDays: new Set(["2026-12-03"]),
+  });
+  assert.deepEqual(read.sort(), [200, 201], "the failed run and the re-run, nothing else: not even the deploy, which the ledger has");
+  assert.equal(out.length, 33, "every run is kept, so suites and deploys are still counted");
+  const { counts, minutes } = actionsByDay(out, { label: "future-pay-ci" });
+  assert.deepEqual(counts["2026-12-03"], { suite: 1, deploy: 1 });
+  assert.deepEqual(minutes["2026-12-03"], { merge: 10, suite: 10 }, "only what GitHub read; the ledger adds the rest");
+});
+
+test("the report says which days came from the ledger and which were sampled, and why", () => {
+  const days = [
+    { day: "2026-12-02", actionsSource: "sample" },
+    { day: "2026-12-03", actionsSource: "ledger" },
+  ];
+  const note = actionSourceNote(days, { actionSample: 20, ledgerWhy: "ledger from 2026-12-02, retention 7 days" });
+  assert.match(note, /^03\/12: do registro de uso de cada job da frota, exato/);
+  assert.match(note, /02\/12: suítes e deploys lidos inteiros pelo GitHub; merge e outros estimados por uma amostra de 20/);
+  assert.match(note, /registro de uso: ledger from 2026-12-02, retention 7 days/);
+  assert.match(actionSourceNote([{ day: "2026-12-02", actionsSource: "sample" }], { actionSample: 20, ledgerWhy: "AccessDeniedException" }), /^Todos os dias: .*AccessDeniedException/);
 });
 
 test("regions handing out different disks is drift", () => {

@@ -321,6 +321,25 @@ diag_tail() {
   rm -rf "$tmp"
 }
 
+# The job's ledger line (job-usage.sh writes it at job end: run, attempt,
+# workflow, event, start and wall time), copied out of the exited container
+# and logged, so host-logs.py ships it to CloudWatch and the daily report
+# reads every fleet job from there in one query (FUT-5837). A job that never
+# reached its completed hook (killed, or its host lost) has no line; the
+# report reads such runs from GitHub.
+usage_file=/run/ci-runner-usage/ledger
+usage_out() {
+  local tmp line
+  tmp=$(mktemp -d) || return 0
+  if timeout 20 docker cp "${container}:${usage_file}" - 2>/dev/null | tar -x -C "$tmp" 2>/dev/null && [[ -f "$tmp/ledger" ]]; then
+    # One job per container, so one line; a few more at most, never a flood.
+    head -n 5 "$tmp/ledger" | while IFS= read -r line; do
+      [[ "$line" == '{"v":1,'*'}' && ${#line} -le 600 ]] && log "usage ${line}"
+    done || true
+  fi
+  rm -rf "$tmp"
+}
+
 # Watches the container until it exits: records the job it picked up, keeps
 # the heartbeat fresh, and kills it if the job outlives its cap.
 watch_job() {
@@ -346,6 +365,7 @@ watch_job() {
     sleep "$poll"
   done
   result=$(docker logs "$container" 2>&1 | grep -o 'completed with result: [A-Za-z]*' | tail -n1 | awk '{print $4}' || true)
+  [[ -n "$job" ]] && usage_out
   if [[ -n "$job" && "$result" != "Succeeded" ]]; then
     fail "job '${job}' ended with result: ${result:-unknown}"
     # A Failed or Canceled job ended normally; one with no result did not.
