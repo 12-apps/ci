@@ -240,8 +240,8 @@ export function checkRows(rows) {
  * Each covered day checked against GitHub before it is trusted. Up to `check`
  * runs created that day that succeeded on their first attempt, spread over
  * the day's list, are read from GitHub. Every one that ran on the fleet must
- * be in the ledger with the same workflow and event, and with fleet minutes
- * within `tolerance` of GitHub's (the hook measures from job start to job
+ * be in the ledger with the same workflow and event, exactly as many fleet
+ * jobs, and fleet minutes within `tolerance` of GitHub's (the hook measures from job start to job
  * end, GitHub from the runner taking the job to its end, so they differ by
  * seconds). One miss and the day is sampled instead, with the reason: a pool
  * or region whose hosts do not write the ledger, a query that parsed nothing,
@@ -252,8 +252,9 @@ export async function verifyLedgerDays({ listDay, jobsOf, days, rows, label, che
   const why = [];
   const byRun = new Map();
   for (const r of rows) {
-    const e = byRun.get(r.run) ?? { ms: 0, wf: r.wf, event: r.event };
+    const e = byRun.get(r.run) ?? { ms: 0, jobs: 0, wf: r.wf, event: r.event };
     e.ms += r.ms;
+    e.jobs += r.jobs;
     byRun.set(r.run, e);
   }
   for (const day of days) {
@@ -272,6 +273,10 @@ export async function verifyLedgerDays({ listDay, jobsOf, days, rows, label, che
       const file = String(run.path ?? "").split("@")[0].split("/").pop();
       if (!got) miss = `run ${run.id} (${file}) is not in the ledger`;
       else if (got.wf !== file || got.event !== run.event) miss = `run ${run.id}: the ledger says ${got.wf}/${got.event}, GitHub ${file}/${run.event}`;
+      // Exact: a run that succeeded first time has one line per fleet job it
+      // ran. A pool or region that writes no line leaves every run a few jobs
+      // short, which a tolerance on minutes alone would let through.
+      else if (got.jobs !== jobs.length) miss = `run ${run.id}: ${got.jobs} fleet jobs in the ledger, ${jobs.length} on GitHub`;
       else if (Math.abs(got.ms - ms) > tolerance * ms + 60_000) miss = `run ${run.id}: ${Math.round(got.ms / 60000)} min in the ledger, ${Math.round(ms / 60000)} on GitHub`;
       if (miss) break;
     }
@@ -1365,7 +1370,12 @@ async function main() {
       return listed.get(from);
     };
     const jobsOf = (run) => runJobs(ghJson, repo, run.id, "all");
-    const ledger = { days: new Set(ledgerRead.days), rows: ledgerRead.rows, why: [...ledgerRead.why] };
+    // The ledger counts every pool: a report narrowed to one pool (--label)
+    // samples, whichever half read the ledger (--aws-only takes no --label).
+    const ledger =
+      label === "future-pay-ci"
+        ? { days: new Set(ledgerRead.days), rows: ledgerRead.rows, why: [...ledgerRead.why] }
+        : { days: new Set(), rows: [], why: [`--label ${label}: the ledger counts every pool`] };
     if (ledger.days.size) {
       console.error(`usage ledger: checking ${[...ledger.days].join(", ")} against GitHub…`);
       const checked = await verifyLedgerDays({ listDay, jobsOf, days: [...ledger.days], rows: ledger.rows, label, ...actionOpts });

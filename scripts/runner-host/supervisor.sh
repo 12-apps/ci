@@ -336,7 +336,8 @@ usage_out() {
     # last step: only the last line is the hook's. A step may append others
     # (it runs as `runner`, which can write the file), so they are not read.
     line=$(tail -n 1 "$tmp/ledger")
-    [[ "$line" == '{"v":1,'*'}' && ${#line} -le 1000 ]] && log "usage ${line}"
+    # host-logs.py cuts a line at 1,000 characters, prefix included.
+    [[ "$line" == '{"v":1,'*'}' && ${#line} -le 960 ]] && log "usage ${line}"
   fi
   rm -rf "$tmp"
 }

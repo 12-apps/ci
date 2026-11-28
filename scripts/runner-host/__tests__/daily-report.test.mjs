@@ -363,7 +363,7 @@ test("verifyLedgerDays trusts a day only when GitHub's sample of its runs agrees
   const minutesOf = (id) => (id % 2 ? 10 : 20);
   const jobsOf = async (r) => [job("unit", `${day}T10:01:00Z`, minutesOf(r.id))];
   const listDay = async (from) => (from.startsWith(day) ? runs : []);
-  const ledgerOf = (f = (r) => r) => runs.map((r) => f({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: minutesOf(r.id) * 60000 }));
+  const ledgerOf = (f = (r) => r) => runs.map((r) => f({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: minutesOf(r.id) * 60000, jobs: 1 }));
   const check = (rows) => verifyLedgerDays({ listDay, jobsOf, days: [day], rows, label: "future-pay-ci" });
 
   assert.deepEqual([...(await check(ledgerOf())).ok], [day], "every checked run agrees");
@@ -381,6 +381,16 @@ test("verifyLedgerDays trusts a day only when GitHub's sample of its runs agrees
     assert.equal(r.ok.size, 0, what);
     assert.match(r.why.join(";"), why, what);
   }
+
+  // Round 2's case: a pool or region on an older image runs a share of every
+  // run's jobs, so each run is a job short while its minutes stay inside the
+  // tolerance. The job count is compared exactly.
+  const sevenJobs = async (r) => Array.from({ length: 7 }, (_, k) => job(`shard ${k}`, `${day}T10:01:00Z`, 10, { runner: `h-${k % 7 === 6 ? "light" : "main"}` }));
+  const oneShort = await verifyLedgerDays({ listDay, jobsOf: sevenJobs, days: [day], rows: runs.map((r) => ({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: 60 * 60000, jobs: 6 })), label: "future-pay-ci" });
+  assert.equal(oneShort.ok.size, 0, "60 of 70 minutes is inside 25%, and still the day is not trusted");
+  assert.match(oneShort.why[0], /6 fleet jobs in the ledger, 7 on GitHub/);
+  const whole = await verifyLedgerDays({ listDay, jobsOf: sevenJobs, days: [day], rows: runs.map((r) => ({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: 70 * 60000, jobs: 7 })), label: "future-pay-ci" });
+  assert.deepEqual([...whole.ok], [day]);
 
   // A failed or re-run run is never checked (GitHub reads it whole anyway).
   const read = [];
