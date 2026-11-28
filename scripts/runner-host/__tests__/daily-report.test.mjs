@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACTIONS, actionOf, actionSourceNote, actionsByDay, addMinutes, anomalies, awsFromFile, category, costPerAction, countedAction, coveredDays, defaultUntil, ledgerMinutes, ledgerQuery, ledgerRows, ledgerSkip, needsGitHub, diskChanges, disksInEffect, costByDay, offHours, runsWithJobs, reduceUsage, regionOf, renderHtml, taggedByDay, windowDays, windowUtilization } from "../daily-report.mjs";
+import { ACTIONS, actionOf, actionSourceNote, actionsByDay, addMinutes, anomalies, awsFromFile, category, costPerAction, checkRows, countedAction, coveredDays, defaultUntil, ledgerMinutes, verifyLedgerDays, ledgerQuery, ledgerRows, ledgerSkip, needsGitHub, diskChanges, disksInEffect, costByDay, offHours, runsWithJobs, reduceUsage, regionOf, renderHtml, taggedByDay, windowDays, windowUtilization } from "../daily-report.mjs";
 
 // The report is read as a phone notification and turned into tickets. A day
 // off by one, a cost filed under the wrong category or a rule that never fires
@@ -338,6 +338,73 @@ test("ledgerSkip: what GitHub read whole, and every run created on a day the led
   const r = (id, created, conclusion = "success", run_attempt = 1) => ({ run: { id, created_at: `${created}T23:50:00Z`, conclusion, run_attempt } });
   const skip = ledgerSkip([r(1, "2026-12-03"), r(2, "2026-12-03", "failure"), r(3, "2026-12-03", "success", 2), r(4, "2026-12-02")], new Set(["2026-12-03"]));
   assert.deepEqual([...skip].sort(), [2, 3, 4]);
+});
+
+test("checkRows refuses rows that did not parse, so a day built on them is sampled instead", () => {
+  const good = { run: 1, attempt: 1, wf: "ci.yml", event: "pull_request", day: "2026-12-03", ms: 60000, jobs: 1 };
+  assert.doesNotThrow(() => checkRows([good]));
+  assert.doesNotThrow(() => checkRows([]));
+  for (const bad of [{ day: "" }, { day: "Invalid" }, { run: NaN }, { ms: NaN }, { ms: -1 }, { wf: "" }, { event: "" }]) {
+    assert.throws(() => checkRows([good, { ...good, ...bad }]), /did not parse/, JSON.stringify(bad));
+  }
+});
+
+test("ledgerMinutes counts only the runs listed for the window: a line no listed run accounts for is not counted", () => {
+  const rows = [
+    { run: 1, attempt: 1, wf: "ci.yml", event: "pull_request", day: "2026-12-03", ms: 600_000 },
+    { run: 99, attempt: 1, wf: "cd.yml", event: "workflow_dispatch", day: "2026-12-03", ms: 99_000_000 },
+  ];
+  assert.deepEqual(ledgerMinutes(rows, { known: new Set([1]), days: ["2026-12-03"] }), { "2026-12-03": { merge: 10 } });
+});
+
+test("verifyLedgerDays trusts a day only when GitHub's sample of its runs agrees with the ledger", async () => {
+  const day = "2026-12-03";
+  const runs = Array.from({ length: 24 }, (_, i) => run(500 + i, "ci.yml", "pull_request", `${day}T10:00:00Z`, "ci"));
+  const minutesOf = (id) => (id % 2 ? 10 : 20);
+  const jobsOf = async (r) => [job("unit", `${day}T10:01:00Z`, minutesOf(r.id))];
+  const listDay = async (from) => (from.startsWith(day) ? runs : []);
+  const ledgerOf = (f = (r) => r) => runs.map((r) => f({ run: r.id, attempt: 1, wf: "ci.yml", event: "pull_request", day, ms: minutesOf(r.id) * 60000 }));
+  const check = (rows) => verifyLedgerDays({ listDay, jobsOf, days: [day], rows, label: "future-pay-ci" });
+
+  assert.deepEqual([...(await check(ledgerOf())).ok], [day], "every checked run agrees");
+  // The hook measures from job start, GitHub from the runner taking the job: seconds apart.
+  assert.deepEqual([...(await check(ledgerOf((r) => ({ ...r, ms: r.ms - 20_000 })))).ok], [day], "seconds of difference pass");
+
+  const cases = [
+    [[], /is not in the ledger/, "an empty query result (a parse that read nothing)"],
+    [ledgerOf().filter((r) => r.run % 3), /is not in the ledger/, "a pool or region whose hosts write no line"],
+    [ledgerOf((r) => ({ ...r, wf: "" || "unknown.yml" })), /the ledger says unknown\.yml\/pull_request, GitHub ci\.yml\/pull_request/, "a hook that read no GITHUB_WORKFLOW_REF"],
+    [ledgerOf((r) => ({ ...r, ms: r.ms / 3 })), /min in the ledger/, "minutes that do not match"],
+  ];
+  for (const [rows, why, what] of cases) {
+    const r = await check(rows);
+    assert.equal(r.ok.size, 0, what);
+    assert.match(r.why.join(";"), why, what);
+  }
+
+  // A failed or re-run run is never checked (GitHub reads it whole anyway).
+  const read = [];
+  await verifyLedgerDays({
+    listDay: async () => [{ ...runs[0], conclusion: "failure" }, { ...runs[1], run_attempt: 2 }, runs[2]],
+    jobsOf: async (r) => (read.push(r.id), jobsOf(r)),
+    days: [day],
+    rows: ledgerOf(),
+    label: "future-pay-ci",
+  });
+  assert.deepEqual(read, [502]);
+
+  // No checked run used the fleet: nothing proves the ledger, so the day is sampled.
+  const off = await verifyLedgerDays({ listDay, jobsOf: async () => [job("lint", `${day}T10:01:00Z`, 3, { labels: ["ubuntu-latest"] })], days: [day], rows: ledgerOf(), label: "future-pay-ci" });
+  assert.equal(off.ok.size, 0);
+  assert.match(off.why[0], /none of 12 checked runs ran on the fleet/);
+});
+
+test("aws.json carries the ledger the AWS half read; a file from before it has none", () => {
+  const base = { v: 1, until: "2026-12-08", days: ["2026-12-07"], baseline: 0.69, cost: {}, templates: [] };
+  const want = { until: "2026-12-08", days: ["2026-12-07"], baseline: 0.69 };
+  const ledger = { days: ["2026-12-07"], rows: [{ run: 1 }], why: [] };
+  assert.deepEqual(awsFromFile({ ...base, ledger }, want).ledger, ledger);
+  assert.equal(awsFromFile(base, want).ledger, undefined);
 });
 
 test("addMinutes adds two day/action maps", () => {

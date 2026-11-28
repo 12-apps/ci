@@ -332,10 +332,11 @@ usage_out() {
   local tmp line
   tmp=$(mktemp -d) || return 0
   if timeout 20 docker cp "${container}:${usage_file}" - 2>/dev/null | tar -x -C "$tmp" 2>/dev/null && [[ -f "$tmp/ledger" ]]; then
-    # One job per container, so one line; a few more at most, never a flood.
-    head -n 5 "$tmp/ledger" | while IFS= read -r line; do
-      [[ "$line" == '{"v":1,'*'}' && ${#line} -le 600 ]] && log "usage ${line}"
-    done || true
+    # One job per container, and the hook writes its line after the job's
+    # last step: only the last line is the hook's. A step may append others
+    # (it runs as `runner`, which can write the file), so they are not read.
+    line=$(tail -n 1 "$tmp/ledger")
+    [[ "$line" == '{"v":1,'*'}' && ${#line} -le 1000 ]] && log "usage ${line}"
   fi
   rm -rf "$tmp"
 }

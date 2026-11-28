@@ -102,7 +102,12 @@ GITHUB_TOKEN=… node scripts/runner-host/daily-report.mjs --repo owner/name \
 It writes `report.json`, `report.html` and, with `--pdf`, `report.pdf` through
 a headless Chromium, and prints one finding per line. Needs
 `ce:GetCostAndUsage`, `ec2:DescribeLaunchTemplateVersions` and
-`cloudtrail:LookupEvents`.
+`cloudtrail:LookupEvents`. Its cost per merge, suite and deploy reads the
+fleet's usage ledger (FUT-5837) from CloudWatch Logs when it can, which
+needs `logs:DescribeLogGroups`, `logs:StartQuery` and `logs:GetQueryResults`
+on `/ci-runner/hosts` in each region, and a retention of at least 10 days
+(the window's first day is 8 days back). Without them every day is sampled
+from GitHub, and the report says why.
 
 ### What each workflow and lane costs, in USD
 

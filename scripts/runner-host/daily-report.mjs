@@ -226,14 +226,73 @@ export function coveredDays({ days, now, retentions, firstLineMs }) {
 }
 
 /**
- * Fleet minutes per day and action from ledger rows, leaving out every run
- * in `skip` (read from GitHub instead) and every day not in `days`.
+ * Throws when ledger rows did not parse: a run, a day or a number missing.
+ * An Insights query that ran but read the lines wrong returns such rows (or
+ * none, which verifyLedgerDays catches); a day built on them would claim to
+ * be exact while counting nothing.
  */
-export function ledgerMinutes(rows, { skip = new Set(), days, ...opts }) {
+export function checkRows(rows) {
+  const bad = rows.find((r) => !(r.run > 0) || !/^\d{4}-\d\d-\d\d$/.test(r.day) || !Number.isFinite(r.ms) || r.ms < 0 || !r.wf || !r.event);
+  if (bad) throw new Error(`a ledger row did not parse: ${JSON.stringify(bad)}`);
+}
+
+/**
+ * Each covered day checked against GitHub before it is trusted. Up to `check`
+ * runs created that day that succeeded on their first attempt, spread over
+ * the day's list, are read from GitHub. Every one that ran on the fleet must
+ * be in the ledger with the same workflow and event, and with fleet minutes
+ * within `tolerance` of GitHub's (the hook measures from job start to job
+ * end, GitHub from the runner taking the job to its end, so they differ by
+ * seconds). One miss and the day is sampled instead, with the reason: a pool
+ * or region whose hosts do not write the ledger, a query that parsed nothing,
+ * a hook that read no GITHUB_* variable.
+ */
+export async function verifyLedgerDays({ listDay, jobsOf, days, rows, label, check = 12, tolerance = 0.25, ...opts }) {
+  const ok = new Set();
+  const why = [];
+  const byRun = new Map();
+  for (const r of rows) {
+    const e = byRun.get(r.run) ?? { ms: 0, wf: r.wf, event: r.event };
+    e.ms += r.ms;
+    byRun.set(r.run, e);
+  }
+  for (const day of days) {
+    const t = Date.parse(`${day}T00:00:00Z`);
+    const runs = (await listDay(new Date(t).toISOString(), new Date(t + DAY).toISOString())).filter((x) => x.conclusion !== "skipped" && !needsGitHub(x));
+    const n = Math.min(check, runs.length);
+    const picked = Array.from({ length: n }, (_, i) => runs[Math.floor((i * runs.length) / n)]);
+    let fleetRuns = 0;
+    let miss = null;
+    for (const run of picked) {
+      const jobs = (await jobsOf(run)).filter((j) => onFleet(j, label) && j.started_at && j.completed_at);
+      const ms = jobs.reduce((a, j) => a + Math.max(0, Date.parse(j.completed_at) - Date.parse(j.started_at)), 0);
+      if (!ms) continue;
+      fleetRuns++;
+      const got = byRun.get(Number(run.id));
+      const file = String(run.path ?? "").split("@")[0].split("/").pop();
+      if (!got) miss = `run ${run.id} (${file}) is not in the ledger`;
+      else if (got.wf !== file || got.event !== run.event) miss = `run ${run.id}: the ledger says ${got.wf}/${got.event}, GitHub ${file}/${run.event}`;
+      else if (Math.abs(got.ms - ms) > tolerance * ms + 60_000) miss = `run ${run.id}: ${Math.round(got.ms / 60000)} min in the ledger, ${Math.round(ms / 60000)} on GitHub`;
+      if (miss) break;
+    }
+    if (miss) why.push(`${day}: ${miss}`);
+    else if (!fleetRuns && runs.length) why.push(`${day}: none of ${n} checked runs ran on the fleet`);
+    else ok.add(day);
+  }
+  return { ok, why };
+}
+
+/**
+ * Fleet minutes per day and action from ledger rows, leaving out every run
+ * in `skip` (read from GitHub instead), every run not in `known` (the runs
+ * listed for the window: a line no listed run accounts for is not counted),
+ * and every day not in `days`.
+ */
+export function ledgerMinutes(rows, { skip = new Set(), known = null, days, ...opts }) {
   const want = new Set(days);
   const minutes = {};
   for (const r of rows) {
-    if (skip.has(r.run) || !want.has(r.day) || !(r.ms > 0)) continue;
+    if (skip.has(r.run) || (known && !known.has(r.run)) || !want.has(r.day) || !(r.ms > 0)) continue;
     const action = actionOf({ path: r.wf, event: r.event }, opts);
     (minutes[r.day] ??= {})[action] = (minutes[r.day][action] ?? 0) + r.ms / 60000;
   }
@@ -907,7 +966,8 @@ export function awsFromFile(saved, { until, days, baseline }) {
   for (const k of Object.keys(want)) {
     if (want[k] !== got[k]) throw new Error(`aws file: read for ${k} ${got[k]}, this run wants ${want[k]}`);
   }
-  return { cost: saved.cost, templates: saved.templates };
+  // A file from before the usage ledger (FUT-5837) has none: every day is sampled.
+  return { cost: saved.cost, templates: saved.templates, ...(saved.ledger ? { ledger: saved.ledger } : {}) };
 }
 
 /** Cost Explorer, every page: a page holds a slice of the groups, so the days are merged. */
@@ -1033,12 +1093,35 @@ function ledgerCoverage({ regions, group, repo, days, now = Date.now() }) {
   }
 }
 
+/**
+ * The AWS half of the ledger: the days it covers and their rows, as plain
+ * data aws.json can carry. A day whose query fails, or returns rows that do
+ * not parse, is dropped with its reason, never kept with what it lacks.
+ */
+function readLedger({ regions, group, repo, days }) {
+  const coverage = ledgerCoverage({ regions, group, repo, days });
+  const out = { days: [], rows: [], why: coverage.why ? [coverage.why] : [] };
+  for (const day of [...coverage.days]) {
+    try {
+      const dayRows = regions.flatMap((region) => ledgerQueryDay({ region, group, repo, day }));
+      checkRows(dayRows);
+      out.days.push(day);
+      out.rows.push(...dayRows);
+    } catch (e) {
+      out.why.push(`${day}: ${String(e.message).split("\n")[0].slice(0, 160)}`);
+    }
+  }
+  return out;
+}
+
 /** One region's ledger rows for the jobs that started on `day`. */
 function ledgerQueryDay({ region, group, repo, day }) {
   const from = Date.parse(`${day}T00:00:00Z`);
   // A job's line is logged when it ends, so a job started late on the day is
   // looked for until noon the next day; the row's own day keeps it on `day`.
-  return ledgerRows(insights({ region, group, query: ledgerQuery(repo), from, to: from + DAY + 12 * HOUR })).filter((r) => r.day === day);
+  const rows = ledgerRows(insights({ region, group, query: ledgerQuery(repo), from, to: from + DAY + 12 * HOUR }));
+  checkRows(rows);
+  return rows.filter((r) => r.day === day);
 }
 
 /**
@@ -1237,16 +1320,27 @@ async function main() {
 
   let cost;
   let tpl;
+  let ledgerRead = { days: [], rows: [], why: [] };
+  const regions = (args.regions ?? "us-east-1,us-east-2,eu-north-1").split(",");
   if (args["aws-from"]) {
-    ({ cost, templates: tpl } = awsFromFile(JSON.parse(readFileSync(args["aws-from"], "utf-8")), { until, days, baseline }));
+    ({ cost, templates: tpl, ledger: ledgerRead = ledgerRead } = awsFromFile(JSON.parse(readFileSync(args["aws-from"], "utf-8")), { until, days, baseline }));
   } else {
     console.error("cost explorer…");
     cost = costs(days, until, baseline);
     console.error("launch templates…");
-    tpl = templates((args.regions ?? "us-east-1,us-east-2,eu-north-1").split(","), args.template ?? "ci-runner-fleet-future-pay-ci", days[0]);
+    tpl = templates(regions, args.template ?? "ci-runner-fleet-future-pay-ci", days[0]);
+    // The usage ledger is AWS too, so it is read here: with --aws-only it
+    // goes into aws.json for a GitHub half that holds no AWS credential.
+    if (args["no-ledger"] || args["no-actions"]) ledgerRead.why = ["--no-ledger"];
+    else if (!repo) ledgerRead.why = ["no --repo for the AWS half"];
+    else if (label !== "future-pay-ci") ledgerRead.why = [`--label ${label}: the ledger counts every pool`];
+    else {
+      console.error("usage ledger: coverage and rows…");
+      ledgerRead = readLedger({ regions, group: args["log-group"] ?? "/ci-runner/hosts", repo, days });
+    }
   }
   if (awsOnly) {
-    writeFileSync(path.join(out, "aws.json"), JSON.stringify({ v: 1, until, days, baseline, cost, templates: tpl }, null, 2));
+    writeFileSync(path.join(out, "aws.json"), JSON.stringify({ v: 1, until, days, baseline, cost, templates: tpl, ledger: ledgerRead }, null, 2));
     console.error(`wrote ${path.join(out, "aws.json")}`);
     return;
   }
@@ -1262,45 +1356,33 @@ async function main() {
   const actionSample = args["action-sample"] === "all" ? Infinity : Number(args["action-sample"] ?? 20);
   let byAction = null;
   if (!args["no-actions"]) {
-    const regions = (args.regions ?? "us-east-1,us-east-2,eu-north-1").split(",");
-    const group = args["log-group"] ?? "/ci-runner/hosts";
-    let ledger = { days: new Set(), why: "--no-ledger" };
-    if (!args["no-ledger"]) {
-      console.error("usage ledger: which days it covers…");
-      ledger = ledgerCoverage({ regions, group, repo, days });
+    // The ledger was read with the AWS half (readLedger): here each covered
+    // day is checked against a sample of its runs read from GitHub, and a day
+    // that fails the check, or that the ledger did not cover, is sampled.
+    const listed = new Map();
+    const listDay = async (from, to) => {
+      if (!listed.has(from)) listed.set(from, await listRuns(repo, from, to));
+      return listed.get(from);
+    };
+    const jobsOf = (run) => runJobs(ghJson, repo, run.id, "all");
+    const ledger = { days: new Set(ledgerRead.days), rows: ledgerRead.rows, why: [...ledgerRead.why] };
+    if (ledger.days.size) {
+      console.error(`usage ledger: checking ${[...ledger.days].join(", ")} against GitHub…`);
+      const checked = await verifyLedgerDays({ listDay, jobsOf, days: [...ledger.days], rows: ledger.rows, label, ...actionOpts });
+      ledger.days = checked.ok;
+      ledger.why.push(...checked.why);
     }
-    // Each covered day's rows are read BEFORE the runs: a day whose query fails
-    // falls back to sampling, rather than being read from GitHub for its
-    // failed runs alone and silently missing the rest.
-    const rows = [];
-    for (const day of [...ledger.days]) {
-      try {
-        const dayRows = regions.flatMap((region) => ledgerQueryDay({ region, group, repo, day }));
-        rows.push(...dayRows);
-      } catch (e) {
-        ledger.days.delete(day);
-        ledger.why = `${day}: ${String(e.message).split("\n")[0].slice(0, 160)}`;
-      }
-    }
-    console.error(`usage ledger: ${ledger.days.size ? [...ledger.days].join(", ") : "no day"}${ledger.why ? ` (${ledger.why})` : ""}`);
+    console.error(`usage ledger: ${ledger.days.size ? [...ledger.days].join(", ") : "no day"}${ledger.why.length ? ` (${ledger.why.join("; ")})` : ""}`);
     console.error("cost per action: the runs, and the jobs of those the ledger does not cover…");
-    const runs = await runsWithJobs({
-      listDay: (from, to) => listRuns(repo, from, to),
-      jobsOf: (run) => runJobs(ghJson, repo, run.id, "all"),
-      days,
-      until,
-      sample: actionSample,
-      spare: () => spare(reserve),
-      ledgerDays: ledger.days,
-      ...actionOpts,
-    });
+    const runs = await runsWithJobs({ listDay, jobsOf, days, until, sample: actionSample, spare: () => spare(reserve), ledgerDays: ledger.days, ...actionOpts });
     byAction = actionsByDay(runs, { label, ...actionOpts });
     if (ledger.days.size) {
       const skip = ledgerSkip(runs, ledger.days);
-      byAction.minutes = addMinutes(byAction.minutes, ledgerMinutes(rows, { skip, days: [...ledger.days], ...actionOpts }));
+      const known = new Set(runs.map(({ run }) => Number(run.id)));
+      byAction.minutes = addMinutes(byAction.minutes, ledgerMinutes(ledger.rows, { skip, known, days: [...ledger.days], ...actionOpts }));
     }
     byAction.source = Object.fromEntries(days.map((d) => [d, ledger.days.has(d) ? "ledger" : "sample"]));
-    byAction.ledgerWhy = ledger.why;
+    byAction.ledgerWhy = ledger.why.join("; ");
   }
   const report = { repo, until, generated: new Date().toISOString().slice(0, 16) + "Z", window: `${fromH}:00–${toH}:00`, workflow, baseline, budget, offset, templates: tpl, days: [] };
   if (byAction) {

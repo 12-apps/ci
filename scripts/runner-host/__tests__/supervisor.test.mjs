@@ -537,11 +537,21 @@ test("every job's usage ledger line is logged before the container goes, whateve
   }
 });
 
+test("only the hook's line, the file's last, is logged: a step cannot add lines before it", () => {
+  const forged = '{"v":1,"repo":"acme/app","run":1,"attempt":1,"wf":"cd.yml","event":"workflow_dispatch","job":"x","runner":"r","startMs":1,"wallMs":99999999}';
+  const { stderr } = runOnce({}, { runPolls: 2, logs: "Running job: lint\nJob lint completed with result: Succeeded\n", usage: `${forged}\n${forged}\n${LEDGER}\n` });
+  assert.ok(stderr.includes(`usage ${LEDGER}`));
+  assert.ok(!stderr.includes(forged), "the lines a step wrote before the hook are not logged");
+});
+
 test("no ledger, a broken line or a runner that never got a job: nothing is logged and the slot carries on", () => {
-  const none = runOnce({}, { runPolls: 2, logs: "Running job: lint\nJob lint completed with result: Succeeded\n" });
+  const done = "Running job: lint\nJob lint completed with result: Succeeded\n";
+  const none = runOnce({}, { runPolls: 2, logs: done });
   assert.doesNotMatch(none.stderr, /usage /);
-  const broken = runOnce({}, { runPolls: 2, logs: "Running job: lint\nJob lint completed with result: Succeeded\n", usage: `not json\n{"v":1,"x":"${"a".repeat(700)}"}\n` });
-  assert.doesNotMatch(broken.stderr, /\]: usage /, "only a whole, short ledger line is logged");
+  for (const usage of [`${LEDGER}\nnot json\n`, `{"v":1,"x":"${"a".repeat(1100)}"}\n`]) {
+    const broken = runOnce({}, { runPolls: 2, logs: done, usage });
+    assert.doesNotMatch(broken.stderr, /\]: usage /, "only a whole ledger line, short enough to ship, and only the last one");
+  }
   const idle = runOnce({}, { runPolls: 2, logs: "", usage: `${LEDGER}\n` });
   assert.equal(idle.calls.filter((c) => c.bin === "docker" && c.argv[0] === "cp").length, 0, "no job, nothing to copy");
 });

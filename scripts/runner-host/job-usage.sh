@@ -164,7 +164,9 @@ report() {
   printf '"diskIos":%d,"diskMiB":%d,"peakIops":%d,"peakDiskMiBps":%d,' \
     $(( ios1 - ios0 )) $(( (bytes1 - bytes0) / 1048576 )) "$iops_max" "$mbps_max"
   printf '"netRxMiB":%d,"netTxMiB":%d}\n' $(( (${rx1:-0} - ${rx0:-0}) / 1048576 )) $(( (${tx1:-0} - ${tx0:-0}) / 1048576 ))
-  ledger "$t0" "$wall_ms"
+  # Braces, so a missing $dir's redirect error is silenced too and never
+  # reaches the job's log.
+  { ledger "$t0" "$wall_ms"; } 2>/dev/null
 }
 
 # The same job as one compact line in "$dir/ledger": which run, attempt,
@@ -182,7 +184,7 @@ ledger() {
   printf '{"v":1,"repo":"%s","run":%d,"attempt":%d,"wf":"%s","event":"%s","job":"%s","runner":"%s","startMs":%d,"wallMs":%d}\n' \
     "$(safe "${GITHUB_REPOSITORY:-}")" "$(num "${GITHUB_RUN_ID:-}")" "$(num "${GITHUB_RUN_ATTEMPT:-}")" \
     "$(safe "$wf")" "$(safe "${GITHUB_EVENT_NAME:-}")" "$(safe "${GITHUB_JOB:-}")" "$(safe "${RUNNER_NAME:-}")" \
-    "$(num "$1")" "$(num "$2")" >> "$dir/ledger" 2>/dev/null
+    "$(num "$1")" "$(num "$2")" >> "$dir/ledger"
   return 0
 }
 # A value fit for a JSON string: only the characters names are made of.
