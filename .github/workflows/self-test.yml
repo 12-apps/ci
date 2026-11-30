@@ -625,7 +625,7 @@ jobs:
         with:
           mode: start
           migrations-glob: .rp-fixture/migrations/**/migration.sql
-          migrate-command: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .rp-fixture/migrations/001/migration.sql
+          migrate-command: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .rp-fixture/migrations/001/migration.sql && touch .rp-migrated
           url-env: RACE_DATABASE_URL
           log-env: RACE_DATABASE_LOG
       - name: The schema is there, under the caller's names, and the log has the prefix
@@ -636,6 +636,7 @@ jobs:
           psql "$RACE_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO probe VALUES (1)"
           PGAPPNAME=probe-app psql "$RACE_DATABASE_URL" -tc "SELECT count(*) FROM probe" | grep -q 1
           grep -q '^probe-app|[0-9]*|LOG:  statement: SELECT count(\*) FROM probe' "$RACE_DATABASE_LOG"
+          test -e .rp-migrated   # a miss ran the migrate command
 
   real-postgres-hit:
     name: real-postgres · start, restore the dump
@@ -654,8 +655,12 @@ jobs:
         with:
           mode: start
           migrations-glob: .rp-fixture/migrations/**/migration.sql
-          # A hit never runs it: if it did, the duplicate table would fail the step.
-          migrate-command: 'echo "::error::the migrate command ran on a cache hit"; exit 1'
-      - name: The schema came from the dump
+          # The same command as the miss job — the dump's key includes it — and a
+          # hit must never run it: the marker it leaves would say so.
+          migrate-command: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .rp-fixture/migrations/001/migration.sql && touch .rp-migrated
+      - name: The schema came from the dump, and the migrate command never ran
         shell: bash
-        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tc "SELECT count(*) FROM probe" | grep -q 0
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tc "SELECT count(*) FROM probe" | grep -q 0
+          if [ -e .rp-migrated ]; then echo "::error::the migrate command ran on a cache hit"; exit 1; fi
