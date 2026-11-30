@@ -62,7 +62,7 @@ for (const [lane, cap] of [["unit", "unit-shards"], ["integration", "integration
 
   test(`${lane}-plan: a ledger alone still uploads the plan the legs run`, () => {
     const upload = plan.slice(at("- name: Upload the filtered plan"), at("- name: Compute the shard list"));
-    assert.match(upload, new RegExp(`\\(inputs\\.skip-green != '' \\|\\| inputs\\.${lane}-timings-ledger != ''\\)`));
+    assert.match(upload, new RegExp(`\\(inputs\\.skip-green != '' \\|\\| inputs\\.${lane}-timings-ledger != ''${lane === "integration" ? " \\|\\| inputs\\.integration-postgres-tests != ''" : ""}\\)`));
   });
 
   test(`${lane}-plan: the ledger's count wins, and a reused verdict still empties the matrix`, () => {

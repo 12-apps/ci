@@ -46,7 +46,7 @@ for (const lane of LANES) {
     // With a timings ledger the plan is rewritten after the filter, so affected-plan leaves the upload then too.
     assert.match(
       plan,
-      new RegExp(`upload-artifact: \\$\\{\\{ inputs\\.skip-green == '' && inputs\\.${lane}-timings-ledger == '' \\}\\}`),
+      new RegExp(`upload-artifact: \\$\\{\\{ inputs\\.skip-green == '' && inputs\\.${lane}-timings-ledger == ''${lane === "integration" ? " && inputs\\.integration-postgres-tests == ''" : ""} \\}\\}`),
       "affected-plan must leave the upload to the filter path",
     );
   });
@@ -96,7 +96,7 @@ for (const lane of LANES) {
   test(`${lane}-verdict: records only from a lane whose result is success, after the matrix`, () => {
     assert.match(verdict, new RegExp(`needs\\.${lane}-tests\\.result == 'success'`), "the job itself is gated on the lane passing");
     assert.match(verdict, new RegExp(`lane-result: \\$\\{\\{ needs\\.${lane}-tests\\.result \\}\\}`), "and the record step is told the result, so it can refuse on its own");
-    assert.match(verdict, new RegExp(`needs: \\[${lane}-plan, ${lane}-tests, ${lane}-signal\\]`));
+    assert.match(verdict, new RegExp(`needs: \\[${lane}-plan, ${lane}-tests, ${lane}-signal${lane === "integration" ? ", integration-postgres" : ""}\\]`));
     assert.match(verdict, /mode: record/);
   });
 
