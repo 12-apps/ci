@@ -1989,21 +1989,15 @@ jobs:
         run: echo "::warning title=Integration Tests · PostgreSQL::integration-postgres-tests needs affected-plan-config; without a plan the race tests stay on the PGlite legs, where they only skip."
       - name: Split off the tests that need a real PostgreSQL
         id: postgres
-        if: ${{ inputs.integration-postgres-tests != '' && inputs.affected-plan-config != '' && github.event_name == 'pull_request' }}
+        # Only once the integration selection found work: an empty selection
+        # has nothing to split, and no job follows.
+        if: ${{ inputs.integration-postgres-tests != '' && inputs.affected-plan-config != '' && github.event_name == 'pull_request' && steps.affected.outputs.count != '0' }}
         uses: 12-apps/ci/.github/actions/real-postgres@v2
         with:
           mode: split
           plan: affected-plan.integration.json
           suffixes: ${{ inputs.integration-postgres-tests }}
           out: affected-plan.integration-postgres.json
-      - name: Upload the real-PostgreSQL plan
-        if: ${{ steps.postgres.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: affected-plan-integration-postgres
-          path: affected-plan.integration-postgres.json
-          if-no-files-found: error
-          retention-days: 14
 
       # ── Skip what this pull request already proved, per test (opt-in) ─────
       # The integration twin of unit-plan's three steps; the argument is there.
@@ -2050,6 +2044,38 @@ jobs:
           policy: ${{ inputs.skip-green }}
           always-run: ${{ inputs.skip-green-always-run }}
           max-shards: ${{ inputs.integration-shards }}
+      # The same filter for the real-PostgreSQL tests, on their own manifest:
+      # a later push of this pull request does not re-run a race contract an
+      # earlier green run of the job passed with identical inputs. The job
+      # records it (one job, so its own success is the whole lane's).
+      - name: Restore the real-PostgreSQL green manifest
+        if: ${{ steps.skip-green-key.outputs.value != '' && steps.postgres.outputs.count != '' && steps.postgres.outputs.count != '0' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .skip-green-postgres
+          key: green-integration-postgres-${{ steps.skip-green-key.outputs.value }}-pr${{ github.event.pull_request.number }}-${{ github.run_id }}
+          restore-keys: |
+            green-integration-postgres-${{ steps.skip-green-key.outputs.value }}-pr${{ github.event.pull_request.number }}-
+      - name: Skip the real-PostgreSQL tests already green
+        id: pgskip
+        if: ${{ steps.skip-green-key.outputs.value != '' && steps.postgres.outputs.count != '' && steps.postgres.outputs.count != '0' }}
+        uses: 12-apps/ci/.github/actions/skip-green@v2
+        with:
+          mode: filter
+          lane: integration-postgres
+          plan: affected-plan.integration-postgres.json
+          manifest: .skip-green-postgres/integration-postgres.json
+          policy: ${{ inputs.skip-green }}
+          always-run: ${{ inputs.skip-green-always-run }}
+          max-shards: 1
+      - name: Upload the real-PostgreSQL plan
+        if: ${{ steps.postgres.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: affected-plan-integration-postgres
+          path: affected-plan.integration-postgres.json
+          if-no-files-found: error
+          retention-days: 14
       # ── Size the matrix by MEASURED time (opt-in) ──────────────────────────
       # After the selection and the skip-green filter, before the upload: the
       # legs run the list the plan names for them (`legs[i - 1]`), and the
@@ -2195,7 +2221,8 @@ jobs:
           # then sizes the matrix from the real test list rather than a proxy.
           # The PGlite side's own count once the real-PostgreSQL tests left it.
           PLAN_ASKED: ${{ steps.postgres.outcome == 'success' && steps.postgres.outputs.rest-shard-total || steps.affected.outputs.shard-total }}
-          POSTGRES_COUNT: ${{ steps.postgres.outputs.count }}
+          # What the real-PostgreSQL job runs: the split, after its own skip-green filter.
+          POSTGRES_COUNT: ${{ steps.pgskip.outputs.filtered == 'true' && steps.pgskip.outputs.count || steps.postgres.outputs.count }}
           # The FILTERED plan's size, when skip-green rewrote the plan; the
           # decision is made in bash below rather than with `||`, because a
           # legitimate "0 left" must win over the unfiltered count and an
@@ -2642,12 +2669,41 @@ jobs:
       # Every test here SKIPS when the URL is missing, so a run that executed
       # none is a broken wiring, never a pass.
       - name: Verify the real-PostgreSQL tests executed
+        id: pg-signal
         if: ${{ inputs.integration-junit-reports != '' && (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, inputs.allow-zero-tests-label)) }}
         uses: 12-apps/ci/.github/actions/vitest-signal-guard@v2
         with:
           reports: ${{ inputs.integration-junit-reports }}
           lane: integration-postgres
           bypass-label: ${{ inputs.allow-zero-tests-label }}
+      # What a later push of this pull request may skip: only a job that passed
+      # and executed tests records, under the same key the plan job restores.
+      - name: Restore the real-PostgreSQL green manifest
+        if: ${{ github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && steps.integration.outcome == 'success' && steps.pg-signal.outcome != 'failure' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .skip-green-postgres
+          key: green-integration-postgres-${{ needs.integration-plan.outputs.skip-green-key }}-pr${{ github.event.pull_request.number }}-${{ github.run_id }}
+          restore-keys: |
+            green-integration-postgres-${{ needs.integration-plan.outputs.skip-green-key }}-pr${{ github.event.pull_request.number }}-
+      - name: Record the green real-PostgreSQL tests
+        id: pg-record
+        if: ${{ github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && steps.integration.outcome == 'success' && steps.pg-signal.outcome != 'failure' }}
+        uses: 12-apps/ci/.github/actions/skip-green@v2
+        with:
+          mode: record
+          lane: integration-postgres
+          plan: .affected-plan/affected-plan.integration-postgres.json
+          manifest: .skip-green-postgres/integration-postgres.json
+          lane-result: success
+          shard-total: 1
+          head-sha: ${{ github.event.pull_request.head.sha }}
+      - name: Save the real-PostgreSQL green manifest
+        if: ${{ steps.pg-record.outputs.recorded == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .skip-green-postgres
+          key: green-integration-postgres-${{ needs.integration-plan.outputs.skip-green-key }}-pr${{ github.event.pull_request.number }}-${{ github.run_id }}
 
   # The zero-test-signal guard for a SHARDED integration lane — the merge job
   # the per-shard gate above always named as the missing piece. Same shape as

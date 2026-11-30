@@ -119,3 +119,34 @@ test("a pattern without a plan warns that the race tests stay on the PGlite legs
   const warn = plan.slice(at(plan, "- name: Warn that the real-PostgreSQL tests cannot be split off"));
   assert.match(warn.slice(0, 400), /inputs\.integration-postgres-tests != '' && inputs\.affected-plan-config == ''/);
 });
+
+test("the split runs only once the integration selection found work", () => {
+  const split = plan.slice(at(plan, "- name: Split off the tests that need a real PostgreSQL"));
+  assert.match(split.slice(0, 600), /steps\.affected\.outputs\.count != '0'/);
+});
+
+test("the real-PostgreSQL tests go through skip-green on their own manifest, before their plan is uploaded", () => {
+  const split = at(plan, "id: postgres");
+  const filter = at(plan, "id: pgskip");
+  const upload = at(plan, "- name: Upload the real-PostgreSQL plan");
+  assert.ok(split < filter && filter < upload);
+  const step = plan.slice(filter, upload);
+  assert.match(step, /lane: integration-postgres/);
+  assert.match(step, /plan: affected-plan\.integration-postgres\.json/);
+  assert.match(step, /manifest: \.skip-green-postgres\/integration-postgres\.json/);
+  assert.match(step, /policy: \$\{\{ inputs\.skip-green \}\}/);
+  assert.match(plan, /POSTGRES_COUNT: \$\{\{ steps\.pgskip\.outputs\.filtered == 'true' && steps\.pgskip\.outputs\.count \|\| steps\.postgres\.outputs\.count \}\}/);
+});
+
+test("the job records only what it proved: tests passed and executed, on a pull request", () => {
+  const record = postgres.slice(at(postgres, "- name: Record the green real-PostgreSQL tests"));
+  assert.match(record.slice(0, 500), /steps\.integration\.outcome == 'success'/);
+  assert.match(record.slice(0, 500), /steps\.pg-signal\.outcome != 'failure'/);
+  assert.match(record, /lane-result: success/);
+  assert.match(record, /plan: \.affected-plan\/affected-plan\.integration-postgres\.json/);
+  const save = postgres.slice(at(postgres, "- name: Save the real-PostgreSQL green manifest"));
+  assert.match(save.slice(0, 300), /steps\.pg-record\.outputs\.recorded == 'true'/);
+  // The key the plan job restores.
+  assert.match(save, /key: green-integration-postgres-\$\{\{ needs\.integration-plan\.outputs\.skip-green-key \}\}-pr/);
+  assert.match(plan, /key: green-integration-postgres-\$\{\{ steps\.skip-green-key\.outputs\.value \}\}-pr/);
+});
