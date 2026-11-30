@@ -11,8 +11,8 @@ It is wired into `monorepo-tests.yml` behind `integration-postgres-tests`
 ## `split` — in the integration plan job
 
 Right after the selection (`affected-plan`), before skip-green and the timing
-ledger: moves the selected tests matching `pattern` out of the plan and writes
-them to `out`. Reasons and skip-green input hashes follow their test.
+ledger: moves the selected tests whose name ends in one of `suffixes` (e.g.
+`.postgres.integration.test.ts`) out of the plan and writes them to `out`. Reasons and skip-green input hashes follow their test.
 
 - The PGlite legs never receive a file that would only skip there (a skip
   recorded as green would later filter it out of the selection, and a one-leg
@@ -21,7 +21,8 @@ them to `out`. Reasons and skip-green input hashes follow their test.
   whole-inventory refusal already judged the full list, so a change that
   reaches every race contract is fine as long as it does not reach the whole
   integration inventory.
-- A pattern that does not compile fails the plan job.
+- An empty or too-broad suffix (fewer than two dots) fails the plan job. No
+  regular expression is ever built from an input.
 
 Outputs: `count`, `rest-count`, `rest-shard-total`.
 
@@ -35,9 +36,13 @@ Outputs: `count`, `rest-count`, `rest-shard-total`.
 3. With `log-env`, every statement is logged with `%a|%p|` as the line prefix,
    and the file's path is exported under that name.
 4. The schema: a `pg_dump` of the migrated database, cached under the
-   PostgreSQL major and `hashFiles(migrations-glob)`. A hit restores it (~1 s);
-   a miss runs `migrate-command` with `DATABASE_URL` set, dumps, and saves.
+   PostgreSQL major, `hashFiles(migrations-glob)` and the migrate command. A hit restores it (~1 s);
+   a miss runs `migrate-command` with `DATABASE_URL` (and `url-env`) set, dumps, and saves.
 5. The URL is exported under `url-env` (default `DATABASE_URL`).
+
+The server is never stopped: on hosted runners and on the fleet, every job
+gets a fresh machine or container. A long-lived self-hosted runner that reuses
+the machine would find the port (`55433` by default) still taken; pass `port`.
 
 The job summary carries the start and schema seconds and whether the dump came
 from the cache.

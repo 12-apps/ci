@@ -6,10 +6,9 @@ description: >-
   own selection.
 
   `split` (in the integration plan job, right after the selection, before any
-  skip-green filter or timing): moves the selected tests matching `pattern`
+  skip-green filter or timing): moves the selected tests whose name ends in one of `suffixes`
   out of the plan into `out`. The PGlite legs never see them; the
-  real-PostgreSQL job runs exactly them. Fails on a pattern that does not
-  compile.
+  real-PostgreSQL job runs exactly them. Fails on an empty or too-broad suffix.
 
   `start` (in the real-PostgreSQL job, after the install): starts PostgreSQL
   from the runner's own binaries (no container: ~1 s), restores the database
@@ -28,8 +27,8 @@ inputs:
     description: '`split`: the plan JSON to rewrite in place.'
     required: false
     default: ''
-  pattern:
-    description: '`split`: a JavaScript regular expression over the plan''s test paths.'
+  suffixes:
+    description: '`split`: whitespace-separated file-name suffixes naming the tests that need a real PostgreSQL (e.g. `.postgres.integration.test.ts`).'
     required: false
     default: ''
   out:
@@ -88,9 +87,9 @@ runs:
       shell: bash
       env:
         PLAN: ${{ inputs.plan }}
-        PATTERN: ${{ inputs.pattern }}
+        SUFFIXES: ${{ inputs.suffixes }}
         OUT: ${{ inputs.out }}
-      run: node "$GITHUB_ACTION_PATH/split.mjs" --plan "$PLAN" --pattern "$PATTERN" --out "$OUT"
+      run: node "$GITHUB_ACTION_PATH/split.mjs" --plan "$PLAN" --suffixes "$SUFFIXES" --out "$OUT"
 
     - name: Check the inputs
       if: ${{ inputs.mode == 'start' }}
@@ -123,15 +122,23 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/start.sh"
 
     # The dump is keyed on what it was built from: the PostgreSQL major that
-    # wrote it and every committed migration. A new migration is a miss, which
-    # replays them all once and saves the dump the next run restores.
+    # wrote it, every committed migration, and the command that applied them
+    # (a seed step added to it must not reuse the old dump). A new migration is
+    # a miss, which replays them all once and saves the dump the next run restores.
+    - name: Key the dump on the migrate command
+      id: key
+      if: ${{ inputs.mode == 'start' }}
+      shell: bash
+      env:
+        MIGRATE_CMD: ${{ inputs.migrate-command }}
+      run: echo "command=$(printf '%s' "$MIGRATE_CMD" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
     - name: Restore the migrated database
       id: dump
       if: ${{ inputs.mode == 'start' }}
       uses: actions/cache/restore@v4
       with:
         path: .real-postgres-cache/migrated.dump
-        key: real-postgres-dump-v1-pg${{ steps.start.outputs.version }}-${{ hashFiles(inputs.migrations-glob) }}
+        key: real-postgres-dump-v1-pg${{ steps.start.outputs.version }}-${{ hashFiles(inputs.migrations-glob) }}-${{ steps.key.outputs.command }}
 
     - name: Load the schema
       id: load
@@ -142,6 +149,7 @@ runs:
         BIN: ${{ steps.start.outputs.bin }}
         URL: ${{ steps.start.outputs.url }}
         MIGRATE_CMD: ${{ inputs.migrate-command }}
+        URL_ENV: ${{ inputs.url-env }}
       run: |
         set -euo pipefail
         started=$(date +%s%N)
@@ -149,7 +157,7 @@ runs:
           "$BIN/pg_restore" --no-owner --exit-on-error -j 4 -d "$URL" .real-postgres-cache/migrated.dump
           how="restored the migrated dump"
         else
-          DATABASE_URL="$URL" bash -e -o pipefail -c "$MIGRATE_CMD"
+          DATABASE_URL="$URL" env "$URL_ENV=$URL" bash -e -o pipefail -c "$MIGRATE_CMD"
           mkdir -p .real-postgres-cache
           "$BIN/pg_dump" -Fc -d "$URL" -f .real-postgres-cache/migrated.dump
           how="migrated (cache miss) and dumped"
@@ -163,7 +171,7 @@ runs:
       uses: actions/cache/save@v4
       with:
         path: .real-postgres-cache/migrated.dump
-        key: real-postgres-dump-v1-pg${{ steps.start.outputs.version }}-${{ hashFiles(inputs.migrations-glob) }}
+        key: real-postgres-dump-v1-pg${{ steps.start.outputs.version }}-${{ hashFiles(inputs.migrations-glob) }}-${{ steps.key.outputs.command }}
 
     - name: Export the database to the tests
       if: ${{ inputs.mode == 'start' }}

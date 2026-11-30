@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * CLI for lib/split.mjs: rewrite `--plan` in place without the tests that match
- * `--pattern`, and write them to `--out`. Outputs (GITHUB_OUTPUT):
+ * CLI for lib/split.mjs: rewrite `--plan` in place without the tests whose name ends in
+ * one of `--suffixes`, and write them to `--out`. Outputs (GITHUB_OUTPUT):
  *   count            tests moved to the real-PostgreSQL job
  *   rest-count       tests left for the PGlite legs
  *   rest-shard-total legs the PGlite side asks for (0 when nothing is left)
  *
- *   node split.mjs --plan affected-plan.integration.json --pattern '\.postgres\.integration\.test\.ts$' \
+ *   node split.mjs --plan affected-plan.integration.json --suffixes .postgres.integration.test.ts \
  *     --out affected-plan.integration-postgres.json
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
-import { compilePattern, splitPlan } from "./lib/split.mjs";
+import { splitPlan, suffixMatcher } from "./lib/split.mjs";
 
 function arg(name) {
   const at = process.argv.indexOf(`--${name}`);
@@ -21,14 +21,14 @@ function arg(name) {
 const planPath = arg("plan");
 const outPath = arg("out");
 if (!planPath || !outPath) {
-  console.error("usage: split.mjs --plan <plan.json> --pattern <regex> --out <postgres-plan.json>");
+  console.error("usage: split.mjs --plan <plan.json> --suffixes <suffix…> --out <postgres-plan.json>");
   process.exit(2);
 }
 
 try {
-  const pattern = compilePattern(arg("pattern"));
+  const isPostgres = suffixMatcher(arg("suffixes"));
   const plan = JSON.parse(readFileSync(planPath, "utf8"));
-  const { rest, postgres, moved } = splitPlan(plan, pattern);
+  const { rest, postgres, moved } = splitPlan(plan, isPostgres);
   writeFileSync(planPath, `${JSON.stringify(rest, null, 2)}\n`);
   writeFileSync(outPath, `${JSON.stringify(postgres, null, 2)}\n`);
   const output = process.env.GITHUB_OUTPUT;

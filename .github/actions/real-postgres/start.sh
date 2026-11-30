@@ -54,7 +54,11 @@ opts="-p $PG_PORT -k $sock -c listen_addresses=127.0.0.1 -c fsync=off -c synchro
 if [ "${PG_LOG_ALL:-false}" = "true" ]; then
   opts="$opts -c log_statement=all -c 'log_line_prefix=%a|%p|'"
 fi
-"${as_owner[@]}" "$bin/pg_ctl" -D "$data" -o "$opts" -l "$log" -w start >/dev/null
+if ! "${as_owner[@]}" "$bin/pg_ctl" -D "$data" -o "$opts" -l "$log" -w start >/dev/null; then
+  echo "::error title=real-postgres::PostgreSQL did not start; its log follows."
+  cat "$log" >&2 || true
+  exit 1
+fi
 "$bin/createdb" -h 127.0.0.1 -p "$PG_PORT" -U app "$PG_DATABASE"
 
 seconds=$(awk -v ns="$(( $(date +%s%N) - started ))" 'BEGIN { printf "%.1f", ns / 1e9 }')

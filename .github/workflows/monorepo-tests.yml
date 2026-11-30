@@ -539,7 +539,7 @@ on:
       # Tests that need several connections racing for one lock — which an
       # in-process, single-connection database such as PGlite can never stage —
       # run in a job of their own, planned by the integration lane's OWN
-      # selection: the plan job moves the selected files matching this pattern
+      # selection: the plan job moves the selected files ending in these suffixes
       # out of the integration plan (before skip-green and timing) into
       # `affected-plan-integration-postgres`, and `Integration Tests ·
       # PostgreSQL` runs exactly them against a PostgreSQL started from the
@@ -547,9 +547,9 @@ on:
       # and every existing caller is unchanged.
       integration-postgres-tests:
         description: >-
-          JavaScript regular expression over the integration plan's test paths
-          naming the tests that need a real PostgreSQL. Needs
-          `affected-plan-config`. Empty (default) turns the job off.
+          Whitespace-separated file-name suffixes naming the integration tests
+          that need a real PostgreSQL (e.g. `.postgres.integration.test.ts`).
+          Needs `affected-plan-config`. Empty (default) turns the job off.
         type: string
         required: false
         default: ''
@@ -1983,6 +1983,10 @@ jobs:
       # whose only file skips trips the zero-test guard), and the job runs what
       # the lane's own selection chose — the whole-inventory refusal above
       # already judged the full list.
+      - name: Warn that the real-PostgreSQL tests cannot be split off
+        if: ${{ inputs.integration-postgres-tests != '' && inputs.affected-plan-config == '' && github.event_name == 'pull_request' }}
+        shell: bash
+        run: echo "::warning title=Integration Tests · PostgreSQL::integration-postgres-tests needs affected-plan-config; without a plan the race tests stay on the PGlite legs, where they only skip."
       - name: Split off the tests that need a real PostgreSQL
         id: postgres
         if: ${{ inputs.integration-postgres-tests != '' && inputs.affected-plan-config != '' && github.event_name == 'pull_request' }}
@@ -1990,7 +1994,7 @@ jobs:
         with:
           mode: split
           plan: affected-plan.integration.json
-          pattern: ${{ inputs.integration-postgres-tests }}
+          suffixes: ${{ inputs.integration-postgres-tests }}
           out: affected-plan.integration-postgres.json
       - name: Upload the real-PostgreSQL plan
         if: ${{ steps.postgres.outcome == 'success' }}
@@ -2552,15 +2556,12 @@ jobs:
           path: ${{ inputs.integration-cache-path }}
           key: vitest-int-results-${{ github.ref }}-s${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # The zero-test-signal guard for a SHARDED integration lane — the merge job
-  # the per-shard gate above always named as the missing piece. Same shape as
-  # unit-signal: post-matrix, merged total, fail-closed.
   # ── Integration Tests · PostgreSQL (opt-in: integration-postgres-tests) ─
   # The integration tests that need a REAL PostgreSQL: several connections
   # racing for one lock, which the PGlite legs (one in-process connection)
   # can never stage, so there they only skip. On a pull request it runs exactly
   # what the plan job split off the lane's own selection — none, no job; on a
-  # push or a full run, every test the pattern names. PostgreSQL comes from the
+  # push or a full run, every test the suffixes name. PostgreSQL comes from the
   # runner's binaries and the migrated schema from a cached dump
   # (.github/actions/real-postgres): no container, no migration replay while
   # the migrations are unchanged. One job, files one at a time: suites that
@@ -2630,11 +2631,14 @@ jobs:
           AFFECTED_PLAN_FILE: ${{ github.event_name == 'pull_request' && format('{0}/.affected-plan/affected-plan.integration-postgres.json', github.workspace) || '' }}
         run: |
           set -o pipefail
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            bash -e -o pipefail -c "$INT_CMD" 2>&1 | tee integration-postgres.log
-          else
-            bash -e -o pipefail -c "$INT_FULL_CMD" 2>&1 | tee integration-postgres.log
+          # The tests already left the PGlite legs: an empty command would run
+          # them nowhere, green. Refused, as the migrate command is.
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then CMD="$INT_CMD"; NAME=integration-postgres-command; else CMD="$INT_FULL_CMD"; NAME=integration-postgres-full-command; fi
+          if [ -z "${CMD// /}" ]; then
+            echo "::error title=Integration Tests · PostgreSQL::$NAME is empty, so the real-PostgreSQL tests would run nowhere."
+            exit 1
           fi
+          bash -e -o pipefail -c "$CMD" 2>&1 | tee integration-postgres.log
       # Every test here SKIPS when the URL is missing, so a run that executed
       # none is a broken wiring, never a pass.
       - name: Verify the real-PostgreSQL tests executed
@@ -2645,6 +2649,9 @@ jobs:
           lane: integration-postgres
           bypass-label: ${{ inputs.allow-zero-tests-label }}
 
+  # The zero-test-signal guard for a SHARDED integration lane — the merge job
+  # the per-shard gate above always named as the missing piece. Same shape as
+  # unit-signal: post-matrix, merged total, fail-closed.
   integration-signal:
     name: Integration Signal
     runs-on: ${{ inputs.light-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}

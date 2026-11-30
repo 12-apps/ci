@@ -946,7 +946,7 @@ selection:
 
 ```yaml
       affected-plan-config: .affected-plan.json      # required: the split reads the plan
-      integration-postgres-tests: '\.postgres\.integration\.test\.ts$'
+      integration-postgres-tests: .postgres.integration.test.ts   # file-name suffixes
       integration-postgres-command: INTEGRATION_MAX_FORKS=1 node scripts/ci-planned-tests.mjs --lane integration
       integration-postgres-full-command: INTEGRATION_MAX_FORKS=1 pnpm vitest run --config tests/integration/vitest.integration.config.ts $(git ls-files '*.postgres.integration.test.ts')
       integration-postgres-migrations: packages/prisma/prisma/migrations/**/migration.sql
@@ -956,7 +956,7 @@ selection:
 ```
 
 - **Planning.** On a pull request the integration plan job moves the selected
-  files matching the pattern out of the integration plan — right after the
+  files whose name ends in one of the suffixes out of the integration plan — right after the
   selection, before skip-green and the timing ledger — into the
   `affected-plan-integration-postgres` artifact. The PGlite legs never see them;
   the job runs exactly them, reading that plan through `AFFECTED_PLAN_FILE`,

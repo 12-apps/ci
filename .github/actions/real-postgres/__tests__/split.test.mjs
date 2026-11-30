@@ -6,11 +6,12 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { compilePattern, splitPlan } from "../lib/split.mjs";
+import { splitPlan, suffixMatcher } from "../lib/split.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "split.mjs");
-const PATTERN = compilePattern("\\.postgres\\.integration\\.test\\.ts$");
+const SUFFIX = ".postgres.integration.test.ts";
+const IS_POSTGRES = suffixMatcher(SUFFIX);
 
 const RACE = "apps/web/tests/integration/waiter-fire-ticket-code-race.postgres.integration.test.ts";
 const SEAT = "apps/web/tests/integration/comanda-seat-locking.postgres.integration.test.ts";
@@ -32,7 +33,7 @@ function planOf(tests, extra = {}) {
 }
 
 test("the race contracts move out; the rest keeps everything else of the plan", () => {
-  const { rest, postgres, moved } = splitPlan(planOf([RACE, PLAIN, SEAT, OTHER]), PATTERN);
+  const { rest, postgres, moved } = splitPlan(planOf([RACE, PLAIN, SEAT, OTHER]), IS_POSTGRES);
   assert.deepEqual(moved, [RACE, SEAT]);
   assert.deepEqual(rest.tests, [PLAIN, OTHER]);
   assert.deepEqual(postgres.tests, [RACE, SEAT]);
@@ -53,34 +54,46 @@ test("the race contracts move out; the rest keeps everything else of the plan", 
 test("a twin file that is not a PostgreSQL contract stays on the PGlite legs", () => {
   // `…-race.integration.test.ts` and `…-race.postgres.integration.test.ts` sit
   // side by side; only the second needs the real database.
-  const { moved } = splitPlan(planOf([PLAIN]), PATTERN);
+  const { moved } = splitPlan(planOf([PLAIN]), IS_POSTGRES);
   assert.deepEqual(moved, []);
 });
 
 test("the PGlite side never asks for more legs than before, and none when emptied", () => {
-  assert.equal(splitPlan(planOf([RACE, PLAIN, OTHER]), PATTERN).rest.counts.shardTotal, 2);
-  assert.equal(splitPlan(planOf([RACE, SEAT]), PATTERN).rest.counts.shardTotal, 0);
-  assert.equal(splitPlan(planOf([PLAIN, OTHER, "a.integration.test.ts", "b.integration.test.ts"]), PATTERN).rest.counts.shardTotal, 3);
+  assert.equal(splitPlan(planOf([RACE, PLAIN, OTHER]), IS_POSTGRES).rest.counts.shardTotal, 2);
+  assert.equal(splitPlan(planOf([RACE, SEAT]), IS_POSTGRES).rest.counts.shardTotal, 0);
+  assert.equal(splitPlan(planOf([PLAIN, OTHER, "a.integration.test.ts", "b.integration.test.ts"]), IS_POSTGRES).rest.counts.shardTotal, 3);
 });
 
 test("the real-PostgreSQL side is one job, or none", () => {
-  assert.equal(splitPlan(planOf([RACE, SEAT]), PATTERN).postgres.counts.shardTotal, 1);
-  assert.equal(splitPlan(planOf([PLAIN]), PATTERN).postgres.counts.shardTotal, 0);
+  assert.equal(splitPlan(planOf([RACE, SEAT]), IS_POSTGRES).postgres.counts.shardTotal, 1);
+  assert.equal(splitPlan(planOf([PLAIN]), IS_POSTGRES).postgres.counts.shardTotal, 0);
 });
 
 test("a plan without skip-green hashes stays without them", () => {
   const plan = planOf([RACE, PLAIN]);
   delete plan.inputs;
   delete plan.inputsVersion;
-  const { rest, postgres } = splitPlan(plan, PATTERN);
+  const { rest, postgres } = splitPlan(plan, IS_POSTGRES);
   assert.equal("inputs" in rest, false);
   assert.equal("inputs" in postgres, false);
 });
 
-test("an empty or broken pattern is refused, never read as 'nothing to move'", () => {
-  assert.throws(() => compilePattern(""), /empty/);
-  assert.throws(() => compilePattern("("), /does not compile/);
-  assert.throws(() => splitPlan({ mode: "full" }, PATTERN), /no `tests` list/);
+test("an empty or too-broad suffix is refused, never read as 'nothing to move'", () => {
+  assert.throws(() => suffixMatcher(""), /no file-name suffix/);
+  assert.throws(() => suffixMatcher("   "), /no file-name suffix/);
+  assert.throws(() => suffixMatcher(".ts"), /too broad/);
+  assert.throws(() => suffixMatcher(".postgres.integration.test.ts .ts"), /too broad/);
+  assert.throws(() => splitPlan({ mode: "full" }, IS_POSTGRES), /no `tests` list/);
+});
+
+test("several suffixes, any one moves the file; nothing is read as a regular expression", () => {
+  const match = suffixMatcher(".postgres.integration.test.ts  .pg.race.test.ts");
+  assert.equal(match("a/x.pg.race.test.ts"), true);
+  assert.equal(match(RACE), true);
+  assert.equal(match(PLAIN), false);
+  // Regex metacharacters are literal: `.` is a dot, `$` is a dollar.
+  assert.equal(suffixMatcher(".a.b$")("x.a.b$"), true);
+  assert.equal(suffixMatcher(".a.b$")("x.aXb"), false);
 });
 
 test("the CLI rewrites the plan in place, writes the other, and reports the counts", () => {
@@ -90,7 +103,7 @@ test("the CLI rewrites the plan in place, writes the other, and reports the coun
   const output = join(dir, "github-output");
   writeFileSync(plan, JSON.stringify(planOf([RACE, PLAIN, OTHER])));
   writeFileSync(output, "");
-  const run = spawnSync(process.execPath, [cli, "--plan", plan, "--pattern", PATTERN.source, "--out", out], {
+  const run = spawnSync(process.execPath, [cli, "--plan", plan, "--suffixes", SUFFIX, "--out", out], {
     env: { ...process.env, GITHUB_OUTPUT: output },
     encoding: "utf8",
   });
@@ -100,11 +113,11 @@ test("the CLI rewrites the plan in place, writes the other, and reports the coun
   assert.match(readFileSync(output, "utf8"), /^count=1\nrest-count=2\nrest-shard-total=2\n$/);
 });
 
-test("the CLI fails the plan job on a pattern that does not compile", () => {
+test("the CLI fails the plan job on a too-broad suffix", () => {
   const dir = mkdtempSync(join(tmpdir(), "real-postgres-"));
   const plan = join(dir, "plan.json");
   writeFileSync(plan, JSON.stringify(planOf([RACE])));
-  const run = spawnSync(process.execPath, [cli, "--plan", plan, "--pattern", "(", "--out", join(dir, "out.json")], { encoding: "utf8" });
+  const run = spawnSync(process.execPath, [cli, "--plan", plan, "--suffixes", ".ts", "--out", join(dir, "out.json")], { encoding: "utf8" });
   assert.equal(run.status, 1);
   assert.match(run.stderr, /::error title=real-postgres split failed::/);
   // The plan is left as it was.

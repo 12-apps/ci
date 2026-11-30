@@ -12,21 +12,27 @@
  *  - the PGlite legs never receive a file that would only skip there (a skip
  *    recorded as green would later filter it out of the selection, and a
  *    one-leg lane whose only file skips trips the zero-test guard).
+ *
+ * Which tests: by file-name SUFFIX (`.postgres.integration.test.ts`), one or
+ * more, whitespace-separated — never a regular expression built from an input.
  */
 
 /**
- * Compile the caller's pattern. A pattern that does not compile is a hard
- * error: silently sending race contracts to the PGlite legs, where they skip,
- * is exactly the hole this lane closes.
- * @param {string} source
+ * Parse the caller's suffixes. An empty list is a hard error: silently sending
+ * race contracts to the PGlite legs, where they skip, is exactly the hole this
+ * lane closes.
+ * @param {string} source  whitespace-separated file-name suffixes
+ * @returns {(file: string) => boolean}
  */
-export function compilePattern(source) {
-  if (typeof source !== "string" || source.trim() === "") throw new Error("the tests pattern is empty");
-  try {
-    return new RegExp(source);
-  } catch (error) {
-    throw new Error(`the tests pattern does not compile: ${error.message}`);
+export function suffixMatcher(source) {
+  const suffixes = String(source ?? "").split(/\s+/).filter(Boolean);
+  if (suffixes.length === 0) throw new Error("no file-name suffix given");
+  for (const suffix of suffixes) {
+    // A suffix that is a whole extension (`.ts`) would move every test: it has
+    // to name the kind of test, so it needs two dots at least.
+    if ((suffix.match(/\./g) ?? []).length < 2) throw new Error(`'${suffix}' is too broad a suffix (it needs at least two dots, e.g. .postgres.integration.test.ts)`);
   }
+  return (file) => suffixes.some((suffix) => file.endsWith(suffix));
 }
 
 /** Keep only the keys of `record` that `keep` accepts. */
@@ -37,13 +43,12 @@ function pick(record, keep) {
 
 /**
  * @param {object} plan  the affected-plan document (`tests`, `counts`, `reasons`, `inputs`, …)
- * @param {RegExp} pattern  which tests need a real PostgreSQL
+ * @param {(file: string) => boolean} isPostgres  which tests need a real PostgreSQL
  * @returns {{ rest: object, postgres: object, moved: string[] }}
  */
-export function splitPlan(plan, pattern) {
+export function splitPlan(plan, isPostgres) {
   if (!plan || !Array.isArray(plan.tests)) throw new Error("the plan has no `tests` list");
-  const isPostgres = (file) => pattern.test(file);
-  const moved = plan.tests.filter(isPostgres);
+  const moved = plan.tests.filter((file) => isPostgres(file));
   const kept = plan.tests.filter((file) => !isPostgres(file));
   const movedSet = new Set(moved);
 

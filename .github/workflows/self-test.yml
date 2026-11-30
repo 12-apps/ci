@@ -618,7 +618,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p .rp-fixture/migrations/001
-          printf 'CREATE TABLE probe (id int primary key);\n-- run %s\n' "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > .rp-fixture/migrations/001/migration.sql
+          printf 'CREATE TABLE probe (id int primary key);\n-- run %s\n' "$GITHUB_RUN_ID" > .rp-fixture/migrations/001/migration.sql
       - name: Start PostgreSQL
         id: pg
         uses: ./.github/actions/real-postgres
@@ -648,7 +648,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p .rp-fixture/migrations/001
-          printf 'CREATE TABLE probe (id int primary key);\n-- run %s\n' "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > .rp-fixture/migrations/001/migration.sql
+          printf 'CREATE TABLE probe (id int primary key);\n-- run %s\n' "$GITHUB_RUN_ID" > .rp-fixture/migrations/001/migration.sql
       - name: Start PostgreSQL
         uses: ./.github/actions/real-postgres
         with:

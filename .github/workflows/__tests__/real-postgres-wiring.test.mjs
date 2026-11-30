@@ -108,3 +108,14 @@ test("the job's configuration joins the verdict key only when it is on", () => {
   assert.match(plan, /POSTGRES_ID: \$\{\{ inputs\.integration-postgres-tests != '' && format\(/);
   assert.match(plan, /\$\{POSTGRES_ID:\+"real-postgres-v1" "\$POSTGRES_ID"\}/);
 });
+
+test("an empty test command is refused: the tests already left the PGlite legs", () => {
+  const run = postgres.slice(at(postgres, "- name: Run the real-PostgreSQL tests"));
+  assert.match(run, /if \[ -z "\$\{CMD\/\/ \/\}" \]; then/);
+  assert.match(run, /exit 1/);
+});
+
+test("a pattern without a plan warns that the race tests stay on the PGlite legs", () => {
+  const warn = plan.slice(at(plan, "- name: Warn that the real-PostgreSQL tests cannot be split off"));
+  assert.match(warn.slice(0, 400), /inputs\.integration-postgres-tests != '' && inputs\.affected-plan-config == ''/);
+});
