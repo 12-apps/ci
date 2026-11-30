@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+/**
+ * The real-PostgreSQL job (`integration-postgres-tests`, FUT-5902): the
+ * integration tests that need several connections racing for one lock run on
+ * a PostgreSQL started from the runner's binaries, planned by the integration
+ * lane's OWN selection. Each invariant below is order- or condition-sensitive:
+ *
+ *   1. off unless the caller names a pattern — every other caller unchanged;
+ *   2. the split sits right after the selection and BEFORE skip-green and the
+ *      timing ledger, so the PGlite legs never get a file that only skips
+ *      there, and the job runs exactly what the lane chose;
+ *   3. affected-plan leaves the upload to the filtered path while the split
+ *      is on (one artifact name cannot hold two documents);
+ *   4. the PGlite side sizes from what is left; a reused verdict empties BOTH;
+ *   5. on a pull request the job runs only with a plan and a non-zero count —
+ *      never a whole run because a plan was missing;
+ *   6. the lane verdict waits on the job and refuses its failure;
+ *   7. its configuration joins the verdict key only when it is on.
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const tests = readFileSync(join(here, "..", "monorepo-tests.yml"), "utf8");
+
+function job(text, name) {
+  const start = text.indexOf(`\n  ${name}:\n`);
+  assert.notEqual(start, -1, `no job ${name}`);
+  const next = text.slice(start + 1).search(/\n {2}[a-z][a-z0-9-]*:\n/);
+  return next === -1 ? text.slice(start) : text.slice(start, start + 1 + next);
+}
+
+const plan = job(tests, "integration-plan");
+const postgres = job(tests, "integration-postgres");
+const verdict = job(tests, "integration-verdict");
+const at = (text, needle) => {
+  const i = text.indexOf(needle);
+  assert.notEqual(i, -1, `missing: ${needle}`);
+  return i;
+};
+
+test("off by default: the pattern defaults to empty and gates both the split and the job", () => {
+  const input = tests.slice(at(tests, "      integration-postgres-tests:\n"));
+  assert.match(input.slice(0, 600), /default: ''/);
+  const split = plan.slice(at(plan, "- name: Split off the tests that need a real PostgreSQL"));
+  assert.match(split.slice(0, 400), /inputs\.integration-postgres-tests != ''/);
+  assert.match(postgres, /inputs\.integration-postgres-tests != ''/);
+});
+
+test("the split comes right after the selection and before skip-green, the timing ledger and the upload", () => {
+  const affected = at(plan, "id: affected");
+  const split = at(plan, "id: postgres");
+  const filter = at(plan, "id: skipgreen");
+  const timings = at(plan, "id: timings");
+  const upload = at(plan, "- name: Upload the filtered plan");
+  assert.ok(affected < split && split < filter && filter < timings && timings < upload);
+  assert.match(plan, /mode: split\n\s+plan: affected-plan\.integration\.json/);
+});
+
+test("affected-plan leaves the upload to the filtered path while the split is on, which uploads", () => {
+  assert.match(plan, /upload-artifact: \$\{\{ inputs\.skip-green == '' && inputs\.integration-timings-ledger == '' && inputs\.integration-postgres-tests == '' \}\}/);
+  const upload = plan.slice(at(plan, "- name: Upload the filtered plan"));
+  assert.match(upload.slice(0, 500), /\|\| inputs\.integration-postgres-tests != ''\)/);
+  const own = plan.slice(at(plan, "- name: Upload the real-PostgreSQL plan"));
+  assert.match(own.slice(0, 300), /name: affected-plan-integration-postgres/);
+  assert.match(own.slice(0, 300), /if-no-files-found: error/);
+});
+
+test("the PGlite side sizes from what is left, and a reused verdict empties the real-PostgreSQL job too", () => {
+  const list = plan.slice(at(plan, "- name: Compute the shard list"));
+  assert.match(list, /PLAN_ASKED: \$\{\{ steps\.postgres\.outcome == 'success' && steps\.postgres\.outputs\.rest-shard-total \|\| steps\.affected\.outputs\.shard-total \}\}/);
+  const hit = list.indexOf('if [ "$VERDICT_HIT" = "true" ]; then POSTGRES_COUNT=0; fi');
+  const out = list.indexOf('echo "postgres-count=${POSTGRES_COUNT:-0}"');
+  assert.ok(hit !== -1 && out !== -1 && hit < out);
+  assert.match(plan, /postgres-count: \$\{\{ steps\.plan\.outputs\.postgres-count \}\}/);
+});
+
+test("on a pull request the job needs a plan and a non-zero count; it reads its OWN plan", () => {
+  assert.match(postgres, /needs: integration-plan/);
+  assert.match(postgres, /inputs\.affected-plan-config != ''/);
+  assert.match(postgres, /needs\.integration-plan\.outputs\.postgres-count != ''/);
+  assert.match(postgres, /needs\.integration-plan\.outputs\.postgres-count != '0'/);
+  assert.match(postgres, /name: affected-plan-integration-postgres\n\s+path: \.affected-plan/);
+  assert.match(postgres, /AFFECTED_PLAN_FILE: \$\{\{ github\.event_name == 'pull_request' && format\('\{0\}\/\.affected-plan\/affected-plan\.integration-postgres\.json'/);
+  // Never the PGlite legs' plan.
+  assert.doesNotMatch(postgres, /affected-plan\.integration\.json/);
+  assert.match(postgres, /timeout-minutes: \$\{\{ inputs\.integration-timeout-minutes \}\}/);
+});
+
+test("the job starts PostgreSQL before running, and a run that executed nothing fails", () => {
+  const start = at(postgres, "mode: start");
+  const run = at(postgres, "- name: Run the real-PostgreSQL tests");
+  const guard = at(postgres, "- name: Verify the real-PostgreSQL tests executed");
+  assert.ok(start < run && run < guard);
+  assert.match(postgres, /uses: 12-apps\/ci\/\.github\/actions\/vitest-signal-guard@v2/);
+});
+
+test("the lane verdict waits on the job and records nothing over its failure", () => {
+  assert.match(verdict, /needs: \[integration-plan, integration-tests, integration-signal, integration-postgres\]/);
+  assert.match(verdict, /needs\.integration-postgres\.result != 'failure'/);
+  assert.match(verdict, /needs\.integration-postgres\.result != 'cancelled'/);
+});
+
+test("the job's configuration joins the verdict key only when it is on", () => {
+  assert.match(plan, /POSTGRES_ID: \$\{\{ inputs\.integration-postgres-tests != '' && format\(/);
+  assert.match(plan, /\$\{POSTGRES_ID:\+"real-postgres-v1" "\$POSTGRES_ID"\}/);
+});

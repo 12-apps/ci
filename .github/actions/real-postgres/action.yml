@@ -1,0 +1,190 @@
+name: 'Real PostgreSQL for the integration lane'
+description: >-
+  Run the integration tests that need a REAL PostgreSQL — several connections
+  racing for one lock, which an in-process, single-connection database (PGlite)
+  can never stage — in a job of their own, planned by the integration lane's
+  own selection.
+
+  `split` (in the integration plan job, right after the selection, before any
+  skip-green filter or timing): moves the selected tests matching `pattern`
+  out of the plan into `out`. The PGlite legs never see them; the
+  real-PostgreSQL job runs exactly them. Fails on a pattern that does not
+  compile.
+
+  `start` (in the real-PostgreSQL job, after the install): starts PostgreSQL
+  from the runner's own binaries (no container: ~1 s), restores the database
+  already migrated from a cache keyed on the migrations (a pg_dump), and runs
+  the caller's migrate command only on a miss, then saves the dump. Exports
+  the URL (and, with `log-env`, the statement log) under the names the
+  caller's tests read.
+
+  See README.md beside this file.
+
+inputs:
+  mode:
+    description: '`split` or `start`.'
+    required: true
+  plan:
+    description: '`split`: the plan JSON to rewrite in place.'
+    required: false
+    default: ''
+  pattern:
+    description: '`split`: a JavaScript regular expression over the plan''s test paths.'
+    required: false
+    default: ''
+  out:
+    description: '`split`: where to write the real-PostgreSQL plan.'
+    required: false
+    default: ''
+  migrations-glob:
+    description: '`start`: hashFiles() pattern covering every committed migration. Keys the dump cache; must match at least one file.'
+    required: false
+    default: ''
+  migrate-command:
+    description: >-
+      `start`: shell run on a cache miss to migrate the empty database. It
+      receives the database URL in DATABASE_URL (and in `url-env`).
+    required: false
+    default: ''
+  url-env:
+    description: '`start`: the environment variable the tests read the URL from.'
+    required: false
+    default: 'DATABASE_URL'
+  log-env:
+    description: >-
+      `start`: when set, PostgreSQL logs every statement with `%a|%p|` as the
+      line prefix, and the log file's path is exported under this name.
+    required: false
+    default: ''
+  port:
+    description: '`start`: TCP port on 127.0.0.1.'
+    required: false
+    default: '55433'
+  version:
+    description: '`start`: the major to install when the runner has no PostgreSQL (the slow fallback).'
+    required: false
+    default: '16'
+
+outputs:
+  count:
+    description: '`split`: tests moved to the real-PostgreSQL plan.'
+    value: ${{ steps.split.outputs.count }}
+  rest-count:
+    description: '`split`: tests left in `plan`.'
+    value: ${{ steps.split.outputs.rest-count }}
+  rest-shard-total:
+    description: '`split`: legs the rest of the plan asks for; 0 when nothing is left.'
+    value: ${{ steps.split.outputs.rest-shard-total }}
+  url:
+    description: '`start`: the database URL.'
+    value: ${{ steps.start.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Split the plan
+      id: split
+      if: ${{ inputs.mode == 'split' }}
+      shell: bash
+      env:
+        PLAN: ${{ inputs.plan }}
+        PATTERN: ${{ inputs.pattern }}
+        OUT: ${{ inputs.out }}
+      run: node "$GITHUB_ACTION_PATH/split.mjs" --plan "$PLAN" --pattern "$PATTERN" --out "$OUT"
+
+    - name: Check the inputs
+      if: ${{ inputs.mode == 'start' }}
+      shell: bash
+      env:
+        URL_ENV: ${{ inputs.url-env }}
+        LOG_ENV: ${{ inputs.log-env }}
+        MIGRATE_CMD: ${{ inputs.migrate-command }}
+        MIGRATIONS_HASH: ${{ hashFiles(inputs.migrations-glob) }}
+      run: |
+        set -euo pipefail
+        # Both names are written to GITHUB_ENV: anything but a plain name is refused.
+        for name in "$URL_ENV" ${LOG_ENV:+"$LOG_ENV"}; do
+          [[ "$name" =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "::error title=real-postgres::'$name' is not an environment variable name."; exit 1; }
+        done
+        [ -n "$MIGRATE_CMD" ] || { echo "::error title=real-postgres::migrate-command is required."; exit 1; }
+        # An empty hash would key every consumer's dump alike: refuse it.
+        [ -n "$MIGRATIONS_HASH" ] || { echo "::error title=real-postgres::migrations-glob matched no file."; exit 1; }
+
+    - name: Start PostgreSQL
+      id: start
+      if: ${{ inputs.mode == 'start' }}
+      shell: bash
+      env:
+        PG_ROOT: ${{ runner.temp }}/real-postgres
+        PG_PORT: ${{ inputs.port }}
+        PG_DATABASE: app
+        PG_LOG_ALL: ${{ inputs.log-env != '' }}
+        PG_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/start.sh"
+
+    # The dump is keyed on what it was built from: the PostgreSQL major that
+    # wrote it and every committed migration. A new migration is a miss, which
+    # replays them all once and saves the dump the next run restores.
+    - name: Restore the migrated database
+      id: dump
+      if: ${{ inputs.mode == 'start' }}
+      uses: actions/cache/restore@v4
+      with:
+        path: .real-postgres-cache/migrated.dump
+        key: real-postgres-dump-v1-pg${{ steps.start.outputs.version }}-${{ hashFiles(inputs.migrations-glob) }}
+
+    - name: Load the schema
+      id: load
+      if: ${{ inputs.mode == 'start' }}
+      shell: bash
+      env:
+        HIT: ${{ steps.dump.outputs.cache-hit }}
+        BIN: ${{ steps.start.outputs.bin }}
+        URL: ${{ steps.start.outputs.url }}
+        MIGRATE_CMD: ${{ inputs.migrate-command }}
+      run: |
+        set -euo pipefail
+        started=$(date +%s%N)
+        if [ "$HIT" = "true" ]; then
+          "$BIN/pg_restore" --no-owner --exit-on-error -j 4 -d "$URL" .real-postgres-cache/migrated.dump
+          how="restored the migrated dump"
+        else
+          DATABASE_URL="$URL" bash -e -o pipefail -c "$MIGRATE_CMD"
+          mkdir -p .real-postgres-cache
+          "$BIN/pg_dump" -Fc -d "$URL" -f .real-postgres-cache/migrated.dump
+          how="migrated (cache miss) and dumped"
+        fi
+        seconds=$(awk -v ns="$(( $(date +%s%N) - started ))" 'BEGIN { printf "%.1f", ns / 1e9 }')
+        echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+        echo "[real-postgres] $how in ${seconds}s"
+
+    - name: Save the migrated database
+      if: ${{ inputs.mode == 'start' && steps.dump.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v4
+      with:
+        path: .real-postgres-cache/migrated.dump
+        key: real-postgres-dump-v1-pg${{ steps.start.outputs.version }}-${{ hashFiles(inputs.migrations-glob) }}
+
+    - name: Export the database to the tests
+      if: ${{ inputs.mode == 'start' }}
+      shell: bash
+      env:
+        URL_ENV: ${{ inputs.url-env }}
+        LOG_ENV: ${{ inputs.log-env }}
+        URL: ${{ steps.start.outputs.url }}
+        LOG: ${{ steps.start.outputs.log }}
+        VERSION: ${{ steps.start.outputs.version }}
+        START_SECONDS: ${{ steps.start.outputs.start-seconds }}
+        LOAD_SECONDS: ${{ steps.load.outputs.seconds }}
+        HIT: ${{ steps.dump.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        echo "$URL_ENV=$URL" >> "$GITHUB_ENV"
+        if [ -n "$LOG_ENV" ]; then echo "$LOG_ENV=$LOG" >> "$GITHUB_ENV"; fi
+        {
+          echo "### Real PostgreSQL"
+          echo
+          echo "| PostgreSQL | start | schema | from cache |"
+          echo "|---|---|---|---|"
+          echo "| $VERSION | ${START_SECONDS}s | ${LOAD_SECONDS}s | ${HIT:-false} |"
+        } >> "$GITHUB_STEP_SUMMARY"

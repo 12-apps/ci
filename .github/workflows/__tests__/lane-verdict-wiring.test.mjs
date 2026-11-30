@@ -107,7 +107,7 @@ test("the record is post-matrix and only ever made by a run that earned it", () 
     // merged total ran a test, so a lane that proved nothing must record nothing.
     assert.match(
       verdict,
-      new RegExp(`needs: \\[${lane}-plan, ${lane}-tests, ${lane}-signal\\]`),
+      new RegExp(`needs: \\[${lane}-plan, ${lane}-tests, ${lane}-signal${lane === "integration" ? ", integration-postgres" : ""}\\]`),
       `${lane}-verdict must wait on the matrix and the signal`,
     );
     assert.match(verdict, new RegExp(`needs\\.${lane}-tests\\.result == 'success'`));

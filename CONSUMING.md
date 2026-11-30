@@ -935,6 +935,48 @@ Two things to know before raising it:
   not cancel the others, or the post-merge safety net reports a partial
   inventory of what actually broke.
 
+### Integration tests on a real PostgreSQL (opt-in)
+
+A test that needs several connections racing for one lock — a row lock, a
+deadlock, a unique index two writers hit at once — cannot run on PGlite, which
+is one in-process connection: it can only skip there, and a skip is green.
+`integration-postgres-tests` gives those tests a job of their own,
+**Integration Tests · PostgreSQL**, planned by the integration lane's OWN
+selection:
+
+```yaml
+      affected-plan-config: .affected-plan.json      # required: the split reads the plan
+      integration-postgres-tests: '\.postgres\.integration\.test\.ts$'
+      integration-postgres-command: INTEGRATION_MAX_FORKS=1 node scripts/ci-planned-tests.mjs --lane integration
+      integration-postgres-full-command: INTEGRATION_MAX_FORKS=1 pnpm vitest run --config tests/integration/vitest.integration.config.ts $(git ls-files '*.postgres.integration.test.ts')
+      integration-postgres-migrations: packages/prisma/prisma/migrations/**/migration.sql
+      integration-postgres-migrate-command: pnpm --filter @repo/prisma prisma:deploy
+      integration-postgres-url-env: RACE_DATABASE_URL   # default DATABASE_URL
+      integration-postgres-log-env: RACE_DATABASE_LOG   # optional: log every statement, `%a|%p|` prefix
+```
+
+- **Planning.** On a pull request the integration plan job moves the selected
+  files matching the pattern out of the integration plan — right after the
+  selection, before skip-green and the timing ledger — into the
+  `affected-plan-integration-postgres` artifact. The PGlite legs never see them;
+  the job runs exactly them, reading that plan through `AFFECTED_PLAN_FILE`,
+  as `integration-command` reads its own. None selected, no job. The
+  whole-inventory refusal already judged the full selection.
+- **Execution.** PostgreSQL starts from the runner's own binaries (no
+  container, ~1 s; ubuntu-latest has it, the fleet image bakes it in). The
+  migrated schema is a `pg_dump` cached on the PostgreSQL major and the
+  migrations' hash: restored in ~1 s, and `integration-postgres-migrate-command`
+  runs only on a miss. The URL is exported under `integration-postgres-url-env`.
+  On a push or a full run the job runs `integration-postgres-full-command`.
+- **Conclusion.** With `integration-junit-reports`, a run that executed no test
+  fails (these tests skip without the URL). `Integration Verdict` waits on the
+  job and records nothing over its failure, and the job's configuration joins
+  the lane verdict key.
+- **One job, files one at a time** is the caller's to ask for in its command:
+  suites that count a connection's statements read ONE shared log.
+
+The action and its measurements: `.github/actions/real-postgres/README.md`.
+
 ## B. Required in the consumer repo
 
 - **Per-package turbo `outputs`** — the cross-run `.turbo` cache restores only
