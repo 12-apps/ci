@@ -126,6 +126,13 @@ test("no workflow outside the list reads or declares memory-runner", () => {
   }
 });
 
+test("the pool the input's description points to is documented", () => {
+  assert.match(source, /\(scripts\/runner-host, a memory pool\)/);
+  const readme = readFileSync(new URL("../../../scripts/runner-host/README.md", import.meta.url), "utf8");
+  assert.match(readme, /^## A memory pool$/m);
+  assert.match(readme, /SLOTS_PER_HOST=1 HOST_SLOTS=1/);
+});
+
 test("the hosted self-test executes this suite", () => {
   assert.match(read("self-test.yml"), /^        run: node --test \.github\/workflows\/__tests__\/memory-runner\.test\.mjs$/m);
 });
