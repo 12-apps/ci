@@ -67,6 +67,23 @@ on:
         type: string
         required: false
         default: ''
+      memory-runner:
+        description: >-
+          Runner label for the Type Check job only. A full type check of a
+          large monorepo can need more memory than a 4-core, ~14 GB slot holds
+          (future-pay FUT-6047: web 10.7 GB beside admin 3.5 GB, prisma 3.2
+          GB and the rest, up to ten tsc at once, OOM-killed 1 in 15 cold runs
+          on a 14.1 GB slot and none on a 28 GB one), so a consumer with a
+          fleet can send this job to a pool of memory-sized slots
+          (scripts/runner-host, a memory pool). The caller decides when: an
+          expression such as `github.event_name != 'pull_request' && vars.X
+          || ''` sends only the full type check. Empty (the default) runs it
+          where every other job of this workflow runs, so a caller that
+          passes nothing sees no change. When set, it wins over `runner` for
+          this job only.
+        type: string
+        required: false
+        default: ''
       runner:
         description: >-
           Runner label for every job. A nonempty caller value overrides
@@ -1139,7 +1156,8 @@ jobs:
 
   type-check:
     name: Type Check
-    runs-on: ${{ inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # memory-runner first: future-pay FUT-6047 (memory-runner.test.mjs).
+    runs-on: ${{ inputs.memory-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.type-check-timeout-minutes }}

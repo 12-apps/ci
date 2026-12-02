@@ -469,6 +469,43 @@ Measure it apart from the light pool: FUT-4944 waits for the light pool's
 verdict (E-153) before the medium pool's first day, so the two are never
 measured on the same day.
 
+## A memory pool
+
+One job outgrows the 4-core, ~14 GB slot: a large monorepo's full type check
+(future-pay FUT-6047). On an m host (32 GB, two slots) every cold run of
+future-pay's `Static / Type Check` off a pull request peaks at 100% of
+`limitMiB` and about 1 in 15 is OOM-killed by the kernel (exit 137, no V8
+heap error): web's `tsc` alone is 10.7 GB and turbo starts up to ten at once.
+On an r host (64 GB, two slots of ~28 GB) the same job peaks at 15-19 GB and
+nothing dies. The main fleet mixes m and r types and spot picks, so which one
+a job gets is luck. A **memory pool** is a fleet made the same way as the
+medium pool, whose only types are memory-sized:
+
+- the same image and scaler, deployed again under its own label
+  (`future-pay-ci-memory`, `ci-runner-scale-memory`), as in the medium pool's
+  steps with `memory` for `medium` in every name;
+- `INSTANCE_TYPES` of 4-vCPU, 32 GB r types (`r7a.xlarge,r6a.xlarge,r7i.xlarge,r6i.xlarge`)
+  with `SLOTS_PER_HOST=1 HOST_SLOTS=1`: one slot of 4 pinned cores and 90% of
+  32 GB, the shape of a main-fleet slot on an r host at half that host's price;
+  AMD first with `SPOT_STRATEGY=capacity-optimized-prioritized TYPE_PRIORITY=r7a.xlarge,r6a.xlarge`
+  as on the main fleet (FUT-4427);
+- the reusable workflow `monorepo-static.yml` takes `memory-runner` and sends
+  only Type Check to it (`.github/workflows/__tests__/memory-runner.test.mjs`).
+  The caller chooses when, for example only off a pull request:
+  `memory-runner: ${{ github.event_name != 'pull_request' && vars.CI_MEMORY_RUNNER || '' }}`.
+  Empty, the job runs where it runs today, so the input can land before the pool.
+
+```bash
+RUNNER_LABEL=future-pay-ci-memory FUNCTION_NAME=ci-runner-scale-memory HOST_LABELS=future-pay-ci-memory \
+WEBHOOK_SECRET_PARAMETER=/ci-runner/webhook-secret-future-pay-ci-memory CREATE_WEBHOOK=0 \
+INSTANCE_TYPES=r7a.xlarge,r6a.xlarge,r7i.xlarge,r6i.xlarge SLOTS_PER_HOST=1 HOST_SLOTS=1 \
+SPOT_STRATEGY=capacity-optimized-prioritized TYPE_PRIORITY=r7a.xlarge,r6a.xlarge \
+  ./deploy.sh   # with AWS_REGION, REPOSITORY, AMI_ID, REGIONS, the network and the caps as in the light pool's step 4
+```
+
+Then the consumer's variable (`CI_MEMORY_RUNNER=future-pay-ci-memory`) turns
+it on, and deleting the variable turns it off at once.
+
 ## What stays on GitHub's runners
 
 (`expo-apk.yml`'s `apk` job moved to the fleet: the image carries the Android

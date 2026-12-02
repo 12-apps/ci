@@ -8,11 +8,12 @@ const workflows = new Map([
 ]);
 const expected = "inputs.runner || vars.CI_RUNNER || 'ubuntu-latest'";
 
-// A job light-runner.test.mjs (medium-runner.test.mjs) lists reads
-// `inputs.light-runner` (`inputs.medium-runner`) first; that suite pins it.
+// A job light-runner.test.mjs (medium-runner.test.mjs, memory-runner.test.mjs)
+// lists reads `inputs.light-runner` (`inputs.medium-runner`, `inputs.memory-runner`)
+// first; that suite pins it.
 // With no such label the job falls through to the same choice.
 function expressions(source) {
-  return [...source.matchAll(/^    runs-on: \$\{\{ (.*?) \}\}$/gm)].map((m) => m[1].replace(/^inputs\.(?:light|medium)-runner \|\| /, ''));
+  return [...source.matchAll(/^    runs-on: \$\{\{ (.*?) \}\}$/gm)].map((m) => m[1].replace(/^inputs\.(?:light|medium|memory)-runner \|\| /, ''));
 }
 
 function choose(expression, runner, inherited) {
