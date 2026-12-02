@@ -279,6 +279,22 @@ on:
         type: string
         required: false
         default: ''
+      type-check-legs:
+        description: >-
+          Off a pull request only: the full type check as parallel jobs, one
+          slot each, so their memory peaks no longer add up in one slot. A
+          JSON array of legs, each {"name": "<job name>", "filter": "<turbo
+          --filter=… arguments, space-separated>", "save-cache": false?}.
+          Each leg runs `turbo run check-types <filter>`; the legs' filters
+          should partition the workspace. Only legs without "save-cache":
+          false write the turbo cache (the cache pull requests restore), so
+          exactly one leg should keep it. future-pay FUT-6001: web's 10.9 GB
+          type check in a job of its own, the other 33 packages in another
+          (log `the-full-type-check-runs-as-two-jobs`). Empty (the default),
+          or any pull request: one job named Type Check, as before.
+        type: string
+        required: false
+        default: ''
       lint-fingerprint-command:
         description: >-
           OPT-IN. Shell that prints a hex hash of every tracked path that can
@@ -1155,7 +1171,14 @@ jobs:
 
 
   type-check:
-    name: Type Check
+    # One leg, named Type Check, unless `type-check-legs` splits the full type
+    # check (off a pull request only) into jobs of their own:
+    # type-check-legs.test.mjs.
+    name: ${{ matrix.leg.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON((github.event_name != 'pull_request' && inputs.type-check-legs) || '[{"name":"Type Check","filter":""}]') }}
     # memory-runner first: future-pay FUT-6047 (memory-runner.test.mjs).
     runs-on: ${{ inputs.memory-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
@@ -1369,6 +1392,7 @@ jobs:
         env:
           SELECTION_BASE: ${{ steps.selection.outputs.base-sha }}
           TYPE_CHECK_ALONE: ${{ inputs.type-check-alone }}
+          LEG_FILTER: ${{ matrix.leg.filter }}
         # PR: --affected (turbo still builds each affected package's upstream
         # deps first, so cross-package type errors are caught). Push: everything.
         # Off a PR, each `type-check-alone` package runs in a turbo invocation
@@ -1378,6 +1402,16 @@ jobs:
           set -o pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$SELECTION_BASE" ]; then
             pnpm turbo run check-types --affected 2>&1 | tee typecheck.log
+          elif [ -n "${LEG_FILTER// /}" ]; then
+            # A `type-check-legs` leg: its own --filter arguments, nothing else.
+            read -ra leg <<< "$LEG_FILTER"
+            for arg in "${leg[@]}"; do
+              case "$arg" in
+                --filter=?*) ;;
+                *) echo "::error::type-check-legs: '$arg' is not a --filter=… argument"; exit 2 ;;
+              esac
+            done
+            pnpm turbo run check-types "${leg[@]}" 2>&1 | tee typecheck.log
           elif [ -n "${TYPE_CHECK_ALONE// /}" ]; then
             rest=()
             for pkg in $TYPE_CHECK_ALONE; do rest+=("--filter=!$pkg"); done
@@ -1400,8 +1434,12 @@ jobs:
       #
       # No status function: a lane that failed has nothing worth publishing as
       # the branch's warm state.
+      #
+      # One leg writes it: a leg with `"save-cache": false` (type-check-legs)
+      # holds only its own packages' entries, and two legs would race for the
+      # same key.
       - name: Save turbo cache
-        if: ${{ (github.event_name != 'pull_request') && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
+        if: ${{ (github.event_name != 'pull_request') && matrix.leg.save-cache != false && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: .turbo
