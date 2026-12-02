@@ -91,11 +91,14 @@ test("report: CPU, waits and disk are the deltas since the job started", () => {
   c.set("io.stat", `259:0 rbytes=${300 * MiB} wbytes=${100 * MiB} rios=7000 wios=3000 dbytes=0 dios=0\n`);
   writeFileSync(path.join(c.dir, "peaks"), `${5000 * MiB} ${4000 * MiB} 3500 2400 180\n`);
 
-  const r = c.run("report");
+  // The report reads the clock 500 ms after the real start: injected, because
+  // the wall clock can step backwards between two reads on a hosted VM
+  // (wallMs 9131 against a 10,000 ms move, twice on ci#240).
+  const r = spawnSync("bash", [SCRIPT, "report"], { env: { ...c.env, CI_USAGE_NOW_MS: String(t0 + 500) }, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   const u = usageLine(r.stdout);
   assert.equal(u.runner, "us-east-2a-ip-10-0-1-5-2");
-  assert.ok(u.wallMs >= 10_000 && u.wallMs < 12_000, `wallMs ${u.wallMs}`);
+  assert.equal(u.wallMs, 10_500);
   assert.equal(u.cpuSec, 20);
   assert.ok(u.avgCores > 1.6 && u.avgCores <= 2.0, `avgCores ${u.avgCores}`);
   assert.ok(u.cpuWaitPct > 40 && u.cpuWaitPct <= 50, `cpuWaitPct ${u.cpuWaitPct}`);

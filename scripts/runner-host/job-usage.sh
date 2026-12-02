@@ -45,14 +45,17 @@
 # /run/ci-runner-usage), CI_USAGE_UPTIME (default /proc/uptime),
 # CI_USAGE_NETDEV (default /proc/net/dev),
 # CI_USAGE_INTERVAL (sampler period in seconds, default 1),
-# CI_USAGE_WINDOW_MS (rate window, default 5000).
+# CI_USAGE_WINDOW_MS (rate window, default 5000), CI_USAGE_NOW_MS (the clock).
 
 cg="${CI_USAGE_CGROUP:-/sys/fs/cgroup}"
 dir="${CI_USAGE_DIR:-/run/ci-runner-usage}"
 uptime_file="${CI_USAGE_UPTIME:-/proc/uptime}"
 window_ms="${CI_USAGE_WINDOW_MS:-5000}"
 
-now_ms() { date +%s%3N; }
+# CI_USAGE_NOW_MS (tests only): the clock's reading, so a test's arithmetic
+# never depends on the wall clock, which a time sync can step backwards
+# between two reads (a GitHub-hosted VM did, by ~0.87 s: ci#240's Self Tests).
+now_ms() { if [[ "${CI_USAGE_NOW_MS:-}" =~ ^[0-9]+$ ]]; then echo "$CI_USAGE_NOW_MS"; else date +%s%3N; fi; }
 # `key value` files: memory.stat, cpu.stat, memory.events.
 field() { awk -v k="$2" '$1 == k { print $2; found = 1; exit } END { if (!found) print 0 }' "$cg/$1" 2>/dev/null || echo 0; }
 # PSI: the cumulative stall in microseconds, `some` or `full`.
