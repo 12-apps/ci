@@ -43,6 +43,12 @@ try {
   out = { digit: null, experiment: "", reason: "assignment failed" };
 }
 const reason = [out.reason, ...notes].join("; ");
-console.log(`ci-experiment run=${env.RUN_ID} digit=${out.digit ?? "-"} experiment=${out.experiment || "control"} reason="${reason}"`);
+const line = `ci-experiment run=${env.RUN_ID} digit=${out.digit ?? "-"} experiment=${out.experiment || "control"} reason="${reason}"`;
+console.log(line);
+// Opt-in (`annotate: 'true'`): the same line as a notice annotation, which the
+// GraphQL API serves for a hundred runs in one query (CheckRun.annotations),
+// so a reader learns each run's bucket without downloading one log per run.
+// The workflow-command message escapes %, CR and LF.
+if (env.ANNOTATE === "true") console.log(`::notice title=ci-experiment::${line.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`);
 if (notes.length) console.log(`::warning title=CI experiment bucket::${notes.join("; ")} - this run is control`);
 if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `experiment=${out.experiment}\ndigit=${out.digit ?? ""}\n`);
