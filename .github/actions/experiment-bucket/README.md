@@ -21,6 +21,10 @@ against a week after it (future-pay FUT-5641).
 
 Output `experiment` (`''` for control) and `digit`. Log line:
 `ci-experiment run=<id> digit=<d> experiment=<name|control> reason="…"`.
+With `annotate: 'true'` (monorepo-static: `experiments-annotate: true`) the
+same line is also a notice annotation on the job, so a reader takes a hundred
+runs' buckets from one GraphQL query (`CheckRun.annotations`) instead of one
+log download per run. Opt-in, off by default.
 
 The consumer validates its own policy over the registry (when experiments may
 start, how often a share may change); this action only applies it.

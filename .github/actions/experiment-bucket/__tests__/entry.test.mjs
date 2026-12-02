@@ -107,3 +107,19 @@ test("a registry that makes the assignment throw leaves the run in control and e
   assert.equal(r.err, null);
   assert.match(r.out, /^experiment=/m);
 });
+
+test("annotate: 'true' also publishes the line as a notice annotation; off by default", async () => {
+  const routes = {
+    "/repos/o/r/actions/runs/1239": { created_at: "2026-11-28T12:00:00Z" },
+    "/repos/o/r/contents/.github/ci-experiments.json": JSON.stringify(registry),
+  };
+  const on = await fakeApi(routes);
+  const a = await run({ GITHUB_API_URL: on.url, RUN_ID: "1239", ANNOTATE: "true" });
+  on.server.close();
+  assert.match(a.stdout, /^::notice title=ci-experiment::ci-experiment run=1239 digit=9 experiment=probe reason="assigned"$/m);
+  const off = await fakeApi(routes);
+  const b = await run({ GITHUB_API_URL: off.url, RUN_ID: "1239" });
+  off.server.close();
+  assert.doesNotMatch(b.stdout, /::notice/);
+  assert.match(b.stdout, /ci-experiment run=1239 digit=9 experiment=probe/);
+});

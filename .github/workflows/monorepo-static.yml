@@ -240,6 +240,16 @@ on:
         type: string
         required: false
         default: ''
+      experiments-annotate:
+        description: >-
+          true also publishes the bucket's `ci-experiment run=… digit=…
+          experiment=…` line as a notice annotation on Detect Changes, which
+          the GraphQL API serves for a hundred runs per query, so a report
+          needs no log download per run. Off by default (the notice shows on
+          every pull request run's checks).
+        type: boolean
+        required: false
+        default: false
       type-check-alone:
         description: >-
           Space-separated packages whose check-types runs by itself, after
@@ -541,6 +551,7 @@ jobs:
         with:
           file: ${{ inputs.experiments-file }}
           off: ${{ inputs.experiments-off }}
+          annotate: ${{ inputs.experiments-annotate && 'true' || 'false' }}
 
       # Resolved before the checkout, because the checkout's depth depends on
       # the answer. Empty unless the caller opted in AND this pull request is
