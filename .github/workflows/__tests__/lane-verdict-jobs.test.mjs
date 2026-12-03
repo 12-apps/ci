@@ -123,7 +123,10 @@ for (const { file, job, lane, input } of JOBS) {
     const gate = all.some((s) => /\n\s+id: green\n/.test(s.block)) ? String.raw` && steps\.green\.outputs\.empty != 'true'` : "";
     for (const s of all) {
       if (/actions\/cache\/save@/.test(s.block) && /turbo-/.test(s.block)) {
-        assert.match(s.block, new RegExp(String.raw`if: \$\{\{ \(github\.event_name != 'pull_request'\) && steps\.lane-verdict\.outputs\.hit != 'true'${gate} \}\}`));
+        // type-check-legs (type-check-legs.test.mjs) adds its one-writer leg
+        // condition between the two; it never replaces either.
+        const leg = job === "type-check" ? String.raw` && matrix\.leg\.save-cache != false` : "";
+        assert.match(s.block, new RegExp(String.raw`if: \$\{\{ \(github\.event_name != 'pull_request'\)${leg} && steps\.lane-verdict\.outputs\.hit != 'true'${gate} \}\}`));
       }
     }
   });

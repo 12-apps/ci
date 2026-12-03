@@ -1998,6 +1998,30 @@ check runs every other package first, in parallel, then that one by itself:
 Pull requests (`--affected`) are unchanged. It costs the full run the length of
 that package's own check, since nothing runs beside it.
 
+`type-check-legs` does the same split in parallel, one slot per leg, so neither
+the peaks nor the wall times add up. Each leg is a job of its own, named by the
+leg, running `turbo run check-types <filter>`; the filters should partition the
+workspace, and exactly one leg writes the turbo cache pull requests restore:
+
+```yaml
+  static:
+    uses: 12-apps/ci/.github/workflows/monorepo-static.yml@v2
+    with:
+      type-check-legs: >-
+        [{"name": "Type Check", "filter": "--filter=!web"},
+         {"name": "Type Check · web", "filter": "--filter=web", "save-cache": false}]
+```
+
+Off a pull request only: a pull request, and a caller that passes nothing, keep
+one job named Type Check. A leg's filter takes only `--filter=…` arguments; the
+job fails on anything else. Each extra leg pays its own checkout, install and
+pre-typecheck command (about a minute on future-pay's fleet).
+
+**A slot that runs out of memory is a lane to fix, never a bigger machine to
+buy** (future-pay's owner, 2026-12-02). Split the work with `type-check-legs`,
+cap what runs at once (`TURBO_CONCURRENCY` from `pre-typecheck-command`), or
+shrink the program; `memory-runner` is deprecated for that reason.
+
 # Running your own gate scripts
 
 `package-gates.yml` runs the gate scripts a consumer already owns. It supplies
