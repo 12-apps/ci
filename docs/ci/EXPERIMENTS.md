@@ -945,7 +945,9 @@ over future-pay's tree (main), same env as its `ci.yml` passes.
   segment(s), 342 co-located .e2e.ts spec(s); 0 grandfathered.`, content `OK: 342 .e2e.ts spec(s)
   scanned; 3 weak (all grandfathered); 3 listed.`
 - `node --test` over the new suite: 13/13. Counterexamples: with coverage's failure exit removed,
-  3 cases fail; with the ratchet's prefix match narrowed to an exact match, 1 case fails.
+  3 cases fail; with the ratchet's prefix match narrowed to an exact match, 1 case fails; with
+  `ratchet.sh`'s errexit dropped (a failed fetch then ratchets on a stale base), 1 case fails.
+  `ratchet.sh` runs under `set -eo pipefail`, as the runner ran the old step.
 - The static workflow suites: 754/754.
 
 **Regression watch:** future-pay's next `Static Gates` runs on `@v2`: the four steps print the

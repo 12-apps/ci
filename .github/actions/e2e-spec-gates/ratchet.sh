@@ -5,7 +5,7 @@
 # SKIP_FETCH=1 when the checkout already holds origin/$BASE_REF (a local
 # pre-push). Moved from quality.yml's two "Enforce exceptions ratchet" steps
 # (FUT-6116); the behaviour is unchanged.
-set -o pipefail
+set -eo pipefail
 mode="${1:-}"
 case "$mode" in
   coverage|content) ;;
@@ -26,8 +26,9 @@ merge_base="$(git merge-base "origin/$BASE_REF" HEAD)" || {
 # Distinguish "absent at base" (BASE_EXISTED=0 → this PR establishes the
 # initial grandfather baseline, so shrink-only must NOT reject the seeded
 # entries) from "present at base" (BASE_EXISTED=1 → enforce shrink-only).
-base_json="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/e2e-$mode-base.XXXXXX.json")"
-trap 'rm -f "$base_json"' EXIT
+base_dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/e2e-$mode-base.XXXXXX")"
+trap 'rm -rf "$base_dir"' EXIT
+base_json="$base_dir/base.json"
 if git show "$merge_base:$EXCEPTIONS_FILE" > "$base_json" 2>/dev/null; then
   BASE_EXISTED=1
 else

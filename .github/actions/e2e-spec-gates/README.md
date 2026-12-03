@@ -14,6 +14,8 @@ composite action, so a consumer can run the SAME scripts before it pushes
 Run locally, the scripts read the same environment the action sets:
 `APP_DIRS`, `SPEC_SUFFIX`, `EXEMPT`, `EXCEPTIONS_FILE`, `PAGE_FILE`,
 `MIN_ASSERT`, and for the ratchets `BASE_REF` (a branch on `origin`) with
-`SKIP_FETCH=1` when the checkout already holds `origin/$BASE_REF`.
+`SKIP_FETCH=1` when the checkout already holds `origin/$BASE_REF`. Set every
+variable the action passes: an unset `MIN_ASSERT` makes `content.cjs` fall back
+to 3, while the action and `quality.yml` default to 2.
 
 Tests: `node --test .github/actions/e2e-spec-gates/__tests__/*.test.mjs`.

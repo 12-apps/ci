@@ -220,7 +220,9 @@ test("a ratchet with no exceptions file, or a file new at the base, passes", (t)
   assert.equal(r.status, 0, r.out);
   assert.match(r.out, /establishing the grandfather baseline/);
   rmSync(join(work, "ex.json"));
-  assert.match(ratchet(work, "content-ratchet").out, /nothing to ratchet/);
+  const none = ratchet(work, "content-ratchet");
+  assert.equal(none.status, 0, none.out);
+  assert.match(none.out, /nothing to ratchet/);
 });
 
 test("SKIP_FETCH lets a local pre-push ratchet against the origin/<base> it already has", (t) => {
@@ -230,4 +232,11 @@ test("SKIP_FETCH lets a local pre-push ratchet against the origin/<base> it alre
   const r = run(work, { CHECK: "coverage-ratchet", EXCEPTIONS_FILE: "ex.json", BASE_REF: "main", SKIP_FETCH: "1" });
   assert.equal(r.status, 1, r.out);
   assert.match(r.out, /\+ pages\/z/);
+  assert.doesNotMatch(r.out, /fatal:/);
+  // Without it the fetch runs, and a fetch that fails fails the step
+  // (the runner's errexit, kept by ratchet.sh) rather than ratchet on a stale base.
+  const fetched = ratchet(work, "coverage-ratchet");
+  assert.notEqual(fetched.status, 0, fetched.out);
+  assert.match(fetched.out, /fatal:/);
+  assert.doesNotMatch(fetched.out, /\+ pages\/z/);
 });
