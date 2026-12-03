@@ -471,6 +471,17 @@ measured on the same day.
 
 ## A memory pool
 
+> **Deprecated (2026-12-02). Do not deploy it.** future-pay's owner ruled that
+> a lane that needs a bigger machine is wrong: "if any damn lane needs 28 GB,
+> that lane is wrong" (translated). A job over its slot is fixed in its
+> program, its concurrency or what it loads, never by a bigger slot. The pool
+> was never deployed, and future-pay removed its `CI_MEMORY_RUNNER` wiring.
+> The full type check that motivated it now fits a 14.1 GB slot as two jobs
+> (`type-check-legs`, #241). `monorepo-static.yml`'s `memory-runner` input stays
+> for now: it is opt-in, empty by default, and has no effect unless a caller
+> passes a label. No caller does. It will be removed in a later major. The
+> section below is kept as the record of what was proposed.
+
 One job outgrows the 4-core, ~14 GB slot: a large monorepo's full type check
 (future-pay FUT-6047). On an m host (32 GB, two slots) every cold run of
 future-pay's `Static / Type Check` off a pull request peaks at 100% of
