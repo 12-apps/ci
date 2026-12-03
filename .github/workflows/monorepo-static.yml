@@ -69,6 +69,10 @@ on:
         default: ''
       memory-runner:
         description: >-
+          DEPRECATED (2026-12-02): a job over its memory slot is fixed in the
+          lane, never by a bigger slot; use `type-check-legs` or shrink the
+          program. Opt-in and empty by default, so it has no effect unless a
+          caller passes a label; kept until a later major.
           Runner label for the Type Check job only. A full type check of a
           large monorepo can need more memory than a 4-core, ~14 GB slot holds
           (future-pay FUT-6047: web 10.7 GB beside admin 3.5 GB, prisma 3.2
