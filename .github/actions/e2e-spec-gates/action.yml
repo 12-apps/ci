@@ -1,0 +1,74 @@
+name: 'E2E spec gates'
+description: >-
+  The four e2e spec gates quality.yml runs, as one action so a consumer can run
+  the same scripts before it pushes. `coverage`: every route segment holding a
+  page file has an e2e spec in its subtree, every spec sits under a page, and
+  the exceptions file stays honest. `content`: every non-exempt spec performs
+  an interaction, asserts a behaviour after it in the same test and meets an
+  assertion floor. `coverage-ratchet` / `content-ratchet`: the exceptions file
+  only shrinks, and a touched listed segment or spec must leave it. Reads files
+  and git only; nothing here knows a consumer.
+
+inputs:
+  check:
+    description: 'One of: coverage, coverage-ratchet, content, content-ratchet.'
+    required: true
+  app-dirs:
+    description: 'Comma-separated directories to walk for pages and specs.'
+    required: true
+  spec-suffix:
+    description: 'Spec filename suffix.'
+    required: false
+    default: '.e2e.ts'
+  exempt-globs:
+    description: >-
+      Comma-separated substrings; a spec path containing one is exempt
+      (cross-cutting journey or global specs).
+    required: false
+    default: '.journey.,.global.'
+  exceptions:
+    description: 'The shrink-only exceptions JSON file (an array of paths).'
+    required: false
+    default: ''
+  page-file:
+    description: 'coverage only: regex naming a route page file.'
+    required: false
+    default: '^page\.(js|jsx|ts|tsx)$'
+  min-assertions:
+    description: 'content only: the assertion floor per spec.'
+    required: false
+    default: '2'
+  base-ref:
+    description: >-
+      Ratchets only: the base branch name on `origin`. The ratchet fetches it
+      and diffs from the merge base with it.
+    required: false
+    default: 'main'
+  working-directory:
+    description: 'Consumer checkout root the paths are relative to.'
+    required: false
+    default: '.'
+
+runs:
+  using: composite
+  steps:
+    - name: Run the ${{ inputs.check }} gate
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CHECK: ${{ inputs.check }}
+        APP_DIRS: ${{ inputs.app-dirs }}
+        SPEC_SUFFIX: ${{ inputs.spec-suffix }}
+        EXEMPT: ${{ inputs.exempt-globs }}
+        EXCEPTIONS_FILE: ${{ inputs.exceptions }}
+        PAGE_FILE: ${{ inputs.page-file }}
+        MIN_ASSERT: ${{ inputs.min-assertions }}
+        BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        set -o pipefail
+        case "$CHECK" in
+          coverage|content) node "$GITHUB_ACTION_PATH/$CHECK.cjs" ;;
+          coverage-ratchet) bash "$GITHUB_ACTION_PATH/ratchet.sh" coverage ;;
+          content-ratchet) bash "$GITHUB_ACTION_PATH/ratchet.sh" content ;;
+          *) echo "::error::e2e-spec-gates: unknown check '$CHECK'"; exit 2 ;;
+        esac

@@ -919,3 +919,38 @@ slot's root cgroup, which counts every descendant, so the usage line is unchange
 
 **Revert if:** a job that passed on the old image fails on a limit it now gets, or the usage line
 changes for the same job. Rollback: revert this PR and refresh the image.
+
+## E-016 — The e2e spec gates run from scripts a consumer can run too (FUT-6116)
+
+**Date:** 2026-12-03 · **Status:** Engine move proven locally; consumer proof is FUT-6117's first CI run on `@v2`
+
+**Question:** can the four e2e spec gates (page ↔ spec coverage, content quality and their two
+ratchets) leave `quality.yml`'s heredocs for scripts, so future-pay's pre-push runs the same code
+when a push touches a page folder, with no change in what CI decides?
+
+**Baseline:** the gates lived only as `node <<'EOF'` heredocs inside the static gates job. A page
+folder with no spec was therefore found only in CI: FUT-6093 lost a CI round to exactly that
+(`apps/super-admin/src/pages/funcionalidades: page.* has no .e2e.ts spec in its subtree`).
+
+**Method:** `.github/actions/e2e-spec-gates/` holds the four scripts, byte-identical to the
+heredocs below a four-line header, and `ratchet.sh`, the ratchets' bash prelude (fetch, merge
+base, base copy of the exceptions file) with one addition: `SKIP_FETCH=1` for a checkout that
+already holds `origin/$BASE_REF`. The four `quality.yml` steps keep their names and `if:`
+conditions and call the action with `check:`. Equivalence: the old heredoc and the new script
+over future-pay's tree (main), same env as its `ci.yml` passes.
+
+**Results:**
+- Byte comparison, heredoc against script below the header: identical for all four.
+- Same tree, same env, old and new: identical output and exit 0 — coverage `OK: 183 route
+  segment(s), 342 co-located .e2e.ts spec(s); 0 grandfathered.`, content `OK: 342 .e2e.ts spec(s)
+  scanned; 3 weak (all grandfathered); 3 listed.`
+- `node --test` over the new suite: 13/13. Counterexamples: with coverage's failure exit removed,
+  3 cases fail; with the ratchet's prefix match narrowed to an exact match, 1 case fails.
+- The static workflow suites: 754/754.
+
+**Regression watch:** future-pay's next `Static Gates` runs on `@v2`: the four steps print the
+same `OK:` and `ratchet OK` lines as before, and FUT-6117's PR (which adds a page-folder check to
+pre-push) is the first consumer run.
+
+**Revert if:** a consumer's static gates job fails one of the four steps where the heredoc would
+have passed, or the action is not found at `@v2`. Rollback: revert this PR; `v2` moves back.

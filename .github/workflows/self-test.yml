@@ -166,6 +166,14 @@ jobs:
         shell: bash
         run: node --test .github/actions/terminology/__tests__/*.test.mjs
 
+      # e2e-spec-gates holds the four e2e spec gates quality.yml runs, moved
+      # out of its heredocs so a consumer's pre-push runs the same scripts
+      # (FUT-6116). Each gate runs as the action runs it, over throwaway trees
+      # and repositories, with a tree it must pass and one it must fail.
+      - name: e2e-spec-gates
+        shell: bash
+        run: node --test .github/actions/e2e-spec-gates/__tests__/*.test.mjs
+
       - name: package-gates
         shell: bash
         run: node --test .github/actions/package-gates/__tests__/package-gates.test.mjs
