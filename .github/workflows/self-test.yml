@@ -98,6 +98,10 @@ jobs:
         shell: bash
         run: node --test .github/workflows/__tests__/memory-runner.test.mjs
 
+      - name: Cpu runner routing (Unit, Integration, Build, MCP contract gates)
+        shell: bash
+        run: node --test .github/workflows/__tests__/cpu-runner.test.mjs
+
       - name: Static Gates background gates keep their exit codes
         shell: bash
         run: node --test .github/workflows/__tests__/static-gates-background.test.mjs

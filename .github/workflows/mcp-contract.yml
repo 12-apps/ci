@@ -79,6 +79,16 @@ on:
           .npmrc reads ${NODE_AUTH_TOKEN}.
         required: false
     inputs:
+      cpu-runner:
+        description: >-
+          Runner label for the contract-gates job only. It is CPU-bound and
+          needs little memory (about 0.3 GB on future-pay, 2026-12-04), so a
+          consumer with a fleet can send it to a pool of compute-sized slots
+          (scripts/runner-host/README.md, "A cpu pool"). Empty (the default)
+          runs it where it runs today.
+        type: string
+        required: false
+        default: ''
       node-version:
         description: 'Node version for all jobs.'
         type: string
@@ -201,7 +211,7 @@ jobs:
     # would boot, install, and then run nothing. store-compliance is a separate
     # job and is unaffected by this condition.
     if: ${{ inputs.run-drift || inputs.run-lint || inputs.run-coverage || inputs.run-parity }}
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.cpu-runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: 30

@@ -97,6 +97,14 @@ on:
           light pool. Empty (the default) redeploys no medium pool.
         type: string
         default: ''
+      cpu_function_name:
+        description: >-
+          Like light_function_name, for a cpu pool
+          (scripts/runner-host/README.md "A cpu pool"): redeployed with the
+          new image and its own live settings after the other pools. Empty
+          (the default) redeploys no cpu pool.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -164,6 +172,7 @@ jobs:
           SETTLE_OVERRIDE: ${{ inputs.settle_seconds }}
           LIGHT_FUNCTION_NAME: ${{ inputs.light_function_name }}
           MEDIUM_FUNCTION_NAME: ${{ inputs.medium_function_name }}
+          CPU_FUNCTION_NAME: ${{ inputs.cpu_function_name }}
         run: exec bash .ci-engine/scripts/runner-host/wake/refresh-image.sh
       # A cancelled or timed-out step is SIGKILLed with its process tree, so
       # the script's exit trap may never run: terminate what this run tagged.

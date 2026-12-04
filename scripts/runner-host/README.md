@@ -469,6 +469,40 @@ Measure it apart from the light pool: FUT-4944 waits for the light pool's
 verdict (E-153) before the medium pool's first day, so the two are never
 measured on the same day.
 
+## A cpu pool
+
+A main-fleet slot is 4 pinned cores with 90% of RAM over two slots: ~14 GB on
+an m host, ~28 GB on an r host, whichever spot gives the scaler. Some jobs use
+all four cores and very little memory: on future-pay PR #6500 (2026-12-04)
+Unit Tests peaked at 2.8 GB, Integration Tests at 5.0, Build at 5.6, the MCP
+contract gates at 0.3. On an r host each of them holds a 28 GB slot. A **cpu
+pool** keeps their four cores and gives them compute-sized memory instead:
+
+- the same image and scaler, deployed again under its own label
+  (`future-pay-ci-cpu`, `ci-runner-scale-cpu`), as in the medium pool's steps
+  with `cpu` for `medium` in every name;
+- `INSTANCE_TYPES` of 8-vCPU, 16 GB c types with **two** slots
+  (`SLOTS_PER_HOST=2 HOST_SLOTS=2`): each slot owns 4 pinned cores and about
+  7 GB. Two slots, not four on a 4xlarge: future-pay's E-020 ran four slots on
+  a 16-vCPU host for a day and reverted it, short CPU-bound jobs 15-44% slower
+  (four jobs sharing one disk and NIC) for 6% less per job-hour;
+- `monorepo-tests.yml` (Unit Tests, Integration Tests, Build) and
+  `mcp-contract.yml` (contract gates) take `cpu-runner` and send only those
+  jobs to it (`.github/workflows/__tests__/cpu-runner.test.mjs`). Empty, every
+  job runs where it runs today, so the input can land before the pool.
+
+```bash
+RUNNER_LABEL=future-pay-ci-cpu FUNCTION_NAME=ci-runner-scale-cpu HOST_LABELS=future-pay-ci-cpu \
+WEBHOOK_SECRET_PARAMETER=/ci-runner/webhook-secret-future-pay-ci-cpu CREATE_WEBHOOK=0 \
+INSTANCE_TYPES=c7i.2xlarge,c6i.2xlarge,c7a.2xlarge,c6a.2xlarge SLOTS_PER_HOST=2 HOST_SLOTS=2 \
+  ./deploy.sh   # with AWS_REGION, REPOSITORY, AMI_ID, REGIONS, the network and the caps as in the light pool's step 4
+```
+
+Then the consumer's variable (`CI_CPU_RUNNER=future-pay-ci-cpu`) turns it on,
+and deleting the variable turns it off at once. A refresh redeploys the pool
+with the new image when `runner-image-refresh.yml` gets `cpu_function_name`
+(`CPU_FUNCTION_NAME` for `refresh-image.sh`), as for the medium pool.
+
 ## A memory pool
 
 > **Deprecated (2026-12-02). Do not deploy it.** future-pay's owner ruled that
