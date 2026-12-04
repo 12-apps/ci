@@ -73,6 +73,14 @@
 # reads it at run time and the function's configuration never holds it; the
 # deploy reads it once, into a 0600 file it deletes, to sign its own ping.
 # Unset, the secret is WAKE_SECRET_FILE's, in the function's environment, as before.
+# APP_ID (unset): a GitHub App installed on REPOSITORY. Set, the scaler reads
+# GitHub with that App's installation token, minted from the private key in
+# APP_KEY_PARAMETER (/ci-runner/github-app-private-key, a SecureString in
+# AWS_REGION) and renewed before its hour is up (app-token.mjs), instead of the
+# personal token in TOKEN_PARAMETER: its own allowance, not a person's. The App
+# needs Actions: Read and write and Administration: Read (the runners).
+# TOKEN_PARAMETER still creates the webhook and is what the hosts read. Unset,
+# the scaler's environment holds neither and reads the personal token as before.
 # PRUNE_IMAGES (1): after a deploy, delete each region's older fleet images and
 # their snapshots, keeping the image in use, the one before it and any a live
 # host runs on (prune-images.mjs). Needs ec2:DeregisterImage and
@@ -124,6 +132,13 @@ if [[ -n "$host_labels" ]]; then
   [[ ",${host_labels}," == *",${label},"* ]] || { echo "deploy: HOST_LABELS '${host_labels}' must include RUNNER_LABEL '${label}', or no host would take this fleet's jobs" >&2; exit 1; }
 fi
 secret_param="${WEBHOOK_SECRET_PARAMETER:-}"
+app_id="${APP_ID:-}"
+app_key_param=""
+if [[ -n "$app_id" ]]; then
+  [[ "$app_id" =~ ^[0-9]+$ ]] || { echo "deploy: APP_ID must be the GitHub App's numeric id, got '${app_id}'" >&2; exit 1; }
+  app_key_param="${APP_KEY_PARAMETER:-/ci-runner/github-app-private-key}"
+  [[ "$app_key_param" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "deploy: APP_KEY_PARAMETER must be an SSM parameter name starting with /, got '${app_key_param}'" >&2; exit 1; }
+fi
 [[ -z "$secret_param" || "$secret_param" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "deploy: WEBHOOK_SECRET_PARAMETER must be an SSM parameter name starting with /, got '${secret_param}'" >&2; exit 1; }
 pnpm_store="${PNPM_STORE:-off}"
 [[ "$pnpm_store" == on || "$pnpm_store" == off ]] || { echo "deploy: PNPM_STORE must be on or off" >&2; exit 1; }
@@ -357,6 +372,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
   --arg spend "arn:aws:ssm:${region}:${account}:parameter/ci-runner/spend-${label}" \
   --arg alert "arn:aws:ssm:${region}:${account}:parameter${alert_param}" \
   --arg hooksecret "${secret_param:+arn:aws:ssm:${region}:${account}:parameter${secret_param}}" \
+  --arg appkey "${app_key_param:+arn:aws:ssm:${region}:${account}:parameter${app_key_param}}" \
   --arg queue "arn:aws:dynamodb:${region}:${account}:table/${queue_table}" \
   --arg logs "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${fn}" '{
   Version: "2012-10-17",
@@ -369,7 +385,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
     {Effect: "Allow", Action: "ec2:StartInstances", Resource: "*", Condition: {StringEquals: {"aws:ResourceTag/ci-runner-pool": $label}}},
     {Effect: "Allow", Action: "iam:PassRole", Resource: $hostrole},
     {Effect: "Allow", Action: "ec2:DescribeInstances", Resource: "*"},
-    {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end))},
+    {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end) + (if $appkey == "" then [] else [$appkey] end))},
     {Effect: "Allow", Action: ["ssm:GetParameter", "ssm:PutParameter"], Resource: $spend},
     {Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:UpdateItem"], Resource: $queue},
     {Effect: "Allow", Action: "kms:Decrypt", Resource: "*", Condition: {StringEquals: {"kms:ViaService": "ssm.\($param | split(":")[3]).amazonaws.com"}}},
@@ -396,13 +412,14 @@ fi
 (umask 077; jq -n --rawfile s "$secret_file" --arg sp "$secret_param" --arg l "$label" --arg r "$repo" --arg t "$template" \
   --arg p "$param" --arg types "$types" --arg regions "$live_regions" --arg slots "$slots" --arg max "$max_hosts" \
   --arg budget "$daily_budget" --arg degraded "$degraded_max_hosts" --arg offset "$budget_utc_offset" --arg alert "$alert_param" --arg strategy "$spot_strategy" \
-  --arg settle "$settle_seconds" --arg priority "$type_priority" \
+  --arg settle "$settle_seconds" --arg priority "$type_priority" --arg app "${app_id:-}" --arg appkey "${app_key_param:-}" \
   '{Variables: ({MODE: "scale"} + (if $sp == "" then {WEBHOOK_SECRET: ($s | rtrimstr("\n"))} else {WEBHOOK_SECRET_PARAMETER: $sp} end) + {RUNNER_LABEL: $l, REPOSITORY: $r,
     LAUNCH_TEMPLATE: $t, TOKEN_PARAMETER: $p, INSTANCE_TYPES: $types, REGIONS: $regions, SLOTS_PER_HOST: $slots, MAX_HOSTS: $max,
     DAILY_BUDGET: $budget, DEGRADED_MAX_HOSTS: $degraded, BUDGET_UTC_OFFSET: $offset, ALERT_PARAMETER: $alert, SPOT_STRATEGY: $strategy,
-    SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end))}' > "$work/env.json")
-cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/queue.mjs" "$here/index.mjs" "$work/"
-(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs queue.mjs index.mjs)
+    SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end)
+    + (if $app == "" then {} else {GITHUB_APP_ID: $app, GITHUB_APP_KEY_PARAMETER: $appkey} end))}' > "$work/env.json")
+cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/app-token.mjs" "$here/queue.mjs" "$here/index.mjs" "$work/"
+(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs app-token.mjs queue.mjs index.mjs)
 if aws lambda get-function --function-name "$fn" >/dev/null 2>&1; then
   aws lambda update-function-code --function-name "$fn" --zip-file "fileb://$work/fn.zip" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$fn"
@@ -495,6 +512,8 @@ if [[ "${PRUNE_IMAGES:-1}" == 1 ]]; then
   done
 fi
 
+reads="the token in ${param}"
+[[ -z "$app_id" ]] || reads="GitHub App ${app_id} (key in ${app_key_param}; it needs Actions: Read and write and Administration: Read)"
 secret_where="the contents of ${secret_file}"
 [[ -z "$secret_param" ]] || secret_where="the value of the SSM parameter ${secret_param} (the one the webhook already has)"
 cat <<DONE
@@ -508,6 +527,7 @@ Webhook on ${repo}: ${hook}. To add it by hand instead (CREATE_WEBHOOK=0), use S
   Content type  application/json
   Secret        ${secret_where}
   Events        "Workflow jobs" and "Workflow runs"
+The scaler reads GitHub with ${reads}.
 The token in ${param} needs Actions: Read and write (count the queue, re-run jobs lost to a
-reclaimed host) and, for the webhook step, Webhooks: Read and write.
+reclaimed host) unless an App reads for it and, for the webhook step, Webhooks: Read and write.
 DONE

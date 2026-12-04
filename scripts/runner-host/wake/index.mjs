@@ -5,6 +5,7 @@
 //   WEBHOOK_SECRET_PARAMETER (scale, instead of WEBHOOK_SECRET): an SSM SecureString holding it
 //   INSTANCE_ID                                       wake
 //   LAUNCH_TEMPLATE, REGIONS, INSTANCE_TYPES, TOKEN_PARAMETER, SLOTS_PER_HOST, MAX_HOSTS   scale
+//   GITHUB_APP_ID, GITHUB_APP_KEY_PARAMETER (scale, optional): read GitHub as that App (app-token.mjs)
 //   SETTLE_SECONDS (0: launch at once; see scale.mjs, settling)                       scale
 //   DAILY_BUDGET, DEGRADED_MAX_HOSTS, BUDGET_UTC_OFFSET, SPEND_PARAMETER, ALERT_PARAMETER   scale (budget.mjs)
 //   SPOT_STRATEGY, TYPE_PRIORITY (with capacity-optimized-prioritized only; scale.mjs, prioritized)   scale
@@ -14,6 +15,7 @@ import {
 } from "@aws-sdk/client-ec2";
 import { DeleteItemCommand, DynamoDBClient, PutItemCommand, ScanCommand, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
+import { makeAppToken } from "./app-token.mjs";
 import { accrue, hostCap, reclaimLine } from "./budget.mjs";
 import { makeGithub } from "./github.mjs";
 import { makeQueue } from "./queue.mjs";
@@ -26,12 +28,24 @@ const FLEET_TAG = "ci-runner-fleet";
 const POOL_TAG = "ci-runner-pool";
 
 const ssm = new SSMClient({});
-let token;
-async function githubToken() {
-  token ??= (await ssm.send(new GetParameterCommand({ Name: env.TOKEN_PARAMETER, WithDecryption: true })))
-    .Parameter.Value.trim();
-  return token;
+const parameter = async (name) => (await ssm.send(new GetParameterCommand({ Name: name, WithDecryption: true }))).Parameter.Value.trim();
+
+// The personal token at TOKEN_PARAMETER, read once per container. With
+// GITHUB_APP_ID it only creates the webhook (ensureWebhook, once a deploy).
+let pat;
+async function patToken() {
+  pat ??= await parameter(env.TOKEN_PARAMETER);
+  return pat;
 }
+
+// With GITHUB_APP_ID, the scaler reads GitHub as that App: an installation
+// token minted from the private key at GITHUB_APP_KEY_PARAMETER and renewed
+// before its hour is up (app-token.mjs), on the installation's own allowance
+// instead of a person's 5,000 an hour. Without it, the personal token as before.
+const appToken = env.GITHUB_APP_ID
+  ? makeAppToken({ appId: env.GITHUB_APP_ID, repo: env.REPOSITORY, key: () => parameter(env.GITHUB_APP_KEY_PARAMETER) })
+  : undefined;
+const githubToken = Object.assign(() => (appToken ? appToken() : patToken()), { reset: () => appToken?.reset() });
 
 // The webhook's secret. A fleet whose webhook someone created by hand (a light
 // pool's, README "A light pool") keeps it in an SSM SecureString named by
@@ -422,8 +436,10 @@ const fleet = {
 // Called by deploy.sh with `aws lambda invoke` (IAM-authorised; never reachable
 // through the public URL, whose events always carry requestContext.http):
 // create or update the repository webhook that points at this function.
+// It uses the personal token: an App needs Webhooks: write for it, which the
+// scaler's reads do not, and the call is one a deploy.
 async function ensureWebhook(url) {
-  const token = await githubToken();
+  const token = await patToken();
   const call = async (method, path, body) => {
     const res = await fetch(`https://api.github.com/repos/${env.REPOSITORY}${path}`, {
       method,
