@@ -480,6 +480,15 @@ on:
         type: string
         required: false
         default: ''
+      affected-plan-whole-suite-label:
+        description: >-
+          A pull request label that lets the unit and integration plans list a
+          lane's whole inventory, which is otherwise refused on a pull request
+          (the `whole-suite-label` input of `affected-plan`, future-pay
+          FUT-6250). Empty (default) refuses every whole plan, as before.
+        type: string
+        required: false
+        default: ''
       affected-plan-config:
         description: >-
           Path to an `affected-plan` config (see
@@ -740,6 +749,7 @@ jobs:
         with:
           lane: unit
           base: FETCH_HEAD
+          whole-suite-label: ${{ inputs.affected-plan-whole-suite-label }}
           # Per-test input hashes read the PR HEAD's blobs, not the merge
           # commit's (FUT-4549): a merge to main this PR did not make retires
           # no skip-green proof; the daily full run catches a main-only break.
@@ -1964,6 +1974,7 @@ jobs:
         with:
           lane: integration
           base: FETCH_HEAD
+          whole-suite-label: ${{ inputs.affected-plan-whole-suite-label }}
           # Per-test input hashes read the PR HEAD's blobs, not the merge
           # commit's (FUT-4549): a merge to main this PR did not make retires
           # no skip-green proof; the daily full run catches a main-only break.
