@@ -42,6 +42,10 @@ const FROM_LAMBDA = {
   SETTLE_SECONDS: "SETTLE_SECONDS",
   TOKEN_PARAMETER: "TOKEN_PARAMETER",
   WEBHOOK_SECRET_PARAMETER: "WEBHOOK_SECRET_PARAMETER",
+  // Only where they are set: a refresh without them would put the scaler back
+  // on the personal token and its owner's hourly allowance (app-token.mjs).
+  GITHUB_APP_ID: "GITHUB_APP_ID",
+  GITHUB_APP_KEY_PARAMETER: "GITHUB_APP_KEY_PARAMETER",
   REPOSITORY: "REPOSITORY",
   RUNNER_LABEL: "RUNNER_LABEL",
 };

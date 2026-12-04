@@ -101,12 +101,12 @@ test("the live-settings CLI needs no secret file for a scaler whose secret is in
 });
 
 // ── the scaler's environment and role ───────────────────────────────────────
-function lambdaEnv(secretParam, { strategy = "capacity-optimized", priority = "" } = {}) {
+function lambdaEnv(secretParam, { strategy = "capacity-optimized", priority = "", appId = "", appKey = "" } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "deploy-env-"));
   writeFileSync(path.join(dir, "secret"), "file-secret\n");
   const r = bash(`work='${dir}' secret_file='${dir}/secret' secret_param='${secretParam}' label=l repo=o/r template=t param=/p types=m7a.large \\
 live_regions=us-east-1 slots=2 max_hosts=10 daily_budget=3 degraded_max_hosts=1 budget_utc_offset=-3 alert_param=/a spot_strategy=${strategy} settle_seconds=30 \\
-type_priority='${priority}'
+type_priority='${priority}' app_id='${appId}' app_key_param='${appKey}'
 ${block('(umask 077; jq -n --rawfile s "$secret_file"', "\ncp ")}
 cat '${dir}/env.json'`);
   assert.equal(r.status, 0, r.stderr);
@@ -130,9 +130,9 @@ test("with WEBHOOK_SECRET_PARAMETER the scaler's environment names the parameter
   assert.ok(!JSON.stringify(env).includes("file-secret"));
 });
 
-function rolePolicy(secretParam) {
+function rolePolicy(secretParam, appKey = "") {
   const r = bash(`template_arns=arn:lt host_role=arn:role label=l region=us-east-1 account=1 param=/p alert_param=/a \\
-fn=f queue_table=q secret_param='${secretParam}'
+fn=f queue_table=q secret_param='${secretParam}' app_key_param='${appKey}'
 ${block("policy=$(jq -n", "\naws iam put-role-policy")}
 printf '%s' "$policy"`);
   assert.equal(r.status, 0, r.stderr);
@@ -262,4 +262,20 @@ test("a TYPE_PRIORITY with a strategy that ignores it deploys, with a warning", 
   const r = priorityCheck("r7a.2xlarge", "capacity-optimized");
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /TYPE_PRIORITY is ignored unless SPOT_STRATEGY=capacity-optimized-prioritized/);
+});
+
+test("with a GitHub App the scaler's environment names the App and its key's parameter, never the key", () => {
+  const env = lambdaEnv("/ci-runner/webhook-secret-l", { appId: "6066134", appKey: "/ci-runner/github-app-private-key" });
+  assert.equal(env.GITHUB_APP_ID, "6066134");
+  assert.equal(env.GITHUB_APP_KEY_PARAMETER, "/ci-runner/github-app-private-key");
+  assert.equal(env.TOKEN_PARAMETER, "/p", "the personal token stays named, for the fallback");
+  const without = lambdaEnv("/ci-runner/webhook-secret-l");
+  assert.ok(!("GITHUB_APP_ID" in without) && !("GITHUB_APP_KEY_PARAMETER" in without));
+});
+
+test("the role may read the App's key only when the scaler is on the App", () => {
+  assert.deepEqual(rolePolicy("/ci-runner/webhook-secret-l", "/ci-runner/github-app-private-key"), [
+    "arn:aws:ssm:us-east-1:1:parameter/p", "arn:aws:ssm:us-east-1:1:parameter/a",
+    "arn:aws:ssm:us-east-1:1:parameter/ci-runner/webhook-secret-l", "arn:aws:ssm:us-east-1:1:parameter/ci-runner/github-app-private-key",
+  ]);
 });

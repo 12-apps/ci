@@ -77,6 +77,11 @@
 # their snapshots, keeping the image in use, the one before it and any a live
 # host runs on (prune-images.mjs). Needs ec2:DeregisterImage and
 # ec2:DeleteSnapshot; without them it warns and the deploy still succeeds.
+# GITHUB_APP_ID and GITHUB_APP_KEY_PARAMETER (unset): a GitHub App installed on
+# REPOSITORY, and the SSM SecureString in AWS_REGION that holds its private key.
+# Set, the scaler spends the installation's own hourly allowance instead of the
+# person's behind TOKEN_PARAMETER (app-token.mjs), and falls back to that token
+# only when the App cannot give one. Both or neither.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -125,6 +130,13 @@ if [[ -n "$host_labels" ]]; then
 fi
 secret_param="${WEBHOOK_SECRET_PARAMETER:-}"
 [[ -z "$secret_param" || "$secret_param" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "deploy: WEBHOOK_SECRET_PARAMETER must be an SSM parameter name starting with /, got '${secret_param}'" >&2; exit 1; }
+app_id="${GITHUB_APP_ID:-}"
+app_key_param="${GITHUB_APP_KEY_PARAMETER:-}"
+[[ -z "$app_id" || "$app_id" =~ ^[0-9]+$ ]] || { echo "deploy: GITHUB_APP_ID must be the App's numeric id, got '${app_id}'" >&2; exit 1; }
+[[ -z "$app_key_param" || "$app_key_param" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "deploy: GITHUB_APP_KEY_PARAMETER must be an SSM parameter name starting with /, got '${app_key_param}'" >&2; exit 1; }
+if [[ -n "$app_id" && -z "$app_key_param" ]] || [[ -z "$app_id" && -n "$app_key_param" ]]; then
+  echo "deploy: set GITHUB_APP_ID and GITHUB_APP_KEY_PARAMETER together, or neither" >&2; exit 1
+fi
 pnpm_store="${PNPM_STORE:-off}"
 [[ "$pnpm_store" == on || "$pnpm_store" == off ]] || { echo "deploy: PNPM_STORE must be on or off" >&2; exit 1; }
 # Boot-time settings, applied to the image's /etc/ci-runner/env by cloud-init's
@@ -357,6 +369,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
   --arg spend "arn:aws:ssm:${region}:${account}:parameter/ci-runner/spend-${label}" \
   --arg alert "arn:aws:ssm:${region}:${account}:parameter${alert_param}" \
   --arg hooksecret "${secret_param:+arn:aws:ssm:${region}:${account}:parameter${secret_param}}" \
+  --arg appkey "${app_key_param:+arn:aws:ssm:${region}:${account}:parameter${app_key_param}}" \
   --arg queue "arn:aws:dynamodb:${region}:${account}:table/${queue_table}" \
   --arg logs "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${fn}" '{
   Version: "2012-10-17",
@@ -369,7 +382,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
     {Effect: "Allow", Action: "ec2:StartInstances", Resource: "*", Condition: {StringEquals: {"aws:ResourceTag/ci-runner-pool": $label}}},
     {Effect: "Allow", Action: "iam:PassRole", Resource: $hostrole},
     {Effect: "Allow", Action: "ec2:DescribeInstances", Resource: "*"},
-    {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end))},
+    {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end) + (if $appkey == "" then [] else [$appkey] end))},
     {Effect: "Allow", Action: ["ssm:GetParameter", "ssm:PutParameter"], Resource: $spend},
     {Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:UpdateItem"], Resource: $queue},
     {Effect: "Allow", Action: "kms:Decrypt", Resource: "*", Condition: {StringEquals: {"kms:ViaService": "ssm.\($param | split(":")[3]).amazonaws.com"}}},
@@ -396,13 +409,14 @@ fi
 (umask 077; jq -n --rawfile s "$secret_file" --arg sp "$secret_param" --arg l "$label" --arg r "$repo" --arg t "$template" \
   --arg p "$param" --arg types "$types" --arg regions "$live_regions" --arg slots "$slots" --arg max "$max_hosts" \
   --arg budget "$daily_budget" --arg degraded "$degraded_max_hosts" --arg offset "$budget_utc_offset" --arg alert "$alert_param" --arg strategy "$spot_strategy" \
-  --arg settle "$settle_seconds" --arg priority "$type_priority" \
+  --arg settle "$settle_seconds" --arg priority "$type_priority" --arg appid "$app_id" --arg appkey "$app_key_param" \
   '{Variables: ({MODE: "scale"} + (if $sp == "" then {WEBHOOK_SECRET: ($s | rtrimstr("\n"))} else {WEBHOOK_SECRET_PARAMETER: $sp} end) + {RUNNER_LABEL: $l, REPOSITORY: $r,
     LAUNCH_TEMPLATE: $t, TOKEN_PARAMETER: $p, INSTANCE_TYPES: $types, REGIONS: $regions, SLOTS_PER_HOST: $slots, MAX_HOSTS: $max,
     DAILY_BUDGET: $budget, DEGRADED_MAX_HOSTS: $degraded, BUDGET_UTC_OFFSET: $offset, ALERT_PARAMETER: $alert, SPOT_STRATEGY: $strategy,
-    SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end))}' > "$work/env.json")
-cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/queue.mjs" "$here/index.mjs" "$work/"
-(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs queue.mjs index.mjs)
+    SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end)
+    + (if $appid == "" then {} else {GITHUB_APP_ID: $appid, GITHUB_APP_KEY_PARAMETER: $appkey} end))}' > "$work/env.json")
+cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/queue.mjs" "$here/app-token.mjs" "$here/index.mjs" "$work/"
+(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs queue.mjs app-token.mjs index.mjs)
 if aws lambda get-function --function-name "$fn" >/dev/null 2>&1; then
   aws lambda update-function-code --function-name "$fn" --zip-file "fileb://$work/fn.zip" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$fn"

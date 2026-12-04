@@ -8,12 +8,14 @@
 //   SETTLE_SECONDS (0: launch at once; see scale.mjs, settling)                       scale
 //   DAILY_BUDGET, DEGRADED_MAX_HOSTS, BUDGET_UTC_OFFSET, SPEND_PARAMETER, ALERT_PARAMETER   scale (budget.mjs)
 //   SPOT_STRATEGY, TYPE_PRIORITY (with capacity-optimized-prioritized only; scale.mjs, prioritized)   scale
+//   GITHUB_APP_ID, GITHUB_APP_KEY_PARAMETER (both or neither: the App's token, app-token.mjs)   both modes
 import {
   CreateFleetCommand, DescribeInstanceTypeOfferingsCommand, DescribeInstancesCommand, DescribeSubnetsCommand,
   DescribeSpotPriceHistoryCommand, EC2Client, GetSpotPlacementScoresCommand, StartInstancesCommand,
 } from "@aws-sdk/client-ec2";
 import { DeleteItemCommand, DynamoDBClient, PutItemCommand, ScanCommand, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
+import { makeAppToken } from "./app-token.mjs";
 import { accrue, hostCap, reclaimLine } from "./budget.mjs";
 import { makeGithub } from "./github.mjs";
 import { makeQueue } from "./queue.mjs";
@@ -27,10 +29,31 @@ const POOL_TAG = "ci-runner-pool";
 
 const ssm = new SSMClient({});
 let token;
-async function githubToken() {
+async function personalToken() {
   token ??= (await ssm.send(new GetParameterCommand({ Name: env.TOKEN_PARAMETER, WithDecryption: true })))
     .Parameter.Value.trim();
   return token;
+}
+
+// With GITHUB_APP_ID and GITHUB_APP_KEY_PARAMETER the scaler spends the App
+// installation's allowance, not a person's (app-token.mjs). If the App cannot
+// give a token (key unreadable, App uninstalled), the call falls back to
+// TOKEN_PARAMETER's token and says so, so the fleet does not go blind.
+const appToken = env.GITHUB_APP_ID && env.GITHUB_APP_KEY_PARAMETER
+  ? makeAppToken({
+    appId: env.GITHUB_APP_ID,
+    repo: env.REPOSITORY,
+    key: async () => (await ssm.send(new GetParameterCommand({ Name: env.GITHUB_APP_KEY_PARAMETER, WithDecryption: true }))).Parameter.Value,
+  })
+  : undefined;
+async function githubToken() {
+  if (!appToken) return personalToken();
+  try {
+    return await appToken();
+  } catch (e) {
+    console.log(`github: App token failed (${e.message}); using ${env.TOKEN_PARAMETER}`);
+    return personalToken();
+  }
 }
 
 // The webhook's secret. A fleet whose webhook someone created by hand (a light
