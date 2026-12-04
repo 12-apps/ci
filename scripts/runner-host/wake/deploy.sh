@@ -28,6 +28,12 @@
 # tuned for), MAX_HOSTS (30; 30 × 8 vCPU must fit the account's spot vCPU
 # quota, L-34B43A08), POOL_SIZE (0; stopped hosts kept warm, see README), TOKEN_PARAMETER
 # (/ci-runner/github-app-key),
+# APP_ID, APP_INSTALLATION_ID and APP_KEY_PARAMETER (unset): a GitHub App the
+# scaler calls GitHub as instead of TOKEN_PARAMETER's token. Its installation
+# token has an hourly allowance of its own (15,000 on Enterprise Cloud) apart
+# from any person's PAT; TOKEN_PARAMETER's token stays the fallback if minting
+# fails. APP_KEY_PARAMETER names the SSM SecureString in AWS_REGION holding the
+# App's private key (PEM). All three or none; unset, the scaler is as before.
 # WAKE_SECRET_FILE (~/.ci-runner-wake-secret, created 0600, never printed),
 # ROOT_IOPS (3000) and ROOT_THROUGHPUT (250 MB/s) for the hosts' gp3 root volume.
 # 6000/500 cost $30 a volume-month over gp3's free 3000/125; measured 2026-09-28
@@ -181,6 +187,13 @@ UD
 root_iops="${ROOT_IOPS:-3000}"
 root_throughput="${ROOT_THROUGHPUT:-250}"
 param="${TOKEN_PARAMETER:-/ci-runner/github-app-key}"
+app_id="${APP_ID:-}"
+app_installation_id="${APP_INSTALLATION_ID:-}"
+app_key_param="${APP_KEY_PARAMETER:-}"
+if [[ -n "$app_id$app_installation_id$app_key_param" && ( -z "$app_id" || -z "$app_installation_id" || -z "$app_key_param" ) ]]; then
+  echo "deploy: set all of APP_ID, APP_INSTALLATION_ID and APP_KEY_PARAMETER, or none" >&2
+  exit 1
+fi
 role="$fn"
 template="ci-runner-fleet-${label}"
 secret_file="${WAKE_SECRET_FILE:-$HOME/.ci-runner-wake-secret}"
@@ -357,6 +370,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
   --arg spend "arn:aws:ssm:${region}:${account}:parameter/ci-runner/spend-${label}" \
   --arg alert "arn:aws:ssm:${region}:${account}:parameter${alert_param}" \
   --arg hooksecret "${secret_param:+arn:aws:ssm:${region}:${account}:parameter${secret_param}}" \
+  --arg appkey "${app_key_param:+arn:aws:ssm:${region}:${account}:parameter${app_key_param}}" \
   --arg queue "arn:aws:dynamodb:${region}:${account}:table/${queue_table}" \
   --arg logs "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${fn}" '{
   Version: "2012-10-17",
@@ -369,7 +383,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
     {Effect: "Allow", Action: "ec2:StartInstances", Resource: "*", Condition: {StringEquals: {"aws:ResourceTag/ci-runner-pool": $label}}},
     {Effect: "Allow", Action: "iam:PassRole", Resource: $hostrole},
     {Effect: "Allow", Action: "ec2:DescribeInstances", Resource: "*"},
-    {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end))},
+    {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end) + (if $appkey == "" then [] else [$appkey] end))},
     {Effect: "Allow", Action: ["ssm:GetParameter", "ssm:PutParameter"], Resource: $spend},
     {Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:UpdateItem"], Resource: $queue},
     {Effect: "Allow", Action: "kms:Decrypt", Resource: "*", Condition: {StringEquals: {"kms:ViaService": "ssm.\($param | split(":")[3]).amazonaws.com"}}},
@@ -397,12 +411,14 @@ fi
   --arg p "$param" --arg types "$types" --arg regions "$live_regions" --arg slots "$slots" --arg max "$max_hosts" \
   --arg budget "$daily_budget" --arg degraded "$degraded_max_hosts" --arg offset "$budget_utc_offset" --arg alert "$alert_param" --arg strategy "$spot_strategy" \
   --arg settle "$settle_seconds" --arg priority "$type_priority" \
+  --arg appid "${app_id:-}" --arg appinst "${app_installation_id:-}" --arg appkey "${app_key_param:-}" \
   '{Variables: ({MODE: "scale"} + (if $sp == "" then {WEBHOOK_SECRET: ($s | rtrimstr("\n"))} else {WEBHOOK_SECRET_PARAMETER: $sp} end) + {RUNNER_LABEL: $l, REPOSITORY: $r,
     LAUNCH_TEMPLATE: $t, TOKEN_PARAMETER: $p, INSTANCE_TYPES: $types, REGIONS: $regions, SLOTS_PER_HOST: $slots, MAX_HOSTS: $max,
     DAILY_BUDGET: $budget, DEGRADED_MAX_HOSTS: $degraded, BUDGET_UTC_OFFSET: $offset, ALERT_PARAMETER: $alert, SPOT_STRATEGY: $strategy,
-    SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end))}' > "$work/env.json")
-cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/queue.mjs" "$here/index.mjs" "$work/"
-(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs queue.mjs index.mjs)
+    SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end)
+    + (if $appid == "" then {} else {APP_ID: $appid, APP_INSTALLATION_ID: $appinst, APP_KEY_PARAMETER: $appkey} end))}' > "$work/env.json")
+cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/app-token.mjs" "$here/queue.mjs" "$here/index.mjs" "$work/"
+(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs app-token.mjs queue.mjs index.mjs)
 if aws lambda get-function --function-name "$fn" >/dev/null 2>&1; then
   aws lambda update-function-code --function-name "$fn" --zip-file "fileb://$work/fn.zip" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$fn"

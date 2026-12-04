@@ -8,6 +8,7 @@
 //   SETTLE_SECONDS (0: launch at once; see scale.mjs, settling)                       scale
 //   DAILY_BUDGET, DEGRADED_MAX_HOSTS, BUDGET_UTC_OFFSET, SPEND_PARAMETER, ALERT_PARAMETER   scale (budget.mjs)
 //   SPOT_STRATEGY, TYPE_PRIORITY (with capacity-optimized-prioritized only; scale.mjs, prioritized)   scale
+//   APP_ID, APP_INSTALLATION_ID, APP_KEY_PARAMETER (optional: a GitHub App instead of TOKEN_PARAMETER)   scale
 import {
   CreateFleetCommand, DescribeInstanceTypeOfferingsCommand, DescribeInstancesCommand, DescribeSubnetsCommand,
   DescribeSpotPriceHistoryCommand, EC2Client, GetSpotPlacementScoresCommand, StartInstancesCommand,
@@ -15,6 +16,7 @@ import {
 import { DeleteItemCommand, DynamoDBClient, PutItemCommand, ScanCommand, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { accrue, hostCap, reclaimLine } from "./budget.mjs";
+import { makeAppToken } from "./app-token.mjs";
 import { makeGithub } from "./github.mjs";
 import { makeQueue } from "./queue.mjs";
 import { fleetRequest, makeScaler, regionOrder, spotAttempts } from "./scale.mjs";
@@ -27,10 +29,36 @@ const POOL_TAG = "ci-runner-pool";
 
 const ssm = new SSMClient({});
 let token;
-async function githubToken() {
+async function patToken() {
   token ??= (await ssm.send(new GetParameterCommand({ Name: env.TOKEN_PARAMETER, WithDecryption: true })))
     .Parameter.Value.trim();
   return token;
+}
+
+// With APP_ID, APP_INSTALLATION_ID and APP_KEY_PARAMETER (an SSM SecureString
+// holding the App's private key) the scaler calls GitHub with the App's
+// installation token, whose hourly allowance is its own (app-token.mjs).
+// Without them it uses TOKEN_PARAMETER's token as before. If minting fails and
+// TOKEN_PARAMETER is set, that token answers instead, so a broken App setup
+// slows the scaler down to the old allowance rather than blinding it.
+let appKey;
+const appToken = env.APP_ID && env.APP_INSTALLATION_ID && env.APP_KEY_PARAMETER
+  ? makeAppToken({
+      appId: env.APP_ID,
+      installationId: env.APP_INSTALLATION_ID,
+      key: async () => (appKey ??= (await ssm.send(new GetParameterCommand({ Name: env.APP_KEY_PARAMETER, WithDecryption: true })))
+        .Parameter.Value.trim()),
+    })
+  : null;
+async function githubToken() {
+  if (!appToken) return patToken();
+  try {
+    return await appToken();
+  } catch (e) {
+    if (!env.TOKEN_PARAMETER) throw e;
+    console.log(`github: App token failed, using TOKEN_PARAMETER's token: ${e.message}`);
+    return patToken();
+  }
 }
 
 // The webhook's secret. A fleet whose webhook someone created by hand (a light

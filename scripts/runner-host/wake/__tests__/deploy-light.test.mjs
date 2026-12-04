@@ -263,3 +263,23 @@ test("a TYPE_PRIORITY with a strategy that ignores it deploys, with a warning", 
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /TYPE_PRIORITY is ignored unless SPOT_STRATEGY=capacity-optimized-prioritized/);
 });
+
+test("with a GitHub App the scaler's environment names it and the key's parameter, never the key", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "deploy-env-"));
+  writeFileSync(path.join(dir, "secret"), "file-secret\n");
+  const r = bash(`work='${dir}' secret_file='${dir}/secret' secret_param='' label=l repo=o/r template=t param=/p types=m7a.large \\
+live_regions=us-east-1 slots=2 max_hosts=10 daily_budget=3 degraded_max_hosts=1 budget_utc_offset=-3 alert_param=/a spot_strategy=capacity-optimized settle_seconds=30 \\
+type_priority='' app_id=123 app_installation_id=456 app_key_param=/ci-runner/app-private-key
+${block('(umask 077; jq -n --rawfile s "$secret_file"', "\ncp ")}
+cat '${dir}/env.json'`);
+  assert.equal(r.status, 0, r.stderr);
+  const vars = JSON.parse(r.stdout).Variables;
+  assert.equal(vars.APP_ID, "123");
+  assert.equal(vars.APP_INSTALLATION_ID, "456");
+  assert.equal(vars.APP_KEY_PARAMETER, "/ci-runner/app-private-key");
+  assert.equal(vars.TOKEN_PARAMETER, "/p", "the PAT stays the fallback");
+});
+
+test("without a GitHub App the scaler's environment has no APP_ keys", () => {
+  assert.deepEqual(Object.keys(lambdaEnv("")).filter((k) => k.startsWith("APP_")), []);
+});
