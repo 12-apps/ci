@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { jobsOf } from "./job-timeouts.test.mjs";
 import { declaredInputs } from "./declared-inputs.test.mjs";
 import { memoryOperand } from "./memory-runner.test.mjs";
+import { cpuOperand } from "./cpu-runner.test.mjs";
 
 // FUT-4944 phase 2: every fleet job takes the same 4-core, ~14 GB slot, yet a
 // middle class of jobs (the "M" class, measured 2026-11-10/11) averages about
@@ -91,7 +92,7 @@ for (const [file, medium] of MEDIUM_JOBS) {
     for (const j of jobs) {
       // A light job (light-runner.test.mjs pins which) keeps its light operand, and no medium one.
       const light = /^\$\{\{ inputs\.light-runner \|\| /.test(runnerOf(source, j.name)) ? "inputs.light-runner || " : "";
-      assert.equal(runnerOf(source, j.name), `\${{ ${light}${mediumOperand(j.name, file)}${memoryOperand(j.name, file)}${todayOf(source)} }}`, `${file}:${j.name}`);
+      assert.equal(runnerOf(source, j.name), `\${{ ${light}${mediumOperand(j.name, file)}${memoryOperand(j.name, file)}${cpuOperand(j.name, file)}${todayOf(source)} }}`, `${file}:${j.name}`);
     }
   });
 
@@ -104,7 +105,7 @@ for (const [file, medium] of MEDIUM_JOBS) {
     }
     for (const vars of ["future-pay-ci", ""]) {
       for (const j of jobs) {
-        const values = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.runner": "", "vars.CI_RUNNER": vars };
+        const values = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.runner": "", "vars.CI_RUNNER": vars };
         const today = `\${{ ${todayOf(source)} }}`;
         assert.equal(choose(runnerOf(source, j.name), values), choose(today, values), `${j.name} with CI_RUNNER='${vars}'`);
       }
@@ -112,7 +113,7 @@ for (const [file, medium] of MEDIUM_JOBS) {
   });
 
   test(`${file}: a medium label moves the listed jobs and no other`, () => {
-    const values = { "inputs.light-runner": "", "inputs.medium-runner": "future-pay-ci-medium", "inputs.memory-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "future-pay-ci" };
+    const values = { "inputs.light-runner": "", "inputs.medium-runner": "future-pay-ci-medium", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "future-pay-ci" };
     const moved = jobs.filter((j) => choose(runnerOf(source, j.name), values) === "future-pay-ci-medium").map((j) => j.name);
     assert.deepEqual(moved.sort(), [...medium].sort());
   });

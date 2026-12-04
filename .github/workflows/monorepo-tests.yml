@@ -36,6 +36,18 @@ on:
           .npmrc reads ${NODE_AUTH_TOKEN}.
         required: false
     inputs:
+      cpu-runner:
+        description: >-
+          Runner label for the Unit Tests, Integration Tests and Build jobs
+          only. They are CPU-bound and need little memory (2.8-5.6 GB on
+          future-pay, 2026-12-04), so a consumer with a fleet can send them to
+          a pool of compute-sized slots: 4 cores and about 7 GB
+          (scripts/runner-host/README.md, "A cpu pool"). Empty (the default)
+          runs them where every other job of this workflow runs, so a caller
+          that passes nothing sees no change.
+        type: string
+        required: false
+        default: ''
       light-runner:
         description: >-
           Runner label for this workflow's short jobs only: the Unit and Integration Plan, Signal and Verdict jobs.
@@ -1064,7 +1076,7 @@ jobs:
     # every consumer requiring `Tests / Unit Tests` in a branch ruleset starts
     # waiting on a context that no longer reports (see integration-tests).
     name: ${{ needs.unit-plan.outputs.count > 1 && format('Unit Tests · shard {0}/{1}', matrix.shard, needs.unit-plan.outputs.count) || 'Unit Tests' }}
-    runs-on: ${{ inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.unit-timeout-minutes }}
@@ -1622,7 +1634,7 @@ jobs:
 
   build:
     name: Build
-    runs-on: ${{ inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.build-timeout-minutes }}
@@ -2329,7 +2341,7 @@ jobs:
     # byte-identical or every consumer requiring `Tests / Integration Tests` in a
     # branch ruleset starts waiting on a context that no longer reports.
     name: ${{ needs.integration-plan.outputs.count > 1 && format('Integration Tests · shard {0}/{1}', matrix.shard, needs.integration-plan.outputs.count) || 'Integration Tests' }}
-    runs-on: ${{ inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.integration-timeout-minutes }}

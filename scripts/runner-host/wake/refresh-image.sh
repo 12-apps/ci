@@ -27,9 +27,9 @@
 #      webhook secret, so a
 #      refresh never rotates it), which copies the image to every region,
 #      points the templates at it and prunes the old images;
-#   4. with LIGHT_FUNCTION_NAME and/or MEDIUM_FUNCTION_NAME, the same image
-#      deployed again to each of those scalers' fleets (README "A light pool",
-#      "A medium pool"), with ITS live settings, read in step 0 with the first
+#   4. with LIGHT_FUNCTION_NAME, MEDIUM_FUNCTION_NAME and/or CPU_FUNCTION_NAME,
+#      the same image deployed again to each of those scalers' fleets (README
+#      "A light pool", "A medium pool", "A cpu pool"), with ITS live settings, read in step 0 with the first
 #      fleet's so a pool scaler that cannot be read stops the run before any
 #      host starts. Unset, nothing.
 #
@@ -212,14 +212,16 @@ if [[ -n "${SETTLE_SECONDS:-}" ]] && ! { [[ "$SETTLE_SECONDS" =~ ^[0-9]{1,3}$ ]]
   exit 64
 fi
 
-# A light pool, and a medium pool: further scalers that launch this fleet's
-# image under labels of their own (README, "A light pool", "A medium pool").
+# A light pool, a medium pool and a cpu pool: further scalers that launch this fleet's
+# image under labels of their own (README, "A light pool", "A medium pool",
+# "A cpu pool").
 # Their settings are read now, so a pool scaler that is missing, unreadable or
 # names this very fleet (or another pool's) stops the run before any host is
 # paid for; each is deployed last, with the image step 3 shipped.
 pools=()
 [[ -z "${LIGHT_FUNCTION_NAME:-}" ]] || pools+=("light:${LIGHT_FUNCTION_NAME}")
 [[ -z "${MEDIUM_FUNCTION_NAME:-}" ]] || pools+=("medium:${MEDIUM_FUNCTION_NAME}")
+[[ -z "${CPU_FUNCTION_NAME:-}" ]] || pools+=("cpu:${CPU_FUNCTION_NAME}")
 declare -A pool_settings=()
 seen_fns=" ${fn} " seen_labels=" ${label} "
 for pool in "${pools[@]}"; do
