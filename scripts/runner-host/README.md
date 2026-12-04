@@ -474,8 +474,8 @@ measured on the same day.
 A main-fleet slot is 4 pinned cores with 90% of RAM over two slots: ~14 GB on
 an m host, ~28 GB on an r host, whichever spot gives the scaler. Some jobs use
 all four cores and very little memory: on future-pay PR #6500 (2026-12-04)
-Unit Tests peaked at 2.8 GB, Integration Tests at 5.0, Build at 5.6, the MCP
-contract gates at 0.3. On an r host each of them holds a 28 GB slot. A **cpu
+Unit Tests peaked at 2.8 GB, Integration Tests at 5.0 and Build at 5.6. On an
+r host each of them holds a 28 GB slot. A **cpu
 pool** keeps their four cores and gives them compute-sized memory instead:
 
 - the same image and scaler, deployed again under its own label
@@ -486,9 +486,8 @@ pool** keeps their four cores and gives them compute-sized memory instead:
   7 GB. Two slots, not four on a 4xlarge: future-pay's E-020 ran four slots on
   a 16-vCPU host for a day and reverted it, short CPU-bound jobs 15-44% slower
   (four jobs sharing one disk and NIC) for 6% less per job-hour;
-- `monorepo-tests.yml` (Unit Tests, Integration Tests, Build) and
-  `mcp-contract.yml` (contract gates) take `cpu-runner` and send only those
-  jobs to it (`.github/workflows/__tests__/cpu-runner.test.mjs`). Empty, every
+- `monorepo-tests.yml` takes `cpu-runner` and sends only Unit Tests,
+  Integration Tests and Build to it (`.github/workflows/__tests__/cpu-runner.test.mjs`). Empty, every
   job runs where it runs today, so the input can land before the pool.
 
 ```bash

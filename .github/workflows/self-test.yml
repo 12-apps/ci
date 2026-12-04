@@ -98,7 +98,7 @@ jobs:
         shell: bash
         run: node --test .github/workflows/__tests__/memory-runner.test.mjs
 
-      - name: Cpu runner routing (Unit, Integration, Build, MCP contract gates)
+      - name: Cpu runner routing (Unit, Integration, Build)
         shell: bash
         run: node --test .github/workflows/__tests__/cpu-runner.test.mjs
 

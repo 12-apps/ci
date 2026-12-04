@@ -8,7 +8,7 @@ import { declaredInputs } from "./declared-inputs.test.mjs";
 // FUT-6265: a main-fleet slot is 4 pinned cores and ~14 GB on an m host or
 // ~28 GB on an r host, and the scaler picks m or r by spot price. The jobs
 // below need the four cores but little memory (future-pay PR #6500, 2026-12-04:
-// Unit Tests 2.8 GB, Integration Tests 5.0, Build 5.6, MCP contract gates 0.3).
+// Unit Tests 2.8 GB, Integration Tests 5.0, Build 5.6).
 // `cpu-runner` lets a caller send exactly those to a pool of compute-sized
 // slots, 4 cores and ~7 GB (scripts/runner-host/README.md, "A cpu pool").
 // Every other job keeps its runner, and a caller that passes nothing sees no
@@ -21,7 +21,6 @@ import { declaredInputs } from "./declared-inputs.test.mjs";
 /** `<file>` → the jobs that read `cpu-runner`, and nothing else in the file. */
 export const CPU_JOBS = new Map([
   ["monorepo-tests.yml", ["unit-tests", "build", "integration-tests"]],
-  ["mcp-contract.yml", ["contract-gates"]],
 ]);
 
 /** The operand a job of this workflow puts just before its usual runner, or "". */
