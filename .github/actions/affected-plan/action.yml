@@ -68,6 +68,14 @@ inputs:
       left out. Empty reads the checkout's HEAD.
     required: false
     default: ''
+  whole-suite-label:
+    description: >-
+      A pull request label that lets the lane run a plan listing its whole
+      inventory, which is otherwise refused on a pull request (future-pay
+      FUT-6250). For a dependency bump every test honestly reaches. Empty
+      (default) refuses every whole plan, as before.
+    required: false
+    default: ''
   working-directory:
     description: 'Consumer checkout root.'
     required: false
@@ -119,6 +127,7 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         INPUTS_REF: ${{ inputs.inputs-ref }}
+        WHOLE_SUITE_LABEL: ${{ inputs.whole-suite-label }}
       run: |
         set -euo pipefail
         node "$GITHUB_ACTION_PATH/plan.mjs" \

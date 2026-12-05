@@ -102,7 +102,12 @@ GITHUB_TOKEN=… node scripts/runner-host/daily-report.mjs --repo owner/name \
 It writes `report.json`, `report.html` and, with `--pdf`, `report.pdf` through
 a headless Chromium, and prints one finding per line. Needs
 `ce:GetCostAndUsage`, `ec2:DescribeLaunchTemplateVersions` and
-`cloudtrail:LookupEvents`.
+`cloudtrail:LookupEvents`. Its cost per merge, suite and deploy reads the
+fleet's usage ledger (FUT-5837) from CloudWatch Logs when it can, which
+needs `logs:DescribeLogGroups`, `logs:StartQuery` and `logs:GetQueryResults`
+on `/ci-runner/hosts` in each region, and a retention of at least 10 days
+(the window's first day is 8 days back). Without them every day is sampled
+from GitHub, and the report says why.
 
 ### What each workflow and lane costs, in USD
 
@@ -464,6 +469,87 @@ Measure it apart from the light pool: FUT-4944 waits for the light pool's
 verdict (E-153) before the medium pool's first day, so the two are never
 measured on the same day.
 
+## A cpu pool
+
+A main-fleet slot is 4 pinned cores with 90% of RAM over two slots: ~14 GB on
+an m host, ~28 GB on an r host, whichever spot gives the scaler. Some jobs use
+all four cores and very little memory: on future-pay PR #6500 (2026-12-04)
+Unit Tests peaked at 2.8 GB, Integration Tests at 5.0 and Build at 5.6. On an
+r host each of them holds a 28 GB slot. A **cpu
+pool** keeps their four cores and gives them compute-sized memory instead:
+
+- the same image and scaler, deployed again under its own label
+  (`future-pay-ci-cpu`, `ci-runner-scale-cpu`), as in the medium pool's steps
+  with `cpu` for `medium` in every name;
+- `INSTANCE_TYPES` of 8-vCPU, 16 GB c types with **two** slots
+  (`SLOTS_PER_HOST=2 HOST_SLOTS=2`): each slot owns 4 pinned cores and about
+  7 GB. Two slots, not four on a 4xlarge: future-pay's E-020 ran four slots on
+  a 16-vCPU host for a day and reverted it, short CPU-bound jobs 15-44% slower
+  (four jobs sharing one disk and NIC) for 6% less per job-hour;
+- `monorepo-tests.yml` takes `cpu-runner` and sends only Unit Tests,
+  Integration Tests and Build to it (`.github/workflows/__tests__/cpu-runner.test.mjs`). Empty, every
+  job runs where it runs today, so the input can land before the pool.
+
+```bash
+RUNNER_LABEL=future-pay-ci-cpu FUNCTION_NAME=ci-runner-scale-cpu HOST_LABELS=future-pay-ci-cpu \
+WEBHOOK_SECRET_PARAMETER=/ci-runner/webhook-secret-future-pay-ci-cpu CREATE_WEBHOOK=0 \
+INSTANCE_TYPES=c7i.2xlarge,c6i.2xlarge,c7a.2xlarge,c6a.2xlarge SLOTS_PER_HOST=2 HOST_SLOTS=2 \
+  ./deploy.sh   # with AWS_REGION, REPOSITORY, AMI_ID, REGIONS, the network and the caps as in the light pool's step 4
+```
+
+Then the consumer's variable (`CI_CPU_RUNNER=future-pay-ci-cpu`) turns it on,
+and deleting the variable turns it off at once. A refresh redeploys the pool
+with the new image when `runner-image-refresh.yml` gets `cpu_function_name`
+(`CPU_FUNCTION_NAME` for `refresh-image.sh`), as for the medium pool.
+
+## A memory pool
+
+> **Deprecated (2026-12-02). Do not deploy it.** future-pay's owner ruled that
+> a lane that needs a bigger machine is wrong: "if any damn lane needs 28 GB,
+> that lane is wrong" (translated). A job over its slot is fixed in its
+> program, its concurrency or what it loads, never by a bigger slot. The pool
+> was never deployed, and future-pay removed its `CI_MEMORY_RUNNER` wiring.
+> The full type check that motivated it now fits a 14.1 GB slot as two jobs
+> (`type-check-legs`, #241). `monorepo-static.yml`'s `memory-runner` input stays
+> for now: it is opt-in, empty by default, and has no effect unless a caller
+> passes a label. No caller does. It will be removed in a later major. The
+> section below is kept as the record of what was proposed.
+
+One job outgrows the 4-core, ~14 GB slot: a large monorepo's full type check
+(future-pay FUT-6047). On an m host (32 GB, two slots) every cold run of
+future-pay's `Static / Type Check` off a pull request peaks at 100% of
+`limitMiB` and about 1 in 15 is OOM-killed by the kernel (exit 137, no V8
+heap error): web's `tsc` alone is 10.7 GB and turbo starts up to ten at once.
+On an r host (64 GB, two slots of ~28 GB) the same job peaks at 15-19 GB and
+nothing dies. The main fleet mixes m and r types and spot picks, so which one
+a job gets is luck. A **memory pool** is a fleet made the same way as the
+medium pool, whose only types are memory-sized:
+
+- the same image and scaler, deployed again under its own label
+  (`future-pay-ci-memory`, `ci-runner-scale-memory`), as in the medium pool's
+  steps with `memory` for `medium` in every name;
+- `INSTANCE_TYPES` of 4-vCPU, 32 GB r types (`r7a.xlarge,r6a.xlarge,r7i.xlarge,r6i.xlarge`)
+  with `SLOTS_PER_HOST=1 HOST_SLOTS=1`: one slot of 4 pinned cores and 90% of
+  32 GB, the shape of a main-fleet slot on an r host at half that host's price;
+  AMD first with `SPOT_STRATEGY=capacity-optimized-prioritized TYPE_PRIORITY=r7a.xlarge,r6a.xlarge`
+  as on the main fleet (FUT-4427);
+- the reusable workflow `monorepo-static.yml` takes `memory-runner` and sends
+  only Type Check to it (`.github/workflows/__tests__/memory-runner.test.mjs`).
+  The caller chooses when, for example only off a pull request:
+  `memory-runner: ${{ github.event_name != 'pull_request' && vars.CI_MEMORY_RUNNER || '' }}`.
+  Empty, the job runs where it runs today, so the input can land before the pool.
+
+```bash
+RUNNER_LABEL=future-pay-ci-memory FUNCTION_NAME=ci-runner-scale-memory HOST_LABELS=future-pay-ci-memory \
+WEBHOOK_SECRET_PARAMETER=/ci-runner/webhook-secret-future-pay-ci-memory CREATE_WEBHOOK=0 \
+INSTANCE_TYPES=r7a.xlarge,r6a.xlarge,r7i.xlarge,r6i.xlarge SLOTS_PER_HOST=1 HOST_SLOTS=1 \
+SPOT_STRATEGY=capacity-optimized-prioritized TYPE_PRIORITY=r7a.xlarge,r6a.xlarge \
+  ./deploy.sh   # with AWS_REGION, REPOSITORY, AMI_ID, REGIONS, the network and the caps as in the light pool's step 4
+```
+
+Then the consumer's variable (`CI_MEMORY_RUNNER=future-pay-ci-memory`) turns
+it on, and deleting the variable turns it off at once.
+
 ## What stays on GitHub's runners
 
 (`expo-apk.yml`'s `apk` job moved to the fleet: the image carries the Android
@@ -522,9 +608,11 @@ systemctl start ci-runner-image           # rebuild the image now (also weekly)
 ```
 
 Logs go to journald, capped at 2 GB and 30 days
-(`/etc/systemd/journald.conf.d/ci-runner.conf`). Neither the logs nor the
-state files ever hold a token: the JIT config reaches the container by
-environment variable name, and the credential never leaves the host.
+(`/etc/systemd/journald.conf.d/ci-runner.conf`), and a filtered part of them
+to CloudWatch Logs ([Host logs after the host is
+gone](#host-logs-after-the-host-is-gone)). Neither the logs nor the state
+files ever hold a token: the JIT config reaches the container by environment
+variable name, and the credential never leaves the host.
 
 A failed, hung or killed job cannot leave a slot busy. The container is removed
 on every path (done, failed, timeout, `systemctl stop`, a crash of the
@@ -584,6 +672,87 @@ sudo /opt/ci-runner/uninstall.sh
 This stops every slot, deregisters this host's runners, removes the units,
 images, per-job disks and state, and shreds the stored credential. Then delete
 the `CI_RUNNER` repository variable, and CI is back on GitHub's runners.
+
+## Host logs after the host is gone
+
+A fleet host that dies takes its journal with it, and AWS records nothing for
+a host that powers itself off, so a lost runner used to leave only "lost
+communication with the server" (FUT-5281). While a host runs,
+`ci-runner-logs.service` (`host-logs.py`) ships a filtered part of its journal
+to CloudWatch Logs:
+
+- **Where:** log group `/ci-runner/hosts` (`CI_RUNNER_LOG_GROUP`; `off` ships
+  nothing) in the host's own region (eu-north-1, us-east-2, us-east-1), one
+  stream per instance, named by its instance id (`i-0123456789abcdef0`).
+  Kept **7 days**.
+- **What:** kernel lines that kill or stall a job (the OOM killer, hung tasks,
+  a full disk, I/O errors, lockups; not the veth and bridge chatter); every
+  `ci-runner@N` slot's supervisor lines; each slot's runner output (journald
+  tag `ci-runner-N`); the image, credential, prewarm and idle-stop units
+  (without the idle timer's start and finish every minute); docker's and
+  containerd's lifecycle as systemd tells it; the shutdown path (the power key,
+  logind's "powering down", the shutdown targets); an EC2 spot interruption
+  notice or rebalance recommendation, read from the instance metadata every
+  poll; and, when a job ends with **no** result, the last 20 lines of the
+  runner's newest `Runner_*` and `Worker_*` `_diag` file, which the supervisor
+  copies out of the container before removing it.
+- **How it gets there:** every 5 seconds the script reads the journal after
+  its cursor (`/run/ci-runner-logs`, so a cursor never reaches an image) and
+  sends what it kept with `PutLogEvents`, signed with the instance profile's
+  credentials from IMDSv2. Python's standard library only: the Ubuntu image
+  already has python3 for cloud-init, so the image gains no package, no apt
+  repository and no agent, and [packages still never change on a running
+  host](#packages-never-change-on-a-running-host). fluent-bit would have
+  needed its own apt repository at every weekly build and a resident daemon
+  of tens of MB for what is a few lines a minute.
+- **The last lines are flushed.** systemd stops the shipper after every slot
+  (`ci-runner@.service` is `After=ci-runner-logs.service`) and before the
+  network (`After=network-online.target`). On SIGTERM it reads the journal
+  once more, adds which shutdown job systemd has queued
+  (`host-logs: stopping; shutdown job queued: poweroff.target`), and ships. A
+  sudden death (a kernel panic, a reclaim that does not wait) loses at most
+  the last 5 seconds.
+- **No secret leaves the host.** The JIT config never reaches a log
+  ([Operating it](#operating-it)), and every line is scrubbed of token shapes
+  anyway (GitHub tokens, JWTs, AWS key ids, `token=`/`password=` values, any
+  run of 64 or more base64 characters).
+- **It never costs a job.** The slots only `Want` the shipper. It runs at
+  `Nice=10` under `CPUQuota=10%` and `MemoryMax=96M`; an unreachable
+  CloudWatch keeps up to 512 KiB of lines for the next poll. Off EC2 it exits
+  0 and stays down.
+
+**Reading it.** future-pay's `scripts/ci-runner-losses.mjs` reads the stream
+of every lost runner's instance for itself and names a reason (OOM kill,
+the host's own power-off, a spot notice). By hand:
+
+```bash
+aws logs get-log-events --region eu-north-1 --log-group-name /ci-runner/hosts \
+  --log-stream-name i-0123456789abcdef0 --no-start-from-head --limit 100 \
+  --query 'events[].[timestamp,message]' --output text
+aws logs filter-log-events --region eu-north-1 --log-group-name /ci-runner/hosts \
+  --filter-pattern '"Killed process"' --start-time $(date -d '-1 day' +%s000)
+```
+
+No stream for an instance means a host from an image older than this change,
+or one that died before its first poll.
+
+**What it costs.** CloudWatch bills ~US$0.50 per GB ingested, each event's
+bytes plus 26. A busy host-hour (two slots, 18 jobs, every minute's timer and
+veth noise) ships **15,080 bytes in 164 events**, measured by
+`__tests__/host-logs.test.mjs` on a realistic journal; boot and shutdown add
+about 2 KB a host. At about 150 host-hours and 500 boots a day that is ~3 MB,
+**about US$0.002 a day** for the fleet (an estimate from the measured hour,
+not a bill). The cost is also capped in the script, whatever a host logs:
+repeats within 5 minutes are counted, not shipped; ordinary lines draw on
+64 KiB per hour of journal time (`CI_RUNNER_LOGS_HOURLY_BYTES`) and the
+critical ones (kernel, shutdown, spot, `_diag`) on 32 KiB a boot
+(`CI_RUNNER_LOGS_CRITICAL_BYTES`). Forty hosts at that cap all day, with a
+thousand boots, would ship ~91 MiB: under US$0.05 a day.
+
+**Turning it on** needs nothing but the image: the log groups and the
+instance profile's `ci-runner-host-logs` policy (CreateLogStream,
+PutLogEvents, DescribeLogStreams on the three groups) exist, and the weekly
+image refresh carries the unit to every host it launches.
 
 ## Security
 

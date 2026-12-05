@@ -81,6 +81,16 @@ RUN (npx -y "playwright@${PLAYWRIGHT_VERSION}" install-deps chromium \
       xdg-utils xvfb \
  && rm -rf /root/.npm /var/lib/apt/lists/*
 
+# PostgreSQL 16, as ubuntu-latest carries it (installed, not running): the
+# integration lane's real-PostgreSQL job starts it from these binaries in ~1 s
+# (.github/actions/real-postgres, FUT-5902). Without it that job installs it
+# per run, the slow fallback it warns about. The packaged cluster is dropped:
+# the job runs `initdb` in its own temp directory and never uses it.
+RUN apt-install postgresql-16 \
+ && (pg_dropcluster --stop 16 main 2>/dev/null || true) \
+ && test -x /usr/lib/postgresql/16/bin/initdb \
+ && rm -rf /var/lib/apt/lists/*
+
 # The job user: passwordless sudo and the docker group, as on ubuntu-latest,
 # because workflows `sudo apt-get` and `docker run` without asking.
 RUN useradd --create-home --shell /bin/bash runner \
@@ -152,6 +162,7 @@ RUN test -n "$RUNNER_VERSION" \
 
 COPY entrypoint.sh /usr/local/bin/ci-runner-entrypoint
 COPY localhost.sh /usr/local/bin/ci-runner-localhost
+COPY cgroup-nest.sh /usr/local/bin/ci-runner-cgroup-nest
 # The runner runs a hook only from a `.sh` path, and one file serves both: the
 # name it is called by picks the mode (job-usage.sh).
 COPY job-usage.sh /usr/local/bin/ci-runner-job-usage

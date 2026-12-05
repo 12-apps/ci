@@ -286,7 +286,10 @@ jobs:
   # reusable workflow's overall result.
   static-gates:
     name: Static Gates
-    runs-on: ${{ inputs.medium-runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # Not on the medium pool (owner, 2026-11-24, FUT-5383): with jscpd and knip
+    # in the background this job peaks at ~12 GB total (85% of a 14.1 GB main
+    # slot, future-pay job 138815193842), more than a medium slot is sized for.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.static-gates-timeout-minutes }}
@@ -308,6 +311,41 @@ jobs:
         run: |
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee install.log
+      # The two longest gates run in the BACKGROUND while the gates below run
+      # in the foreground (FUT-5383). They used to run one after another, each
+      # on about one core of a 4-vCPU slot: on future-pay jscpd took 105 s,
+      # knip 66 s and complexity 48 s at the p50, and the job averaged 1.2-1.5
+      # cores. Their own steps further down keep their names: each one waits
+      # for its process, prints its whole log and exits with its exit code, so
+      # a red gate still names itself in the job's step list. The log files
+      # keep their old names (jscpd.log, knip.log).
+      #
+      # A process that dies without writing its exit code (killed from outside)
+      # fails its step with a message rather than hanging: the wait polls the
+      # PID too. The job's own timeout still bounds a real hang.
+      - name: Start jscpd and knip in the background
+        id: background
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: bash
+        env:
+          RUN_KNIP: ${{ inputs.run-knip }}
+        run: |
+          set -o pipefail
+          start() { # start <gate> <command…>: <gate>.log, <gate>.exit, <gate>.pid
+            local gate="$1"; shift
+            rm -f "$gate.exit" "$gate.exit.tmp"
+            # Its own stdio is detached so the step can end while it runs.
+            # `shell: bash` runs with -e, which a subshell inherits: without the
+            # `|| rc=$?` a failing gate would end the subshell before it writes
+            # its exit code (seen on future-pay#5407, job 136070789963).
+            ( rc=0; "$@" > "$gate.log" 2>&1 || rc=$?
+              echo "$rc" > "$gate.exit.tmp"; mv "$gate.exit.tmp" "$gate.exit" ) \
+              < /dev/null > /dev/null 2>&1 &
+            echo $! > "$gate.pid"
+            echo "started $gate (pid $!): $*"
+          }
+          start jscpd pnpm quality:dup
+          if [ "$RUN_KNIP" = "true" ]; then start knip pnpm quality:knip; fi
       - name: Complexity gate (size/complexity on source)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
@@ -352,24 +390,42 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           targets: ${{ inputs.flakiness-targets }}
+      # Started in the background above; this step waits for it (FUT-5383).
       - name: Copy-paste detection (jscpd)
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.background.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
-          pnpm quality:dup 2>&1 | tee jscpd.log
+          gate=jscpd
+          pid=$(cat "$gate.pid")
+          while [ ! -f "$gate.exit" ] && kill -0 "$pid" 2>/dev/null; do sleep 1; done
+          cat "$gate.log"
+          if [ ! -f "$gate.exit" ]; then
+            echo "::error::$gate ended without writing its exit code (pid $pid)"
+            exit 1
+          fi
+          exit "$(cat "$gate.exit")"
       - name: Validate flaky-quarantine.json
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
           pnpm quality:quarantine 2>&1 | tee quarantine.log
+      # Started in the background above; this step waits for it (FUT-5383).
       - name: Unused files/exports/deps (knip)
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.run-knip }}
+        if: ${{ !cancelled() && steps.background.outcome == 'success' && inputs.run-knip }}
         shell: bash
         run: |
           set -o pipefail
-          pnpm quality:knip 2>&1 | tee knip.log
+          gate=knip
+          pid=$(cat "$gate.pid")
+          while [ ! -f "$gate.exit" ] && kill -0 "$pid" 2>/dev/null; do sleep 1; done
+          cat "$gate.log"
+          if [ ! -f "$gate.exit" ]; then
+            echo "::error::$gate ended without writing its exit code (pid $pid)"
+            exit 1
+          fi
+          exit "$(cat "$gate.exit")"
       # DataViews backend-only ratchet (opt-in): lists rendered with the shared
       # DataViews panel must be server-driven. Client-mode consumers are
       # grandfathered in the repo's exceptions file and the list can only
@@ -560,215 +616,25 @@ jobs:
       # against the base.
       - name: Enforce page.* ↔ e2e spec coverage
         if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.e2e-coverage-app-dirs != '' }}
-        env:
-          APP_DIRS: ${{ inputs.e2e-coverage-app-dirs }}
-          SPEC_SUFFIX: ${{ inputs.e2e-coverage-spec-suffix }}
-          EXEMPT: ${{ inputs.e2e-coverage-exempt-globs }}
-          EXCEPTIONS_FILE: ${{ inputs.e2e-coverage-exceptions }}
-          PAGE_FILE: ${{ inputs.e2e-coverage-page-file }}
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          node <<'EOF'
-          const { readdirSync, readFileSync, existsSync } = require("node:fs");
-          const { join, dirname } = require("node:path");
-          // The route-page marker is configurable (default: Next.js page.*);
-          // a Vite/React-Router SPA passes e.g. "^index\\.tsx$".
-          let PAGE;
-          try {
-            PAGE = new RegExp(process.env.PAGE_FILE || "^page\\.(js|jsx|ts|tsx)$");
-          } catch (e) {
-            console.error(`::error::e2e-coverage-page-file is not a valid regex: ${e.message}`);
-            process.exit(1);
-          }
-          const SKIP = new Set(["api", "node_modules"]);
-          const norm = (p) => p.replace(/\/+$/, "");
-          const under = (p, base) => p === base || p.startsWith(norm(base) + "/");
-          const roots = process.env.APP_DIRS.split(",").map((r) => r.trim()).filter(Boolean);
-          const SUFFIX = process.env.SPEC_SUFFIX || ".e2e.ts";
-          const EXEMPT = (process.env.EXEMPT || "").split(",").map((s) => s.trim()).filter(Boolean);
-          const exFile = process.env.EXCEPTIONS_FILE || "";
-
-          let exceptions = [];
-          if (exFile && existsSync(exFile)) {
-            try {
-              exceptions = JSON.parse(readFileSync(exFile, "utf8"));
-            } catch (e) {
-              console.error(`::error::${exFile} is not valid JSON: ${e.message}`);
-              process.exit(1);
-            }
-            if (!Array.isArray(exceptions)) {
-              console.error(`::error::${exFile} must be a JSON array of route-segment dirs`);
-              process.exit(1);
-            }
-          }
-          const exSet = new Set(exceptions.map(norm));
-
-          const pageDirs = [];
-          const specFiles = [];
-          let traversalFailed = false;
-          function walk(dir) {
-            let entries;
-            try {
-              entries = readdirSync(dir, { withFileTypes: true });
-            } catch {
-              console.error(`::error::${dir}: unreadable — check e2e-coverage-app-dirs`);
-              traversalFailed = true;
-              return;
-            }
-            const files = entries.filter((e) => e.isFile()).map((e) => e.name);
-            if (files.some((f) => PAGE.test(f))) pageDirs.push(norm(dir));
-            for (const f of files) if (f.endsWith(SUFFIX)) specFiles.push(join(dir, f));
-            for (const e of entries) {
-              if (!e.isDirectory()) continue;
-              if (SKIP.has(e.name) || e.name.startsWith("_") || e.name.startsWith(".")) continue;
-              walk(join(dir, e.name));
-            }
-          }
-          roots.forEach(walk);
-
-          // A single unreadable root must fail the gate even when other roots
-          // contain pages — otherwise that tree ships with no coverage enforced.
-          if (traversalFailed) {
-            console.error("::error::one or more e2e-coverage-app-dirs roots were unreadable (see above) — refusing to pass with an un-scanned tree.");
-            process.exit(1);
-          }
-
-          if (pageDirs.length === 0) {
-            console.error(`::error::no page.* found under: ${roots.join(", ")} — check e2e-coverage-app-dirs`);
-            process.exit(1);
-          }
-
-          const pageDirSet = new Set(pageDirs);
-          const isCovered = (pd) => specFiles.some((sf) => under(sf, pd));
-          const failures = [];
-
-          // (1) page → spec: every page has a co-located spec, unless grandfathered.
-          for (const pd of pageDirs) {
-            if (isCovered(pd) || exSet.has(pd)) continue;
-            failures.push(`${pd}: page.* has no ${SUFFIX} spec in its subtree — add one, or grandfather it in ${exFile}`);
-          }
-
-          // (2) exceptions must stay honest: a listed dir that no longer exists as
-          // a page, or that now HAS a spec, must be removed (drives the shrink).
-          for (const ex of exSet) {
-            if (!pageDirSet.has(ex)) {
-              failures.push(`${exFile}: "${ex}" is not a route segment with a page.* — remove it`);
-            } else if (isCovered(ex)) {
-              failures.push(`${exFile}: "${ex}" now has a ${SUFFIX} spec — remove it (the list only shrinks)`);
-            }
-          }
-
-          // (3) spec → page: no orphan specs (journey/global specs are exempt).
-          const isExempt = (f) => EXEMPT.some((x) => f.includes(x));
-          const hasAncestorPage = (dir) => {
-            let d = norm(dir);
-            while (roots.some((r) => under(d, r))) {
-              if (pageDirSet.has(d)) return true;
-              const parent = norm(dirname(d));
-              if (parent === d) break;
-              d = parent;
-            }
-            return false;
-          };
-          for (const sf of specFiles) {
-            if (isExempt(sf)) continue;
-            if (!hasAncestorPage(dirname(sf))) {
-              failures.push(`${sf}: e2e spec is not under any route segment (no page.* at or above it) — tie it to a page, or mark it ${EXEMPT.join("/") || "exempt"}`);
-            }
-          }
-
-          for (const f of failures) console.error(`::error::${f}`);
-          if (failures.length > 0) {
-            console.error(`${failures.length} e2e page↔spec coverage problem(s).`);
-            process.exit(1);
-          }
-          console.log(`OK: ${pageDirs.length} route segment(s), ${specFiles.length} co-located ${SUFFIX} spec(s); ${exSet.size} grandfathered.`);
-          EOF
+        uses: 12-apps/ci/.github/actions/e2e-spec-gates@v2
+        with:
+          check: coverage
+          app-dirs: ${{ inputs.e2e-coverage-app-dirs }}
+          spec-suffix: ${{ inputs.e2e-coverage-spec-suffix }}
+          exempt-globs: ${{ inputs.e2e-coverage-exempt-globs }}
+          exceptions: ${{ inputs.e2e-coverage-exceptions }}
+          page-file: ${{ inputs.e2e-coverage-page-file }}
       - name: Enforce exceptions ratchet (shrink-only + touch-must-fix)
         if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.e2e-coverage-app-dirs != '' }}
-        env:
-          APP_DIRS: ${{ inputs.e2e-coverage-app-dirs }}
-          SPEC_SUFFIX: ${{ inputs.e2e-coverage-spec-suffix }}
-          EXEMPT: ${{ inputs.e2e-coverage-exempt-globs }}
-          EXCEPTIONS_FILE: ${{ inputs.e2e-coverage-exceptions }}
-          PAGE_FILE: ${{ inputs.e2e-coverage-page-file }}
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          if [ -z "$EXCEPTIONS_FILE" ] || [ ! -f "$EXCEPTIONS_FILE" ]; then
-            echo "No $EXCEPTIONS_FILE — nothing to ratchet."
-            exit 0
-          fi
-          git fetch --no-tags origin "$BASE_REF"
-          merge_base="$(git merge-base "origin/$BASE_REF" HEAD)" || {
-            echo "::error::Could not compute merge-base with origin/$BASE_REF"
-            exit 1
-          }
-          # Base version of the exceptions file. Distinguish "absent at base"
-          # (BASE_EXISTED=0 → this PR is establishing the initial grandfather
-          # baseline, so shrink-only must NOT reject the seeded entries) from
-          # "present and empty at base" (BASE_EXISTED=1 → enforce shrink-only).
-          if git show "$merge_base:$EXCEPTIONS_FILE" > /tmp/e2e-cov-base.json 2>/dev/null; then
-            BASE_EXISTED=1
-          else
-            echo "[]" > /tmp/e2e-cov-base.json
-            BASE_EXISTED=0
-          fi
-          BASE_JSON=/tmp/e2e-cov-base.json BASE_EXISTED="$BASE_EXISTED" HEAD_FILE="$EXCEPTIONS_FILE" MERGE_BASE="$merge_base" node <<'EOF'
-          const { readFileSync } = require("node:fs");
-          const { execSync } = require("node:child_process");
-          const norm = (p) => String(p).replace(/\/+$/, "");
-          const load = (f) => {
-            try { const v = JSON.parse(readFileSync(f, "utf8")); return Array.isArray(v) ? v.map(norm) : []; }
-            catch { return []; }
-          };
-          const base = new Set(load(process.env.BASE_JSON));
-          const head = load(process.env.HEAD_FILE);
-          let fail = false;
-
-          // (A) shrink-only: no entry may be ADDED vs base — EXCEPT on the PR
-          // that first creates the file, which establishes the initial
-          // grandfather baseline (there is nothing to "grow" yet).
-          if (process.env.BASE_EXISTED === "1") {
-            const added = head.filter((p) => !base.has(p));
-            if (added.length) {
-              console.error("::error::" + process.env.HEAD_FILE + " may only shrink, never grow. Added:");
-              added.forEach((p) => console.error(`  + ${p}`));
-              console.error("You cannot grandfather a page — add its e2e spec instead of listing it.");
-              fail = true;
-            }
-          } else {
-            console.log(`(initial ${process.env.HEAD_FILE} — establishing the grandfather baseline; shrink-only enforced from the next PR.)`);
-          }
-
-          // (B) touch-must-fix: a changed file under a still-listed segment means
-          // that segment must be de-listed (and thus get a spec). A rename/delete
-          // counts as touching (check both sides).
-          const listed = head; // still listed after this PR
-          const mb = process.env.MERGE_BASE;
-          const diff = execSync(`git diff --name-status -M --diff-filter=ACMRD ${mb} HEAD`, { encoding: "utf8" });
-          const touched = new Set();
-          for (const line of diff.split("\n")) {
-            if (!line.trim()) continue;
-            const parts = line.split("\t");
-            const status = parts[0];
-            const paths = status.startsWith("R") || status.startsWith("C") ? [parts[1], parts[2]] : [parts[1]];
-            for (const p of paths) if (p) touched.add(p);
-          }
-          const offenders = listed.filter((seg) => [...touched].some((f) => f === seg || f.startsWith(seg + "/")));
-          if (offenders.length) {
-            console.error("::error::You changed files under segments still grandfathered in " + process.env.HEAD_FILE + " (a rename or delete counts as touching):");
-            offenders.forEach((s) => console.error(`  - ${s}`));
-            console.error("Policy: a touched segment must be removed from the exceptions file AND get a co-located e2e spec.");
-            fail = true;
-          }
-
-          if (fail) process.exit(1);
-          console.log(`✓ ${process.env.HEAD_FILE} ratchet OK (shrink-only; no touched segment left grandfathered).`);
-          EOF
+        uses: 12-apps/ci/.github/actions/e2e-spec-gates@v2
+        with:
+          check: coverage-ratchet
+          app-dirs: ${{ inputs.e2e-coverage-app-dirs }}
+          spec-suffix: ${{ inputs.e2e-coverage-spec-suffix }}
+          exempt-globs: ${{ inputs.e2e-coverage-exempt-globs }}
+          exceptions: ${{ inputs.e2e-coverage-exceptions }}
+          page-file: ${{ inputs.e2e-coverage-page-file }}
+          base-ref: ${{ github.base_ref || 'main' }}
 
       # E2E content-quality (opt-in): the companion to e2e-coverage. Coverage
       # proves a spec FILE exists per page; this proves the spec actually
@@ -786,339 +652,25 @@ jobs:
       # exceptions file with the same ratchet as e2e-coverage.
       - name: Enforce e2e spec content-quality
         if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.e2e-content-app-dirs != '' }}
-        env:
-          APP_DIRS: ${{ inputs.e2e-content-app-dirs }}
-          SPEC_SUFFIX: ${{ inputs.e2e-content-spec-suffix }}
-          EXEMPT: ${{ inputs.e2e-content-exempt-globs }}
-          MIN_ASSERT: ${{ inputs.e2e-content-min-assertions }}
-          EXCEPTIONS_FILE: ${{ inputs.e2e-content-exceptions }}
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          node <<'EOF'
-          const { readdirSync, readFileSync, existsSync } = require("node:fs");
-          const { join } = require("node:path");
-          const norm = (p) => p.replace(/\/+$/, "");
-          const SKIP = new Set(["api", "node_modules"]);
-          const roots = process.env.APP_DIRS.split(",").map((r) => r.trim()).filter(Boolean);
-          const SUFFIX = process.env.SPEC_SUFFIX || ".e2e.ts";
-          const EXEMPT = (process.env.EXEMPT || "").split(",").map((s) => s.trim()).filter(Boolean);
-          const MIN_ASSERT = Number.parseInt(process.env.MIN_ASSERT || "3", 10);
-          const exFile = process.env.EXCEPTIONS_FILE || "";
-
-          let exceptions = [];
-          if (exFile && existsSync(exFile)) {
-            try {
-              exceptions = JSON.parse(readFileSync(exFile, "utf8"));
-            } catch (e) {
-              console.error(`::error::${exFile} is not valid JSON: ${e.message}`);
-              process.exit(1);
-            }
-            if (!Array.isArray(exceptions)) {
-              console.error(`::error::${exFile} must be a JSON array of spec file paths`);
-              process.exit(1);
-            }
-          }
-          const exSet = new Set(exceptions.map(norm));
-
-          // Collect every co-located spec under the roots.
-          const specFiles = [];
-          let traversalFailed = false;
-          function walk(dir) {
-            let entries;
-            try {
-              entries = readdirSync(dir, { withFileTypes: true });
-            } catch {
-              console.error(`::error::${dir}: unreadable — check e2e-content-app-dirs`);
-              traversalFailed = true;
-              return;
-            }
-            for (const e of entries) {
-              if (e.isFile()) {
-                if (e.name.endsWith(SUFFIX)) specFiles.push(norm(join(dir, e.name)));
-                continue;
-              }
-              if (!e.isDirectory()) continue;
-              if (SKIP.has(e.name) || e.name.startsWith("_") || e.name.startsWith(".")) continue;
-              walk(join(dir, e.name));
-            }
-          }
-          roots.forEach(walk);
-
-          // A single unreadable root must fail — never pass with an un-scanned tree.
-          if (traversalFailed) {
-            console.error("::error::one or more e2e-content-app-dirs roots were unreadable (see above) — refusing to pass with an un-scanned tree.");
-            process.exit(1);
-          }
-          if (specFiles.length === 0) {
-            console.error(`::error::no ${SUFFIX} spec found under: ${roots.join(", ")} — check e2e-content-app-dirs`);
-            process.exit(1);
-          }
-
-          // ── Heuristics ──────────────────────────────────────────────────────
-          // A known-matcher allowlist keeps plain JS methods (toString, toFixed,
-          // toISOString, toLowerCase…) from being miscounted as assertions.
-          // Render-only = "it's there on load". toBeHidden is deliberately NOT
-          // here: asserting an element is hidden/absent (empty state, filtered
-          // out, gated feature) is a state assertion, the positive twin of the
-          // `.not.toBeVisible()` we already credit below.
-          const RENDER_ONLY = new Set(["toBeVisible", "toBeAttached", "toBeInViewport"]);
-          const KNOWN_MATCHERS = new Set([
-            ...RENDER_ONLY, "toBeHidden",
-            "toHaveText", "toContainText", "toHaveValue", "toHaveValues", "toHaveURL", "toHaveTitle",
-            "toHaveCount", "toHaveAttribute", "toHaveClass", "toHaveId", "toHaveJSProperty", "toHaveCSS",
-            "toBeChecked", "toBeEnabled", "toBeDisabled", "toBeEditable", "toBeEmpty", "toBeFocused",
-            "toHaveScreenshot", "toHaveAccessibleName", "toHaveAccessibleDescription", "toHaveRole", "toBeOK",
-            "toBe", "toEqual", "toStrictEqual", "toContain", "toContainEqual", "toMatch", "toMatchObject",
-            "toMatchSnapshot", "toMatchInlineSnapshot", "toBeTruthy", "toBeFalsy", "toBeNull", "toBeNaN",
-            "toBeDefined", "toBeUndefined", "toBeGreaterThan", "toBeGreaterThanOrEqual", "toBeLessThan",
-            "toBeLessThanOrEqual", "toBeCloseTo", "toHaveLength", "toHaveProperty", "toThrow", "toThrowError",
-            "toHaveBeenCalled", "toHaveBeenCalledTimes", "toHaveBeenCalledWith", "toHaveReturned",
-          ]);
-          const ACTION_RE = /\.\s*(click|dblclick|fill|type|press|pressSequentially|check|uncheck|setChecked|selectOption|selectText|setInputFiles|dragTo|tap|clear|hover|focus)\s*\(/g;
-          // Optional `not.` prefix so a negated visibility check (e.g. asserting a
-          // row disappeared after delete) counts as a behavioral assertion.
-          const MATCHER_RE = /\.\s*(not\s*\.\s*)?(to[A-Z][A-Za-z0-9]*)\s*\(/g;
-          // Test-block openers segment the file so the assert-after-action check
-          // cannot pair an action in one test with an assertion in a different one.
-          // ONLY real per-test declarations are boundaries — `test`/`it` and the
-          // per-test modifiers only/skip/fixme/fail. NOT test.step() (a sub-step
-          // WITHIN a test — an action and its assertion may sit in separate steps),
-          // NOT test.describe()/beforeEach()/use()/… (groups and hooks).
-          const TEST_OPENER_RE = /\b(?:test|it)(?:\s*\.\s*(?:only|skip|fixme|fail))?\s*\(/g;
-
-          // Blank out comment AND string/template/regex contents in a single
-          // left-to-right pass so the regexes above only ever see executable code —
-          // a `.click(` or `.toHaveText(` inside a test title, fixture value, or
-          // regex literal must NOT count as a real call. Conversely, code inside a
-          // template placeholder (`${ await btn.click() }`) IS executable and must
-          // be kept. This is a small JS lexer:
-          //   - one pass, so a `//` inside a string ("http://…") isn't a comment;
-          //   - `${…}` in a template re-enters code state (brace-depth tracked for
-          //     nested `{}`), so interactions/assertions inside it still count;
-          //   - regex literals are recognised (only where a `/` can legally begin
-          //     one — not division) and their bodies blanked, incl. `[…]` classes;
-          //   - newlines preserved so error line numbers stay meaningful.
-          // `prev` is the last non-space CODE char, used to tell a regex `/` from a
-          // division `/`: a regex cannot follow a value (identifier/digit/`)`/`]`).
-          function sanitize(src) {
-            let out = "";
-            const blank = (ch) => { out += ch === "\n" ? "\n" : ch === "\t" ? "\t" : " "; };
-            const stack = [{ t: "code", fromTpl: false, depth: 0 }];
-            let prev = "";
-            const regexOk = (p) => p === "" || !/[A-Za-z0-9_$)\]]/.test(p);
-            for (let i = 0; i < src.length; i++) {
-              const c = src[i], d = src[i + 1];
-              const top = stack[stack.length - 1];
-              if (top.t === "code") {
-                if (c === "/" && d === "/") { stack.push({ t: "line" }); blank(c); blank(d); i++; continue; }
-                if (c === "/" && d === "*") { stack.push({ t: "block" }); blank(c); blank(d); i++; continue; }
-                if (c === "'") { stack.push({ t: "sq" }); blank(c); continue; }
-                if (c === '"') { stack.push({ t: "dq" }); blank(c); continue; }
-                if (c === "`") { stack.push({ t: "tpl" }); blank(c); continue; }
-                if (c === "/" && regexOk(prev)) { stack.push({ t: "regex", cls: false }); blank(c); continue; }
-                if (c === "{") { top.depth++; out += c; prev = "{"; continue; }
-                if (c === "}") {
-                  if (top.fromTpl && top.depth === 0) { stack.pop(); blank(c); continue; }
-                  if (top.depth > 0) top.depth--;
-                  out += c; prev = "}"; continue;
-                }
-                out += c;
-                if (!/\s/.test(c)) prev = c;
-                continue;
-              }
-              if (top.t === "line") {
-                if (c === "\n") { stack.pop(); out += "\n"; } else { blank(c); }
-                continue;
-              }
-              if (top.t === "block") {
-                if (c === "*" && d === "/") { stack.pop(); blank(c); blank(d); i++; } else { blank(c); }
-                continue;
-              }
-              if (top.t === "sq" || top.t === "dq") {
-                const q = top.t === "sq" ? "'" : '"';
-                if (c === "\\") { blank(c); blank(d); i++; continue; }
-                if (c === q) { stack.pop(); blank(c); prev = "x"; continue; }
-                blank(c); continue;
-              }
-              if (top.t === "tpl") {
-                if (c === "\\") { blank(c); blank(d); i++; continue; }
-                if (c === "`") { stack.pop(); blank(c); prev = "x"; continue; }
-                if (c === "$" && d === "{") { stack.push({ t: "code", fromTpl: true, depth: 0 }); blank(c); blank(d); i++; continue; }
-                blank(c); continue;
-              }
-              // regex literal
-              if (c === "\\") { blank(c); blank(d); i++; continue; }
-              if (top.cls) { if (c === "]") top.cls = false; blank(c); continue; }
-              if (c === "[") { top.cls = true; blank(c); continue; }
-              if (c === "\n") { stack.pop(); out += "\n"; continue; } // unterminated — bail
-              if (c === "/") { stack.pop(); blank(c); prev = "x"; continue; }
-              blank(c);
-            }
-            return out;
-          }
-
-          function scanAll(re, code) {
-            const hits = [];
-            re.lastIndex = 0;
-            let m;
-            while ((m = re.exec(code))) hits.push(m);
-            return hits;
-          }
-
-          function analyze(src) {
-            const code = sanitize(src);
-            const matchers = scanAll(MATCHER_RE, code)
-              .filter((m) => KNOWN_MATCHERS.has(m[2]))
-              .map((m) => ({ name: m[2], negated: Boolean(m[1]), idx: m.index }));
-            const actions = scanAll(ACTION_RE, code).map((m) => m.index);
-
-            // Segment [start, end) per test block; matchers/actions before the first
-            // test (imports, describe, hooks) sit in a leading segment ignored by the
-            // ordering rule but still counted for the existence rules below.
-            const opens = scanAll(TEST_OPENER_RE, code).map((m) => m.index);
-            const segments = opens.length
-              ? opens.map((s, k) => [s, k + 1 < opens.length ? opens[k + 1] : code.length])
-              : [[0, code.length]];
-            const assertAfterAction = segments.some(([s, e]) => {
-              const acts = actions.filter((x) => x >= s && x < e);
-              if (!acts.length) return false;
-              const firstAct = Math.min(...acts);
-              return matchers.some((x) => x.idx > firstAct && x.idx < e);
-            });
-
-            return {
-              assertionCount: matchers.length,
-              hasAction: actions.length > 0,
-              hasBehavioral: matchers.some((x) => x.negated || !RENDER_ONLY.has(x.name)),
-              assertAfterAction,
-            };
-          }
-
-          const isExempt = (f) => EXEMPT.some((x) => f.includes(x));
-          const weak = new Map(); // spec -> reasons[]
-          for (const sf of specFiles) {
-            if (isExempt(sf)) continue;
-            let src;
-            try {
-              src = readFileSync(sf, "utf8");
-            } catch {
-              weak.set(sf, ["unreadable"]);
-              continue;
-            }
-            const r = analyze(src);
-            const reasons = [];
-            if (!r.hasAction) reasons.push("no interaction (click/fill/press/selectOption/…) — a nav-only render smoke test");
-            if (!r.hasBehavioral) reasons.push("no behavioral assertion — only toBeVisible/toBeHidden-style render checks");
-            if (!r.assertAfterAction) reasons.push("no assertion after an interaction — nothing verifies a state change");
-            if (r.assertionCount < MIN_ASSERT) reasons.push(`only ${r.assertionCount} assertion(s), need ≥ ${MIN_ASSERT}`);
-            if (reasons.length) weak.set(sf, reasons);
-          }
-
-          const failures = [];
-          // (1) every non-exempt spec must clear the bar, unless grandfathered.
-          for (const [sf, reasons] of weak) {
-            if (exSet.has(sf)) continue;
-            failures.push(`${sf}: weak e2e spec — ${reasons.join("; ")}. Strengthen it, or grandfather it in ${exFile}`);
-          }
-          // (2) exceptions stay honest: a listed spec that no longer exists, or
-          // now clears the bar, must be removed (drives the shrink).
-          const specSet = new Set(specFiles);
-          for (const ex of exSet) {
-            if (!specSet.has(ex)) {
-              failures.push(`${exFile}: "${ex}" is not a ${SUFFIX} spec — remove it`);
-            } else if (!weak.has(ex)) {
-              failures.push(`${exFile}: "${ex}" now meets the content bar — remove it (the list only shrinks)`);
-            }
-          }
-
-          for (const f of failures) console.error(`::error::${f}`);
-          if (failures.length > 0) {
-            console.error(`${failures.length} e2e content-quality problem(s).`);
-            process.exit(1);
-          }
-          console.log(`OK: ${specFiles.length} ${SUFFIX} spec(s) scanned; ${weak.size} weak (all grandfathered); ${exSet.size} listed.`);
-          EOF
+        uses: 12-apps/ci/.github/actions/e2e-spec-gates@v2
+        with:
+          check: content
+          app-dirs: ${{ inputs.e2e-content-app-dirs }}
+          spec-suffix: ${{ inputs.e2e-content-spec-suffix }}
+          exempt-globs: ${{ inputs.e2e-content-exempt-globs }}
+          exceptions: ${{ inputs.e2e-content-exceptions }}
+          min-assertions: ${{ inputs.e2e-content-min-assertions }}
       - name: Enforce exceptions ratchet (shrink-only + touch-must-fix)
         if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.e2e-content-app-dirs != '' }}
-        env:
-          APP_DIRS: ${{ inputs.e2e-content-app-dirs }}
-          SPEC_SUFFIX: ${{ inputs.e2e-content-spec-suffix }}
-          EXEMPT: ${{ inputs.e2e-content-exempt-globs }}
-          MIN_ASSERT: ${{ inputs.e2e-content-min-assertions }}
-          EXCEPTIONS_FILE: ${{ inputs.e2e-content-exceptions }}
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          if [ -z "$EXCEPTIONS_FILE" ] || [ ! -f "$EXCEPTIONS_FILE" ]; then
-            echo "No $EXCEPTIONS_FILE — nothing to ratchet."
-            exit 0
-          fi
-          git fetch --no-tags origin "$BASE_REF"
-          merge_base="$(git merge-base "origin/$BASE_REF" HEAD)" || {
-            echo "::error::Could not compute merge-base with origin/$BASE_REF"
-            exit 1
-          }
-          # Distinguish "absent at base" (this PR seeds the baseline — don't
-          # reject the seeded entries) from "present at base" (enforce shrink-only).
-          if git show "$merge_base:$EXCEPTIONS_FILE" > /tmp/e2e-content-base.json 2>/dev/null; then
-            BASE_EXISTED=1
-          else
-            echo "[]" > /tmp/e2e-content-base.json
-            BASE_EXISTED=0
-          fi
-          BASE_JSON=/tmp/e2e-content-base.json BASE_EXISTED="$BASE_EXISTED" HEAD_FILE="$EXCEPTIONS_FILE" MERGE_BASE="$merge_base" node <<'EOF'
-          const { readFileSync } = require("node:fs");
-          const { execSync } = require("node:child_process");
-          const norm = (p) => String(p).replace(/\/+$/, "");
-          const load = (f) => {
-            try { const v = JSON.parse(readFileSync(f, "utf8")); return Array.isArray(v) ? v.map(norm) : []; }
-            catch { return []; }
-          };
-          const base = new Set(load(process.env.BASE_JSON));
-          const head = load(process.env.HEAD_FILE);
-          let fail = false;
-
-          // (A) shrink-only: no entry may be ADDED vs base — EXCEPT on the PR
-          // that first creates the file (which establishes the baseline).
-          if (process.env.BASE_EXISTED === "1") {
-            const added = head.filter((p) => !base.has(p));
-            if (added.length) {
-              console.error("::error::" + process.env.HEAD_FILE + " may only shrink, never grow. Added:");
-              added.forEach((p) => console.error(`  + ${p}`));
-              console.error("You cannot grandfather a weak spec — strengthen it instead of listing it.");
-              fail = true;
-            }
-          } else {
-            console.log(`(initial ${process.env.HEAD_FILE} — establishing the grandfather baseline; shrink-only enforced from the next PR.)`);
-          }
-
-          // (B) touch-must-fix: a changed listed spec must be de-listed (i.e.
-          // strengthened). A rename/delete counts as touching (check both sides).
-          const listed = head;
-          const mb = process.env.MERGE_BASE;
-          const diff = execSync(`git diff --name-status -M --diff-filter=ACMRD ${mb} HEAD`, { encoding: "utf8" });
-          const touched = new Set();
-          for (const line of diff.split("\n")) {
-            if (!line.trim()) continue;
-            const parts = line.split("\t");
-            const status = parts[0];
-            const paths = status.startsWith("R") || status.startsWith("C") ? [parts[1], parts[2]] : [parts[1]];
-            for (const p of paths) if (p) touched.add(p);
-          }
-          const offenders = listed.filter((sf) => touched.has(sf));
-          if (offenders.length) {
-            console.error("::error::You changed specs still grandfathered in " + process.env.HEAD_FILE + " (a rename or delete counts as touching):");
-            offenders.forEach((s) => console.error(`  - ${s}`));
-            console.error("Policy: a touched spec must be removed from the exceptions file AND strengthened to clear the content bar.");
-            fail = true;
-          }
-
-          if (fail) process.exit(1);
-          console.log(`✓ ${process.env.HEAD_FILE} ratchet OK (shrink-only; no touched spec left grandfathered).`);
-          EOF
+        uses: 12-apps/ci/.github/actions/e2e-spec-gates@v2
+        with:
+          check: content-ratchet
+          app-dirs: ${{ inputs.e2e-content-app-dirs }}
+          spec-suffix: ${{ inputs.e2e-content-spec-suffix }}
+          exempt-globs: ${{ inputs.e2e-content-exempt-globs }}
+          exceptions: ${{ inputs.e2e-content-exceptions }}
+          min-assertions: ${{ inputs.e2e-content-min-assertions }}
+          base-ref: ${{ github.base_ref || 'main' }}
 
   e2e-affected:
     name: E2E (affected only)

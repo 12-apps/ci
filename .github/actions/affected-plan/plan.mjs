@@ -30,6 +30,7 @@ import { fileKeys, keyedChange, keyPatterns, wiringOf } from "./lib/keys.mjs";
 import { buildGraph, checkDeclaredImports, listSourceFiles, loadPackages, stripComments } from "./lib/modules.mjs";
 import { entriesForMatches } from "./lib/occurrences.mjs";
 import { selectAffected } from "./lib/select.mjs";
+import { wholeSuiteApproval } from "./lib/whole-suite-label.mjs";
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback = null) => {
@@ -668,7 +669,10 @@ function emit(plan) {
   // is the same whole suite under another name, and is refused the same way.
   const tests = plan.tests ?? [];
   const whole = plan.mode === "full" || (plan.mode === "narrowed" && plan.inventory > 1 && tests.length >= plan.inventory);
-  if (whole && process.env.GITHUB_EVENT_NAME === "pull_request") {
+  const approvedBy = whole ? wholeSuiteApproval() : null;
+  if (approvedBy) {
+    console.error(`::warning title=affected-plan runs a whole-suite plan::${lane}: the pull request carries \`${approvedBy}\`, so its whole plan runs (lib/whole-suite-label.mjs).`);
+  } else if (whole && process.env.GITHUB_EVENT_NAME === "pull_request") {
     const why = plan.mode === "full" ? plan.why : `every one of the ${plan.inventory} test file(s) selected (${plan.why})`;
     console.error(`::error title=affected-plan refused a whole-suite plan::${lane}: ${why} — map the path instead; the whole suite runs only on the default branch.`);
     process.exit(1);

@@ -296,6 +296,52 @@ container_running() {
 }
 
 
+# A job that ended with no result (the runner or its worker died, or the cap
+# killed it) leaves its reason in the runner's own diagnostic logs, inside the
+# container this slot is about to remove. Their last lines go to the journal
+# first, where host-logs.py ships them to CloudWatch (FUT-5281): the newest
+# Runner_* and Worker_* file, DIAG_LINES lines each, token shapes masked.
+diag_dir=/home/runner/actions-runner/_diag
+diag_lines="${CI_RUNNER_DIAG_LINES:-20}"
+diag_tail() {
+  local tmp f name kind
+  tmp=$(mktemp -d) || return 0
+  if timeout 20 docker cp "${container}:${diag_dir}" - 2>/dev/null | tar -x -C "$tmp" 2>/dev/null; then
+    for kind in Runner Worker; do
+      f=$(find "$tmp" -type f -name "${kind}_*.log" -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+      [[ -n "$f" ]] || continue
+      name=$(basename "$f")
+      tail -n "$diag_lines" "$f" | cut -c1-400 \
+        | sed -E 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/<redacted>/g; s/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/<redacted>/g; s/[A-Za-z0-9+\/_=-]{64,}/<redacted>/g' \
+        | while IFS= read -r line; do log "diag ${name}: ${line}"; done || true
+    done
+  else
+    log "diag: the runner's _diag could not be read from ${container}"
+  fi
+  rm -rf "$tmp"
+}
+
+# The job's ledger line (job-usage.sh writes it at job end: run, attempt,
+# workflow, event, start and wall time), copied out of the exited container
+# and logged, so host-logs.py ships it to CloudWatch and the daily report
+# reads every fleet job from there in one query (FUT-5837). A job that never
+# reached its completed hook (killed, or its host lost) has no line; the
+# report reads such runs from GitHub.
+usage_file=/run/ci-runner-usage/ledger
+usage_out() {
+  local tmp line
+  tmp=$(mktemp -d) || return 0
+  if timeout 20 docker cp "${container}:${usage_file}" - 2>/dev/null | tar -x -C "$tmp" 2>/dev/null && [[ -f "$tmp/ledger" ]]; then
+    # One job per container, and the hook writes its line after the job's
+    # last step: only the last line is the hook's. A step may append others
+    # (it runs as `runner`, which can write the file), so they are not read.
+    line=$(tail -n 1 "$tmp/ledger")
+    # host-logs.py cuts a line at 1,000 characters, prefix included.
+    [[ "$line" == '{"v":1,'*'}' && ${#line} -le 960 ]] && log "usage ${line}"
+  fi
+  rm -rf "$tmp"
+}
+
 # Watches the container until it exits: records the job it picked up, keeps
 # the heartbeat fresh, and kills it if the job outlives its cap.
 watch_job() {
@@ -313,6 +359,7 @@ watch_job() {
       fi
     elif (( $(date +%s) - started_at > job_timeout )); then
       fail "job '${job}' exceeded ${job_timeout}s; killing it"
+      diag_tail
       docker rm -f "$container" >/dev/null 2>&1 || true
       return 0
     fi
@@ -320,8 +367,13 @@ watch_job() {
     sleep "$poll"
   done
   result=$(docker logs "$container" 2>&1 | grep -o 'completed with result: [A-Za-z]*' | tail -n1 | awk '{print $4}' || true)
+  # Whether or not the poll saw "Running job:": a job shorter than the poll
+  # (the light pool's are ~20 s) is still a job, and its line is the ledger.
+  usage_out
   if [[ -n "$job" && "$result" != "Succeeded" ]]; then
     fail "job '${job}' ended with result: ${result:-unknown}"
+    # A Failed or Canceled job ended normally; one with no result did not.
+    [[ -n "$result" ]] || diag_tail
   fi
 }
 

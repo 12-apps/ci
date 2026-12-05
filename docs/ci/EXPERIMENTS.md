@@ -877,3 +877,82 @@ task replays the OLD stamp.
 
 **Revert if:** the unit concurrency still exceeds the leg's fork count after a re-run, or a leg
 that executed is marked replayed. Rollback: revert this PR. A stamped map is then read as before.
+
+## E-015 — A slot's containers get its cgroup controllers (FUT-5708)
+
+**Date:** 2026-11-26 · **Status:** Fix proven on the Self Tests VM; fleet proof follows the image refresh
+
+**Question:** why does `docker stats` read every container a job starts as `0B / 0B` on the
+self-hosted fleet, and can the slot image delegate the controllers without costing a job?
+
+**Baseline:** future-pay's `Memory tighten` run 45887319544 (main 9e0b60959) printed, from inside
+a fleet slot: `cgroup v2 cgroupfs, Docker 29.10.1`, an empty `cgroup.subtree_control`, and
+`a running redis reads: 0B / 0B`. The entrypoint started `dockerd` with no cgroup v2 nesting
+step, so the slot's private cgroup namespace enabled no controller for its children.
+
+**Method:** `cgroup-nest.sh` (`ci-runner-cgroup-nest`) moves every process into an `init` leaf
+and writes the root's `cgroup.controllers` into `cgroup.subtree_control`, as `docker:dind` does.
+The entrypoint runs it before the usage sampler and `dockerd`. `smoke.sh` runs it the same way and
+checks that its `services:` container reads a real limit. Counterexample first: the smoke check
+alone, without the nesting, on the same GitHub VM.
+
+**Results:**
+- Counterexample (`245ac92f4`, the smoke check alone): the "Runner host image" Self Tests job failed (job 140176057019): `smoke: a services: container reads 0B / 0B`, the same reading as the fleet.
+- Fix (`20c8d28`): the same job passed (job 140178115376): `smoke: a services: container reads
+  3.863MiB / 15.61GiB`. Its log also showed the single write of all nine controllers refused
+  (`Device or resource busy`): the kernel rejects a whole list when it rejects any one. Moving the
+  processes out of the root is what counted, since runc then enables what a container needs. The
+  script now writes one controller at a time and names only the ones refused.
+- One controller at a time was still refused (`1f7b416`, job 140180587851): the move had stopped
+  after one round, because a cgroupfs file reports size 0 and `[[ -s cgroup.procs ]]` was false.
+  Re-reading the list with `mapfile` until it is empty (`4c2c1d8`, job 140183012933): no
+  controller refused, `smoke: a services: container reads 3.996MiB / 15.61GiB`.
+- `node --test` over the cgroup-nest, image-context and job-usage suites: 14/14.
+
+**Side effect, by design:** a limit a job's own compose or `docker run` sets (`mem_limit`,
+`--memory`) is now enforced on the fleet, as it is on `ubuntu-latest`. `job-usage.sh` reads the
+slot's root cgroup, which counts every descendant, so the usage line is unchanged.
+
+**Regression watch:** after the next `runner-image-refresh`, the first week of
+`ci-runner-usage` lines (`usage-report.mjs`) against the week before: wall time and
+`peakWorkingSetMiB` per lane, and any job newly killed by a limit it sets itself.
+
+**Revert if:** a job that passed on the old image fails on a limit it now gets, or the usage line
+changes for the same job. Rollback: revert this PR and refresh the image.
+
+## E-016 — The e2e spec gates run from scripts a consumer can run too (FUT-6116)
+
+**Date:** 2026-12-03 · **Status:** Engine move proven locally; consumer proof is FUT-6117's first CI run on `@v2`
+
+**Question:** can the four e2e spec gates (page ↔ spec coverage, content quality and their two
+ratchets) leave `quality.yml`'s heredocs for scripts, so future-pay's pre-push runs the same code
+when a push touches a page folder, with no change in what CI decides?
+
+**Baseline:** the gates lived only as `node <<'EOF'` heredocs inside the static gates job. A page
+folder with no spec was therefore found only in CI: FUT-6093 lost a CI round to exactly that
+(`apps/super-admin/src/pages/funcionalidades: page.* has no .e2e.ts spec in its subtree`).
+
+**Method:** `.github/actions/e2e-spec-gates/` holds the four scripts, byte-identical to the
+heredocs below a four-line header, and `ratchet.sh`, the ratchets' bash prelude (fetch, merge
+base, base copy of the exceptions file) with one addition: `SKIP_FETCH=1` for a checkout that
+already holds `origin/$BASE_REF`. The four `quality.yml` steps keep their names and `if:`
+conditions and call the action with `check:`. Equivalence: the old heredoc and the new script
+over future-pay's tree (main), same env as its `ci.yml` passes.
+
+**Results:**
+- Byte comparison, heredoc against script below the header: identical for all four.
+- Same tree, same env, old and new: identical output and exit 0 — coverage `OK: 183 route
+  segment(s), 342 co-located .e2e.ts spec(s); 0 grandfathered.`, content `OK: 342 .e2e.ts spec(s)
+  scanned; 3 weak (all grandfathered); 3 listed.`
+- `node --test` over the new suite: 13/13. Counterexamples: with coverage's failure exit removed,
+  3 cases fail; with the ratchet's prefix match narrowed to an exact match, 1 case fails; with
+  `ratchet.sh`'s errexit dropped (a failed fetch then ratchets on a stale base), 1 case fails.
+  `ratchet.sh` runs under `set -eo pipefail`, as the runner ran the old step.
+- The static workflow suites: 754/754.
+
+**Regression watch:** future-pay's next `Static Gates` runs on `@v2`: the four steps print the
+same `OK:` and `ratchet OK` lines as before, and FUT-6117's PR (which adds a page-folder check to
+pre-push) is the first consumer run.
+
+**Revert if:** a consumer's static gates job fails one of the four steps where the heredoc would
+have passed, or the action is not found at `@v2`. Rollback: revert this PR; `v2` moves back.

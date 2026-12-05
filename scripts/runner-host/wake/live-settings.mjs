@@ -42,6 +42,10 @@ const FROM_LAMBDA = {
   SETTLE_SECONDS: "SETTLE_SECONDS",
   TOKEN_PARAMETER: "TOKEN_PARAMETER",
   WEBHOOK_SECRET_PARAMETER: "WEBHOOK_SECRET_PARAMETER",
+  // A scaler that reads GitHub as an App (deploy.sh APP_ID): without these a
+  // refresh would put it back on the personal token's allowance.
+  GITHUB_APP_ID: "APP_ID",
+  GITHUB_APP_KEY_PARAMETER: "APP_KEY_PARAMETER",
   REPOSITORY: "REPOSITORY",
   RUNNER_LABEL: "RUNNER_LABEL",
 };

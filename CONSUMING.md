@@ -245,6 +245,28 @@ auto-discovered too). See `.github/deploy/README.md` for the full schema.
   `${IMAGE_NAMESPACE}-<svc>:${IMAGE_TAG}`, plus the Dockerfiles.
 - **static / worker:** the build command + `outputPath`, or a `wrangler.toml`.
 
+### What a DigitalOcean redeploy keeps on disk
+
+Before it touches git or pulls anything, the redeploy reclaims disk on the
+droplet: a full disk fails the pull's layer extraction and even git. It removes
+stopped containers, unused networks, all build cache and dangling layers, and
+then every image that `docker compose --profile tools config --images`, read in
+`/app` before this deploy syncs it, does **not** name. Named volumes are never
+touched.
+
+So the images of the release now live are kept, the `tools` profile's included
+(`migrate`, `demo-seed`: services that only ever run as `compose run --rm` and
+so never have a running container), and the new release pulls only the layers
+that differ from them. An older tag or another namespace is removed; a kept
+release goes at the deploy after next, once the compose file stops naming it.
+This used to be `docker system prune -af`, which deleted every image no running
+container used, so each deploy pulled the tools images again in full (FUT-3975).
+
+Disk still wins over the cache. With no `/app` yet, or a compose file that
+cannot be read, nothing is kept. If less than `DEPLOY_MIN_FREE_MB` (default
+3072) is free on the docker root afterwards, every unused image is removed, as
+before, and that deploy pulls in full; the run shows a `::warning::`.
+
 ### Optional: fixture reset on every deploy (`demo-seed`)
 
 A repo that keeps disposable demo/e2e fixture data on the deployed environment
@@ -477,6 +499,50 @@ smoke — is skipped: red in seconds, with nothing scheduled. Pair it with the
 `database` block in `.affected-plan.json`
 ([affected-plan README](./.github/actions/affected-plan/README.md)), which uses
 the same parse to select only the tests a migration can affect.
+
+### CI experiments in random buckets of the same days (opt-in)
+
+```yaml
+static:
+  uses: 12-apps/ci/.github/workflows/monorepo-static.yml@v2
+  with:
+    experiments-file: .github/ci-experiments.json
+    experiments-off: ${{ vars.CI_EXPERIMENTS_OFF }}   # stop one at once, no commit
+```
+
+`Detect Changes` puts every `pull_request` run in a bucket, the last digit of
+its run id (a re-run keeps it), and reads the registry from the **default
+branch** through the API, never from the pull request's tree. The registry
+says which experiment holds which digits from which moment; the run's creation
+time picks the allocation in force. Off a pull request every run is control.
+The answer is the tier's `experiment` output, `''` for control:
+
+```yaml
+some-job:
+  needs: static
+  runs-on: ${{ needs.static.outputs.experiment == 'plans-on-medium' && vars.CI_MEDIUM_RUNNER || vars.CI_LIGHT_RUNNER }}
+```
+
+The registry (`control` digits are never assigned):
+
+```json
+{
+  "version": 1,
+  "control": [0, 1],
+  "experiments": [
+    { "name": "plans-on-medium", "start": "2026-11-27T15:00:00-03:00", "end": null,
+      "allocation": [ { "from": "2026-11-27T15:00:00-03:00", "digits": [2, 3] } ] }
+  ]
+}
+```
+
+Comparing an arm with control is the consumer's job: each run logs
+`ci-experiment run=<id> digit=<d> experiment=<name|control>`, and the digit is
+also recomputable from the run id alone. Jobs inside this workflow are NOT
+switched by the output, because their runner and inputs are fixed when the
+caller calls it. It fails open: an unreadable registry or API puts the run in
+control with a warning, never a red job. See
+[`experiment-bucket`](./.github/actions/experiment-bucket/README.md).
 
 ### Replaying last run's failures first — the retry gate (opt-in)
 
@@ -868,6 +934,48 @@ Two things to know before raising it:
 - **`fail-fast` is off** for the matrix, deliberately. One shard's failure must
   not cancel the others, or the post-merge safety net reports a partial
   inventory of what actually broke.
+
+### Integration tests on a real PostgreSQL (opt-in)
+
+A test that needs several connections racing for one lock — a row lock, a
+deadlock, a unique index two writers hit at once — cannot run on PGlite, which
+is one in-process connection: it can only skip there, and a skip is green.
+`integration-postgres-tests` gives those tests a job of their own,
+**Integration Tests · PostgreSQL**, planned by the integration lane's OWN
+selection:
+
+```yaml
+      affected-plan-config: .affected-plan.json      # required: the split reads the plan
+      integration-postgres-tests: .postgres.integration.test.ts   # file-name suffixes
+      integration-postgres-command: INTEGRATION_MAX_FORKS=1 node scripts/ci-planned-tests.mjs --lane integration
+      integration-postgres-full-command: INTEGRATION_MAX_FORKS=1 pnpm vitest run --config tests/integration/vitest.integration.config.ts $(git ls-files '*.postgres.integration.test.ts')
+      integration-postgres-migrations: packages/prisma/prisma/migrations/**/migration.sql
+      integration-postgres-migrate-command: pnpm --filter @repo/prisma prisma:deploy
+      integration-postgres-url-env: RACE_DATABASE_URL   # default DATABASE_URL
+      integration-postgres-log-env: RACE_DATABASE_LOG   # optional: log every statement, `%a|%p|` prefix
+```
+
+- **Planning.** On a pull request the integration plan job moves the selected
+  files whose name ends in one of the suffixes out of the integration plan — right after the
+  selection, before skip-green and the timing ledger — into the
+  `affected-plan-integration-postgres` artifact. The PGlite legs never see them;
+  the job runs exactly them, reading that plan through `AFFECTED_PLAN_FILE`,
+  as `integration-command` reads its own. None selected, no job. The
+  whole-inventory refusal already judged the full selection.
+- **Execution.** PostgreSQL starts from the runner's own binaries (no
+  container, ~1 s; ubuntu-latest has it, the fleet image bakes it in). The
+  migrated schema is a `pg_dump` cached on the PostgreSQL major and the
+  migrations' hash: restored in ~1 s, and `integration-postgres-migrate-command`
+  runs only on a miss. The URL is exported under `integration-postgres-url-env`.
+  On a push or a full run the job runs `integration-postgres-full-command`.
+- **Conclusion.** With `integration-junit-reports`, a run that executed no test
+  fails (these tests skip without the URL). `Integration Verdict` waits on the
+  job and records nothing over its failure, and the job's configuration joins
+  the lane verdict key.
+- **One job, files one at a time** is the caller's to ask for in its command:
+  suites that count a connection's statements read ONE shared log.
+
+The action and its measurements: `.github/actions/real-postgres/README.md`.
 
 ## B. Required in the consumer repo
 
@@ -1870,6 +1978,49 @@ per shard.
     with:
       integration-timeout-minutes: 90   # migrations + PGlite on a big schema
 ```
+
+### A package whose type check needs most of the runner
+
+Off a pull request, Type Check runs `turbo run check-types` over every package,
+and turbo starts up to ten of them at once. Each package's `tsc` caps only its
+own heap (`--max-old-space-size`), so several together can exceed the host's
+memory without any one reaching its cap: the job dies with exit 137 and no heap
+error. Name the package that dominates in `type-check-alone`, and the full type
+check runs every other package first, in parallel, then that one by itself:
+
+```yaml
+  static:
+    uses: 12-apps/ci/.github/workflows/monorepo-static.yml@v2
+    with:
+      type-check-alone: web   # 10.7 GB alone; with admin's 3.5 GB it OOM-killed a 14.1 GB slot
+```
+
+Pull requests (`--affected`) are unchanged. It costs the full run the length of
+that package's own check, since nothing runs beside it.
+
+`type-check-legs` does the same split in parallel, one slot per leg, so neither
+the peaks nor the wall times add up. Each leg is a job of its own, named by the
+leg, running `turbo run check-types <filter>`; the filters should partition the
+workspace, and exactly one leg writes the turbo cache pull requests restore:
+
+```yaml
+  static:
+    uses: 12-apps/ci/.github/workflows/monorepo-static.yml@v2
+    with:
+      type-check-legs: >-
+        [{"name": "Type Check", "filter": "--filter=!web"},
+         {"name": "Type Check · web", "filter": "--filter=web", "save-cache": false}]
+```
+
+Off a pull request only: a pull request, and a caller that passes nothing, keep
+one job named Type Check. A leg's filter takes only `--filter=…` arguments; the
+job fails on anything else. Each extra leg pays its own checkout, install and
+pre-typecheck command (about a minute on future-pay's fleet).
+
+**A slot that runs out of memory is a lane to fix, never a bigger machine to
+buy** (future-pay's owner, 2026-12-02). Split the work with `type-check-legs`,
+cap what runs at once (`TURBO_CONCURRENCY` from `pre-typecheck-command`), or
+shrink the program; `memory-runner` is deprecated for that reason.
 
 # Running your own gate scripts
 
@@ -2888,3 +3039,84 @@ change token permissions or grant access to a fleet. Existing private consumers
 that omit it retain their configured runner. For post-merge regeneration, both
 explicit and inherited choices must be ephemeral per job, as its existing
 secret-isolation contract requires.
+
+# Consuming IaC plan/apply
+
+`iac.yml` checks, plans and applies ONE OpenTofu root per call. On a pull
+request it runs `tofu fmt -check`, `init -backend=false`, `validate`, `tofu
+test` when the root has a `tests/` directory, and then `plan -refresh=false`.
+The plan runs under a reviewer-less plan environment, and its output is ONE
+comment per root that each run edits in place. A newer push cancels an older
+plan. On a push to the default branch it applies under the root's own
+environment. Apply runs in a concurrency group per root
+(`iac-<working_directory>`, `cancel-in-progress: false`): a running apply is
+never cancelled, and GitHub drops an apply that is only queued behind it in
+favour of the newer one.
+
+## A. Caller workflow (consumer `.github/workflows/infra.yml`)
+
+```yaml
+on:
+  pull_request:
+    paths: ['infra/**']
+  push:
+    branches: [main]
+    paths: ['infra/**']
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  dev:
+    uses: 12-apps/ci/.github/workflows/iac.yml@v2
+    with:
+      working_directory: infra/envs/dev
+      apply_environment: infra-dev
+      required_secrets: HOSTINGER_API_TOKEN   # apply only; plan_secrets defaults to none
+    secrets: inherit
+  prod:
+    needs: dev
+    uses: 12-apps/ci/.github/workflows/iac.yml@v2
+    with:
+      working_directory: infra/envs/prod
+      apply_environment: infra-prod
+      required_secrets: HOSTINGER_API_TOKEN
+    secrets: inherit
+```
+
+Leave out `apply_environment` to only check a directory, such as a module with
+its own `tests/`.
+
+## B. What each environment holds
+
+| name | kind | plan environment | apply environment |
+|---|---|---|---|
+| `IAC_AWS_ROLE_ARN` | variable | a role that reads the state | a role that reads and writes it |
+| `HOSTINGER_API_TOKEN` | secret | **never** (no read-only token exists; the plan gets a placeholder) | yes |
+| `CLOUDFLARE_API_TOKEN` | secret | a DNS-read token, when the root lists it in `plan_secrets` | a DNS-edit token |
+
+`required_secrets` names what apply needs and `plan_secrets` what the plan
+needs. A name the job does not export is an error, because the gate would
+otherwise skip forever while the secret exists. Adding a provider means adding
+its variable in `iac.yml`.
+
+**What the plan environment exposes.** It has no reviewers, and the plan runs
+the pull request's own code. Anyone who can push a branch to the repository
+can therefore read what that environment holds: its secrets, and everything
+the state-read role can read. State holds every sensitive attribute the roots
+write, so never put a token that can change anything in the plan environment,
+and treat read access to state as access to whatever state contains. Without
+refresh, the plan compares the code with the state, and drift shows up only
+when apply plans again with the real token.
+
+## C. Before the credentials exist
+
+Until the environment holds every item in B, plan and apply **skip**. The job
+stays green and posts a notice, a step summary and the plan comment, each
+naming what is missing. The checks in the first job still run. A root can
+therefore land, and be reviewed as code, before the owner creates its
+credentials. GitHub creates an environment the first time a job names it, and
+it creates it with no reviewers. Add the required reviewers to every apply
+environment that matters before you add its secrets.

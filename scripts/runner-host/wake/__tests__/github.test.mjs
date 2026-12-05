@@ -156,3 +156,12 @@ test("the allowance is unknown until GitHub reports it, then carries the limit",
   github.take();
   assert.deepEqual(github.allowance(), { remaining: 3999, limit: 5000 }, "take() keeps what GitHub last said");
 });
+
+test("a 401 tells the token to forget itself, so an App's next call mints a new one", async () => {
+  const { fetchFn } = fakeGithub({}, { fail: { status: 401, body: { message: "Bad credentials" } } });
+  let resets = 0;
+  const token = Object.assign(() => "ghs_old", { reset: () => { resets++; } });
+  const gh = makeGithub({ repo: REPO, label: LABEL, token, fetchFn });
+  await assert.rejects(gh.idleRunners(LABEL), /GitHub 401/);
+  assert.equal(resets, 1);
+});

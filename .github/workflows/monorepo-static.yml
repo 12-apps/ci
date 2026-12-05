@@ -67,6 +67,27 @@ on:
         type: string
         required: false
         default: ''
+      memory-runner:
+        description: >-
+          DEPRECATED (2026-12-02): a job over its memory slot is fixed in the
+          lane, never by a bigger slot; use `type-check-legs` or shrink the
+          program. Opt-in and empty by default, so it has no effect unless a
+          caller passes a label; kept until a later major.
+          Runner label for the Type Check job only. A full type check of a
+          large monorepo can need more memory than a 4-core, ~14 GB slot holds
+          (future-pay FUT-6047: web 10.7 GB beside admin 3.5 GB, prisma 3.2
+          GB and the rest, up to ten tsc at once, OOM-killed 1 in 15 cold runs
+          on a 14.1 GB slot and none on a 28 GB one), so a consumer with a
+          fleet can send this job to a pool of memory-sized slots
+          (scripts/runner-host, a memory pool). The caller decides when: an
+          expression such as `github.event_name != 'pull_request' && vars.X
+          || ''` sends only the full type check. Empty (the default) runs it
+          where every other job of this workflow runs, so a caller that
+          passes nothing sees no change. When set, it wins over `runner` for
+          this job only.
+        type: string
+        required: false
+        default: ''
       runner:
         description: >-
           Runner label for every job. A nonempty caller value overrides
@@ -218,6 +239,66 @@ on:
         type: number
         required: false
         default: 30
+      experiments-file:
+        description: >-
+          Repo-relative path of the consumer's CI experiment registry (JSON),
+          read from the DEFAULT branch through the API, never from the pull
+          request's tree, so a pull request cannot put itself into an
+          experiment. Empty (the default) turns the bucket step off and the
+          `experiment` output is always '' (control). Each pull_request run
+          gets a bucket, the last digit of its run id; the registry says which
+          experiment holds which digits from which moment (see
+          .github/actions/experiment-bucket). Off a pull request every run is
+          control. It fails open: an unreadable registry is control, with a
+          warning, never a red job.
+        type: string
+        required: false
+        default: ''
+      experiments-off:
+        description: >-
+          Experiment names switched off at once (spaces or commas), typically a
+          repository variable, so an experiment can be stopped without a commit.
+        type: string
+        required: false
+        default: ''
+      experiments-annotate:
+        description: >-
+          true also publishes the bucket's `ci-experiment run=… digit=…
+          experiment=…` line as a notice annotation on Detect Changes, which
+          the GraphQL API serves for a hundred runs per query, so a report
+          needs no log download per run. Off by default (the notice shows on
+          every pull request run's checks).
+        type: boolean
+        required: false
+        default: false
+      type-check-alone:
+        description: >-
+          Space-separated packages whose check-types runs by itself, after
+          every other package's, off a pull request (the full type check).
+          For a package whose type check needs most of the runner's memory:
+          turbo starts up to ten tasks at once, and several capped tsc heaps
+          together can exceed the host's memory with no heap error, only an
+          exit 137. Empty (the default) runs one turbo invocation as before.
+          Pull requests (--affected) are unchanged.
+        type: string
+        required: false
+        default: ''
+      type-check-legs:
+        description: >-
+          Off a pull request only: the full type check as parallel jobs, one
+          slot each, so their memory peaks no longer add up in one slot. A
+          JSON array of legs, each {"name": "<job name>", "filter": "<turbo
+          --filter=… arguments, space-separated>", "save-cache": false?}.
+          Each leg runs `turbo run check-types <filter>`; the legs' filters
+          should partition the workspace. Only legs without "save-cache":
+          false write the turbo cache (the cache pull requests restore), so
+          exactly one leg should keep it. future-pay FUT-6001: web's 10.9 GB
+          type check in a job of its own, the other 33 packages in another
+          (log `the-full-type-check-runs-as-two-jobs`). Empty (the default),
+          or any pull request: one job named Type Check, as before.
+        type: string
+        required: false
+        default: ''
       lint-fingerprint-command:
         description: >-
           OPT-IN. Shell that prints a hex hash of every tracked path that can
@@ -398,6 +479,16 @@ on:
           `contains(fromJSON(needs.<job>.outputs.scripts), '<script>')`.
           Never empty — falls back to `[]`.
         value: ${{ jobs.changes.outputs.scripts }}
+      experiment:
+        description: >-
+          The CI experiment this run is in, or '' for control (always '' when
+          `experiments-file` is empty or off a pull request). Gate a knob with
+          `needs.<job>.outputs.experiment == '<name>'`. Jobs of THIS workflow
+          are not switched by it: their runner and inputs are fixed at call time.
+        value: ${{ jobs.changes.outputs.experiment }}
+      experiment-digit:
+        description: The run's bucket digit (0-9), '' when the bucket step is off.
+        value: ${{ jobs.changes.outputs.experiment-digit }}
 
 # Least-privilege, enforced at the source: the default is the read-only floor,
 # and the two jobs that need more declare it themselves.
@@ -445,9 +536,13 @@ jobs:
     # list from the API rather than from the checkout. Without it the filter
     # returns nothing and every downstream lane is selected off an empty change
     # set — green, fast, and testing nothing.
+    #
+    # `actions: read` is for the experiment bucket, which reads the run's own
+    # creation time; callers already grant it for the retry gate.
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     name: Detect Changes
     runs-on: ${{ inputs.light-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
@@ -476,7 +571,25 @@ jobs:
       # are separate JOBS — a `steps.` context does not cross a job boundary, so
       # they read it through `needs.changes.outputs.stack-base`.
       stack-base: ${{ steps.stackbase.outputs.value }}
+      experiment: ${{ steps.experiment.outputs.experiment }}
+      experiment-digit: ${{ steps.experiment.outputs.digit }}
     steps:
+      # Which CI experiment this run is in. First, and before the checkout: it
+      # reads only the API (the registry on the default branch, the run's
+      # creation time), so it costs one second and cannot be steered by the
+      # pull request's own tree. Skipped unless the caller opted in.
+      - name: Experiment bucket
+        id: experiment
+        if: ${{ inputs.experiments-file != '' }}
+        # Fails open: a broken bucket step leaves the run in control and never
+        # turns Detect Changes, and with it the whole pipeline, red.
+        continue-on-error: true
+        uses: 12-apps/ci/.github/actions/experiment-bucket@v2
+        with:
+          file: ${{ inputs.experiments-file }}
+          off: ${{ inputs.experiments-off }}
+          annotate: ${{ inputs.experiments-annotate && 'true' || 'false' }}
+
       # Resolved before the checkout, because the checkout's depth depends on
       # the answer. Empty unless the caller opted in AND this pull request is
       # actually in a stack — `stack` is absent on an unstacked pull request and
@@ -1062,8 +1175,16 @@ jobs:
 
 
   type-check:
-    name: Type Check
-    runs-on: ${{ inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # One leg, named Type Check, unless `type-check-legs` splits the full type
+    # check (off a pull request only) into jobs of their own:
+    # type-check-legs.test.mjs.
+    name: ${{ matrix.leg.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON((github.event_name != 'pull_request' && inputs.type-check-legs) || '[{"name":"Type Check","filter":""}]') }}
+    # memory-runner first: future-pay FUT-6047 (memory-runner.test.mjs).
+    runs-on: ${{ inputs.memory-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.type-check-timeout-minutes }}
@@ -1274,12 +1395,38 @@ jobs:
         shell: bash
         env:
           SELECTION_BASE: ${{ steps.selection.outputs.base-sha }}
+          TYPE_CHECK_ALONE: ${{ inputs.type-check-alone }}
+          LEG_FILTER: ${{ matrix.leg.filter }}
         # PR: --affected (turbo still builds each affected package's upstream
         # deps first, so cross-package type errors are caught). Push: everything.
+        # Off a PR, each `type-check-alone` package runs in a turbo invocation
+        # of its own, after the rest: future-pay FUT-5526, where web's 10.7 GB
+        # type check beside admin's 3.5 GB OOM-killed a 14.1 GB slot.
         run: |
           set -o pipefail
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$SELECTION_BASE" ]; then
             pnpm turbo run check-types --affected 2>&1 | tee typecheck.log
+          elif [ -n "${LEG_FILTER// /}" ]; then
+            # A `type-check-legs` leg: its own --filter arguments, nothing else.
+            read -ra leg <<< "$LEG_FILTER"
+            for arg in "${leg[@]}"; do
+              case "$arg" in
+                --filter=?*) ;;
+                *) echo "::error::type-check-legs: '$arg' is not a --filter=… argument"; exit 2 ;;
+              esac
+            done
+            pnpm turbo run check-types "${leg[@]}" 2>&1 | tee typecheck.log
+          elif [ -n "${TYPE_CHECK_ALONE// /}" ]; then
+            rest=()
+            for pkg in $TYPE_CHECK_ALONE; do rest+=("--filter=!$pkg"); done
+            echo "::group::check-types without:$(printf ' %s' $TYPE_CHECK_ALONE)"
+            pnpm turbo run check-types "${rest[@]}" 2>&1 | tee typecheck.log
+            echo "::endgroup::"
+            for pkg in $TYPE_CHECK_ALONE; do
+              echo "::group::check-types $pkg, alone"
+              pnpm turbo run check-types "--filter=$pkg" 2>&1 | tee -a typecheck.log
+              echo "::endgroup::"
+            done
           else
             pnpm turbo run check-types 2>&1 | tee typecheck.log
           fi
@@ -1291,8 +1438,12 @@ jobs:
       #
       # No status function: a lane that failed has nothing worth publishing as
       # the branch's warm state.
+      #
+      # One leg writes it: a leg with `"save-cache": false` (type-check-legs)
+      # holds only its own packages' entries, and two legs would race for the
+      # same key.
       - name: Save turbo cache
-        if: ${{ (github.event_name != 'pull_request') && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
+        if: ${{ (github.event_name != 'pull_request') && matrix.leg.save-cache != false && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: .turbo

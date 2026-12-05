@@ -45,14 +45,17 @@
 # /run/ci-runner-usage), CI_USAGE_UPTIME (default /proc/uptime),
 # CI_USAGE_NETDEV (default /proc/net/dev),
 # CI_USAGE_INTERVAL (sampler period in seconds, default 1),
-# CI_USAGE_WINDOW_MS (rate window, default 5000).
+# CI_USAGE_WINDOW_MS (rate window, default 5000), CI_USAGE_NOW_MS (the clock).
 
 cg="${CI_USAGE_CGROUP:-/sys/fs/cgroup}"
 dir="${CI_USAGE_DIR:-/run/ci-runner-usage}"
 uptime_file="${CI_USAGE_UPTIME:-/proc/uptime}"
 window_ms="${CI_USAGE_WINDOW_MS:-5000}"
 
-now_ms() { date +%s%3N; }
+# CI_USAGE_NOW_MS (tests only): the clock's reading, so a test's arithmetic
+# never depends on the wall clock, which a time sync can step backwards
+# between two reads (a GitHub-hosted VM did, by ~0.87 s: ci#240's Self Tests).
+now_ms() { if [[ "${CI_USAGE_NOW_MS:-}" =~ ^[0-9]+$ ]]; then echo "$CI_USAGE_NOW_MS"; else date +%s%3N; fi; }
 # `key value` files: memory.stat, cpu.stat, memory.events.
 field() { awk -v k="$2" '$1 == k { print $2; found = 1; exit } END { if (!found) print 0 }' "$cg/$1" 2>/dev/null || echo 0; }
 # PSI: the cumulative stall in microseconds, `some` or `full`.
@@ -164,7 +167,31 @@ report() {
   printf '"diskIos":%d,"diskMiB":%d,"peakIops":%d,"peakDiskMiBps":%d,' \
     $(( ios1 - ios0 )) $(( (bytes1 - bytes0) / 1048576 )) "$iops_max" "$mbps_max"
   printf '"netRxMiB":%d,"netTxMiB":%d}\n' $(( (${rx1:-0} - ${rx0:-0}) / 1048576 )) $(( (${tx1:-0} - ${tx0:-0}) / 1048576 ))
+  # Braces, so a missing $dir's redirect error is silenced too and never
+  # reaches the job's log.
+  { ledger "$t0" "$wall_ms"; } 2>/dev/null
 }
+
+# The same job as one compact line in "$dir/ledger": which run, attempt,
+# workflow and event it served, when it started and how long it ran.
+# supervisor.sh copies the file out once the container exits and logs it, and
+# host-logs.py ships it, so the daily report reads every fleet job's minutes
+# from CloudWatch in one query instead of one GitHub call per run (FUT-5837).
+# The runner gives a job hook the job's GITHUB_* variables. The workflow is its
+# file name alone: a ref (refs/heads/<long branch>) can look like a token to
+# host-logs.py's scrubber, and the report needs only the file.
+ledger() {
+  local wf="${GITHUB_WORKFLOW_REF:-}"
+  wf="${wf%%@*}"
+  wf="${wf##*/}"
+  printf '{"v":1,"repo":"%s","run":%d,"attempt":%d,"wf":"%s","event":"%s","job":"%s","runner":"%s","startMs":%d,"wallMs":%d}\n' \
+    "$(safe "${GITHUB_REPOSITORY:-}")" "$(num "${GITHUB_RUN_ID:-}")" "$(num "${GITHUB_RUN_ATTEMPT:-}")" \
+    "$(safe "$wf")" "$(safe "${GITHUB_EVENT_NAME:-}")" "$(safe "${GITHUB_JOB:-}")" "$(safe "${RUNNER_NAME:-}")" \
+    "$(num "$1")" "$(num "$2")" >> "$dir/ledger"
+  return 0
+}
+# A value fit for a JSON string: only the characters names are made of.
+safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9_./-' | cut -c1-100; }
 
 case "${1:-$(basename "$0")}" in
   sample) sample ;;

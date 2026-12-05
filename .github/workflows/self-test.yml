@@ -94,6 +94,34 @@ jobs:
         shell: bash
         run: node --test .github/workflows/__tests__/medium-runner.test.mjs
 
+      - name: Memory runner routing (Type Check only)
+        shell: bash
+        run: node --test .github/workflows/__tests__/memory-runner.test.mjs
+
+      - name: Cpu runner routing (Unit, Integration, Build)
+        shell: bash
+        run: node --test .github/workflows/__tests__/cpu-runner.test.mjs
+
+      - name: Static Gates background gates keep their exit codes
+        shell: bash
+        run: node --test .github/workflows/__tests__/static-gates-background.test.mjs
+
+      - name: Type Check runs type-check-alone packages by themselves
+        shell: bash
+        run: node --test .github/workflows/__tests__/type-check-alone.test.mjs
+
+      - name: Type Check splits into type-check-legs off a pull request
+        shell: bash
+        run: node --test .github/workflows/__tests__/type-check-legs.test.mjs
+
+      - name: experiment-bucket
+        shell: bash
+        run: node --test .github/actions/experiment-bucket/__tests__/*.test.mjs
+
+      - name: Experiment bucket wiring
+        shell: bash
+        run: node --test .github/workflows/__tests__/experiment-bucket.test.mjs
+
       - name: Full-suite signal wiring
         shell: bash
         run: node --test .github/workflows/__tests__/full-suite-signal.test.mjs
@@ -117,6 +145,12 @@ jobs:
         shell: bash
         run: node --test .github/actions/lane-timings/__tests__/*.test.mjs
 
+      # real-postgres splits the integration plan: a test it leaves on the
+      # PGlite legs only skips there, green, so the split is pinned (FUT-5902).
+      - name: real-postgres
+        shell: bash
+        run: node --test .github/actions/real-postgres/__tests__/*.test.mjs
+
       # migration-domains stops a consumer's whole pipeline before any lane is
       # scheduled, and its parse is what affected-plan's database router trusts
       # to narrow a migration down to the tests that can observe it. Every
@@ -135,6 +169,14 @@ jobs:
       - name: terminology
         shell: bash
         run: node --test .github/actions/terminology/__tests__/*.test.mjs
+
+      # e2e-spec-gates holds the four e2e spec gates quality.yml runs, moved
+      # out of its heredocs so a consumer's pre-push runs the same scripts
+      # (FUT-6116). Each gate runs as the action runs it, over throwaway trees
+      # and repositories, with a tree it must pass and one it must fail.
+      - name: e2e-spec-gates
+        shell: bash
+        run: node --test .github/actions/e2e-spec-gates/__tests__/*.test.mjs
 
       - name: package-gates
         shell: bash
@@ -208,6 +250,9 @@ jobs:
       - name: Lane timings wiring
         shell: bash
         run: node --test .github/workflows/__tests__/lane-timings-wiring.test.mjs
+      - name: real-postgres-wiring
+        shell: bash
+        run: node --test .github/workflows/__tests__/real-postgres-wiring.test.mjs
 
       # A consumer deploys several droplets (qa, prod) through one Environment each.
       - name: Deploy environment binding
@@ -218,6 +263,20 @@ jobs:
       - name: Deploy pull retry
         shell: bash
         run: node --test .github/workflows/__tests__/deploy-pull-retry.test.mjs
+
+      # The deploy's disk reclaim keeps the images the compose file names, the
+      # tools profile's included, and still frees the rest first (FUT-3975).
+      - name: Deploy prune keeps compose images
+        shell: bash
+        run: node --test .github/workflows/__tests__/deploy-prune-keeps-compose-images.test.mjs
+
+      # The reusable OpenTofu plan/apply (FUT-3934): a missing credential
+      # skips with a notice instead of failing, every credential present runs
+      # the plan, apply is reachable only from a push to the default branch and
+      # is never cancelled, and the checks need no credential at all.
+      - name: IaC plan/apply
+        shell: bash
+        run: node --test .github/workflows/__tests__/iac.test.mjs
 
       # The pin a reader copies, against the major this repo actually supports.
       #
@@ -563,3 +622,65 @@ jobs:
       - name: Smoke-test the image
         shell: bash
         run: scripts/runner-host/smoke.sh ci-runner:self-test
+
+  # The real-PostgreSQL action on a real runner (FUT-5902): start from the
+  # runner's binaries, migrate on a miss, dump, then a SECOND start restores the
+  # dump, and the statement log carries the `%a|%p|` prefix the consumers'
+  # statement-counting suites parse. Two jobs, because the cache saved by the
+  # first is what the second must restore.
+  real-postgres-miss:
+    name: real-postgres · start, migrate, dump
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fixture migrations
+        shell: bash
+        run: |
+          mkdir -p .rp-fixture/migrations/001
+          printf 'CREATE TABLE probe (id int primary key);\n-- run %s\n' "$GITHUB_RUN_ID" > .rp-fixture/migrations/001/migration.sql
+      - name: Start PostgreSQL
+        id: pg
+        uses: ./.github/actions/real-postgres
+        with:
+          mode: start
+          migrations-glob: .rp-fixture/migrations/**/migration.sql
+          migrate-command: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .rp-fixture/migrations/001/migration.sql && touch .rp-migrated
+          url-env: RACE_DATABASE_URL
+          log-env: RACE_DATABASE_LOG
+      - name: The schema is there, under the caller's names, and the log has the prefix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RACE_DATABASE_URL" && test -f "$RACE_DATABASE_LOG"
+          psql "$RACE_DATABASE_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO probe VALUES (1)"
+          PGAPPNAME=probe-app psql "$RACE_DATABASE_URL" -tc "SELECT count(*) FROM probe" | grep -q 1
+          grep -q '^probe-app|[0-9]*|LOG:  statement: SELECT count(\*) FROM probe' "$RACE_DATABASE_LOG"
+          test -e .rp-migrated   # a miss ran the migrate command
+
+  real-postgres-hit:
+    name: real-postgres · start, restore the dump
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: real-postgres-miss
+    steps:
+      - uses: actions/checkout@v4
+      - name: The same fixture migrations
+        shell: bash
+        run: |
+          mkdir -p .rp-fixture/migrations/001
+          printf 'CREATE TABLE probe (id int primary key);\n-- run %s\n' "$GITHUB_RUN_ID" > .rp-fixture/migrations/001/migration.sql
+      - name: Start PostgreSQL
+        uses: ./.github/actions/real-postgres
+        with:
+          mode: start
+          migrations-glob: .rp-fixture/migrations/**/migration.sql
+          # The same command as the miss job — the dump's key includes it — and a
+          # hit must never run it: the marker it leaves would say so.
+          migrate-command: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .rp-fixture/migrations/001/migration.sql && touch .rp-migrated
+      - name: The schema came from the dump, and the migrate command never ran
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tc "SELECT count(*) FROM probe" | grep -q 0
+          if [ -e .rp-migrated ]; then echo "::error::the migrate command ran on a cache hit"; exit 1; fi

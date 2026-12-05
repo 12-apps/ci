@@ -199,6 +199,42 @@ test("on a pull request a narrowed plan listing the whole inventory is refused t
   assert.equal(run("").status, 0, "off a pull request the whole inventory still runs");
 });
 
+test("a pull request carrying the consumer's whole-suite label runs its whole plan, with a warning", () => {
+  // future-pay FUT-6250: a dependency bump every test reaches. The consumer
+  // names the label; only a pull request that carries it may run the whole
+  // plan. Another label, or no label named, is refused as before.
+  const config = { ...CONFIG, lanes: { unit: { ...CONFIG.lanes.unit, skipGreen: { globals: [String.raw`^src/setup\.ts$`] } } } };
+  const { root, base } = repo(
+    {
+      "src/setup.ts": "globalThis.__v = 1;\n",
+      "src/a.ts": "export const a = 1;\n",
+      "src/a.test.ts": 'import { a } from "./a";\n',
+      "src/b.test.ts": 'import { a } from "./a";\n',
+    },
+    { "src/setup.ts": "globalThis.__v = 2;\n" },
+  );
+  writeFileSync(join(root, ".affected-plan.json"), JSON.stringify(config));
+  const event = join(root, "event.json");
+  writeFileSync(event, JSON.stringify({ pull_request: { labels: [{ name: "deps" }, { name: "security-bump" }] } }));
+  const run = (label) => spawnSync(
+    "node",
+    [CLI, "--lane", "unit", "--base", base, "--config", ".affected-plan.json", "--out", "plan.json"],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: event, WHOLE_SUITE_LABEL: label, GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "" },
+    },
+  );
+  const approved = run("security-bump");
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.match(approved.stderr, /::warning title=affected-plan runs a whole-suite plan::unit: the pull request carries `security-bump`/);
+  assert.equal(JSON.parse(readFileSync(join(root, "plan.json"), "utf8")).counts.selected, 2);
+  const other = run("whole-suite");
+  assert.equal(other.status, 1, "a label the pull request does not carry approves nothing");
+  assert.match(other.stderr, /refused a whole-suite plan/);
+  assert.equal(run("").status, 1, "no label named: refused, as before");
+});
+
 test("F3a: a change to a lane-global input alone selects every known lane test", () => {
   // `src/setup.ts` is what the runner loads before every test (setupFiles).
   // Nothing imports it, so a walk of the import graph selects nothing for it;
