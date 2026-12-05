@@ -88,3 +88,12 @@ test("TYPE_PRIORITY is carried over only where the scaler has one", () => {
   // The rollback deploys it unset, which leaves the key off the scaler: empty is unset too.
   assert.ok(!("TYPE_PRIORITY" in liveSettings({ ...lambdaEnv, TYPE_PRIORITY: "" }, template("off")).env));
 });
+
+test("a scaler on a GitHub App stays on it through a refresh; one without stays without", () => {
+  const app = { ...lambdaEnv, GITHUB_APP_ID: "6066134", GITHUB_APP_KEY_PARAMETER: "/ci-runner/github-app-private-key" };
+  const { env } = liveSettings(app, template("off"));
+  assert.equal(env.APP_ID, "6066134");
+  assert.equal(env.APP_KEY_PARAMETER, "/ci-runner/github-app-private-key");
+  const plain = liveSettings(lambdaEnv, template("off")).env;
+  assert.ok(!("APP_ID" in plain) && !("APP_KEY_PARAMETER" in plain));
+});

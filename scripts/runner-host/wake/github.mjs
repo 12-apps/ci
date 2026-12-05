@@ -1,5 +1,6 @@
 // The scaler's calls to the GitHub API. index.mjs wires them to the token in
-// SSM; the tests fake `fetch`.
+// SSM, or to a GitHub App's installation token (app-token.mjs); the tests fake
+// `fetch`.
 //
 // Every `workflow_job` delivery re-reads the queue: the queued and the
 // in-progress runs, the jobs of each of those runs, and the runners. That is
@@ -36,7 +37,7 @@ async function why(res) {
  * @param {object} cfg
  * @param {string} cfg.repo owner/name
  * @param {string} cfg.label the fleet's runner label (lostJobs)
- * @param {() => string | Promise<string>} cfg.token
+ * @param {(() => string | Promise<string>) & { reset?(): void }} cfg.token
  * @param {typeof fetch} [cfg.fetchFn]
  */
 export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) {
@@ -64,6 +65,8 @@ export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) 
       return known.value;
     }
     usage.billed++;
+    // An installation token GitHub no longer takes: the next call mints anew.
+    if (res.status === 401) token.reset?.();
     if (!res.ok) throw new Error(`GitHub ${res.status} on ${method} ${path}${await why(res)}`);
     const value = derive(res.status === 204 || res.status === 201 ? {} : await res.json());
     const etag = res.headers.get("etag");
