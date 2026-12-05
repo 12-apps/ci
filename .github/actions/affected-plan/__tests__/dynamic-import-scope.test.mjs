@@ -173,3 +173,15 @@ test("a STATIC import used in an aliased function reaches the importers of the a
   assert.ok(passOn.tests.includes("src/renamed.test.ts"), passOn.tests.join(","));
   assert.equal(passOn.tests.includes("src/other.test.ts"), false);
 });
+
+test("COUNTEREXAMPLE: a method named like a keyword is a call: `reg.delete(await import()).a` hands it the module (FUT-5471 review)", () => {
+  // `delete (await import(…)).a` would read `a`; `reg.delete(…)` is handed the
+  // whole module, so a change to `b` must still reach the function.
+  for (const method of ["delete", "new", "of", "return"]) {
+    const result = plan(lazy(`  return reg.${method}(await import("./target")).a() + cache.size;`), TARGET_B);
+    assert.deepEqual(result.tests, ["src/use-target.test.ts"], method);
+  }
+  // The keyword itself is still a grouping paren.
+  const voided = plan(lazy('  void (await import("./target")).a();\n  return cache.size;'), TARGET_B);
+  assert.deepEqual(voided.tests, [], "reads `a`, `b` moved");
+});

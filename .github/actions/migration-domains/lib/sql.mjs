@@ -180,6 +180,14 @@ export function normalizeIdent(raw) {
   return last.startsWith('"') ? last.slice(1, -1) : last.toLowerCase();
 }
 
+/** `audit.f` → `audit`; a bare name → `public`, where an unqualified CREATE puts it. */
+function schemaOf(raw) {
+  const parts = raw.trim().match(/"[^"]+"|[^.\s"]+/g) ?? [raw];
+  if (parts.length < 2) return "public";
+  const first = parts[parts.length - 2];
+  return first.startsWith('"') ? first.slice(1, -1) : first.toLowerCase();
+}
+
 /** Split on commas that sit at parenthesis depth zero. */
 function topLevel(text, separator = ",") {
   const out = [];
@@ -300,10 +308,12 @@ export function migrationEffects(sql, state = {}) {
   // (an overload) is unknown for good: the name alone cannot say which one a
   // trigger runs (FUT-5471 review, N1).
   const overloaded = state.overloaded ?? new Set();
-  for (const { name, notifyOnly, trigger } of functionDefinitions(sql)) {
-    if (!trigger) overloaded.add(name);
-    functions.set(name, overloaded.has(name) ? null : notifyOnly);
-  }
+  // The schema each name was defined in: `audit.f` and `public.f` are two
+  // functions, and the bare name cannot tell them apart (FUT-5471 review).
+  const schemas = state.schemas ?? new Map();
+  // Tables whose trigger was narrowed, by the function it runs: a later
+  // definition of that function decides for them too (FUT-5471 review).
+  const bound = state.bound ?? new Map();
   const notifies = new Set();
 
   /** Merge an effect into the running answer — `"*"` absorbs everything. */
@@ -315,6 +325,20 @@ export function migrationEffects(sql, state = {}) {
     for (const c of effect) merged.add(c);
     effects.set(table, merged);
   };
+
+  for (const { name, schema, notifyOnly, trigger } of functionDefinitions(sql)) {
+    if (!trigger || (schemas.has(name) && schemas.get(name) !== schema)) overloaded.add(name);
+    schemas.set(name, schema);
+    const told = overloaded.has(name) ? null : notifyOnly;
+    functions.set(name, told);
+    // A function a narrowed trigger runs, redefined: charge its tables whole
+    // unless the new body only notifies too.
+    for (const table of bound.get(name) ?? []) {
+      if (told) for (const channel of told.channels) notifies.add(channel);
+      else mark(table, "*");
+    }
+    if (!told) bound.delete(name);
+  }
 
   /** An index or constraint nothing recorded: `<table>_<cols>_idx` → `<table>`. */
   const byPrefix = (name) => {
@@ -386,9 +410,16 @@ export function migrationEffects(sql, state = {}) {
       const tail = statement.slice(m.index + m[0].length);
       const fn = TRIGGER_FUNCTION.exec(tail);
       const when = fn ? tail.slice(0, fn.index) : "";
-      const told = /^AFTER$/i.test(m[1]) && fn && onlyPureCalls(when) ? functions.get(normalizeIdent(fn[1])) : null;
+      // `CREATE OR REPLACE TRIGGER` may replace a trigger that wrote, and
+      // removing a write changes every write's result: never narrowed.
+      const replaces = /\bOR\s+REPLACE\b/i.test(statement.slice(0, m.index + m[0].length));
+      const name = fn ? normalizeIdent(fn[1]) : null;
+      const told = !replaces && /^AFTER$/i.test(m[1]) && fn && onlyPureCalls(when) && schemas.get(name) === schemaOf(fn[1])
+        ? functions.get(name) : null;
       if (told) {
         mark(table, new Set());
+        if (!bound.has(name)) bound.set(name, new Set());
+        bound.get(name).add(table);
         for (const channel of told.channels) notifies.add(channel);
         continue;
       }
@@ -584,7 +615,7 @@ export function functionDefinitions(sql) {
     // A trigger function takes no declared parameters (TG_ARGV carries the
     // trigger's arguments) and returns `trigger`.
     const trigger = /^\s*\)/.test(head.slice(m.index + m[0].length)) && /\bRETURNS\s+TRIGGER\b/i.test(head);
-    out.push({ name: normalizeIdent(m[1]), trigger, notifyOnly: readable && trigger ? notifyOnlyBody(bodies[0]) : null });
+    out.push({ name: normalizeIdent(m[1]), schema: schemaOf(m[1]), trigger, notifyOnly: readable && trigger ? notifyOnlyBody(bodies[0]) : null });
   }
   return out;
 }
@@ -766,6 +797,8 @@ export function walkMigrations(migrations, options = {}) {
     tables: new Set(options.tables ?? []),
     functions: new Map(),
     overloaded: new Set(),
+    schemas: new Map(),
+    bound: new Map(),
   };
   const out = new Map();
   for (const { name, sql } of migrations) out.set(name, migrationEffects(sql, state));

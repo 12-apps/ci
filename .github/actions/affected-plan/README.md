@@ -404,7 +404,12 @@ matches one is not consulted. For each path it asks what the change DOES:
    `coalesce`, `format`, …), also in the trigger's `WHEN`. A write, a
    `RAISE`, `INTO STRICT`, a bare `SELECT`, a row lock, a loop, dynamic SQL,
    any other call, a computed channel, a BEFORE or INSTEAD OF trigger, or a
-   body that notifies nothing keeps the whole table. Not covered: a listener
+   body that notifies nothing keeps the whole table. So does `CREATE OR
+   REPLACE TRIGGER` (it may replace a trigger that wrote), and a function
+   named in another schema than the one defined (`audit.f` is not `f`). A
+   later definition of a narrowed trigger's function, in this migration's
+   successors, charges the trigger's table whole unless it only notifies too.
+   Not covered: a listener
    is found only by the channel's LITERAL name, so one that builds it at run
    time (`` `store_${kind}_changed` ``, a constant assembled from parts) is
    not selected; and a notification that raises at run time (an 8000-byte payload, a column the

@@ -279,3 +279,42 @@ test("COUNTEREXAMPLE: an overload f(int) does not make trigger f() notify-only (
   const notTrigger = `CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_notify('chan', ''); END; $$;`;
   assert.equal(migrationEffects(`${notTrigger}CREATE TRIGGER t AFTER UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION g();`).effects.get("orders"), "*");
 });
+
+test("COUNTEREXAMPLE: CREATE OR REPLACE TRIGGER may replace a writer, so it is never narrowed (FUT-5471 review)", () => {
+  const writer = `CREATE FUNCTION screen_fix() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.status := lower(NEW.status); RETURN NEW; END; $$;
+CREATE TRIGGER screen_parts_changed BEFORE INSERT ON "screen_parts" FOR EACH ROW EXECUTE FUNCTION screen_fix();`;
+  const swap = `${NOTIFY}${trigger("AFTER INSERT").replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER")}`;
+  const out = walkMigrations([{ name: "1", sql: writer }, { name: "2", sql: swap }]);
+  assert.equal(out.get("2").effects.get("screen_parts"), "*", "the row rewrite is gone: every write's result changes");
+  assert.equal(migrationEffects(swap).effects.get("screen_parts"), "*", "even with no earlier trigger in view");
+  // The same narrowing is still taken for a plain CREATE TRIGGER.
+  assert.deepEqual(effect(`${NOTIFY}${trigger("AFTER INSERT")}`), { screen_parts: [] });
+});
+
+test("COUNTEREXAMPLE: a later redefinition of a narrowed trigger's function decides for its table (FUT-5471 review)", () => {
+  const raises = NOTIFY.replace("RETURN NULL;", "RAISE EXCEPTION 'no';\n  RETURN NULL;");
+  const out = walkMigrations([
+    { name: "1", sql: `${NOTIFY}${trigger("AFTER INSERT")}` },
+    { name: "2", sql: raises },
+  ]);
+  assert.deepEqual([...out.get("1").effects.get("screen_parts")], []);
+  assert.equal(out.get("2").effects.get("screen_parts"), "*", "the function now aborts writes on the table it is bound to");
+  // Redefined to another notify-only body: still nothing, and its channels go to the caller.
+  const renamed = NOTIFY.replace("'screen_changed'", "'screen_moved'");
+  const quiet = walkMigrations([
+    { name: "1", sql: `${NOTIFY}${trigger("AFTER INSERT")}` },
+    { name: "2", sql: renamed },
+  ]);
+  assert.equal(quiet.get("2").effects.get("screen_parts"), undefined);
+  assert.deepEqual([...quiet.get("2").notifies], ["screen_moved"]);
+});
+
+test("COUNTEREXAMPLE: a function of the same name in another schema is not the one the trigger runs (FUT-5471 review)", () => {
+  const writes = `CREATE FUNCTION audit.screen_notify() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit.log (id) VALUES (NEW.id); RETURN NULL; END; $$;`;
+  const both = migrationEffects(`${writes}${NOTIFY}${trigger("AFTER INSERT", "audit.screen_notify")}`);
+  assert.equal(both.effects.get("screen_parts"), "*");
+  const qualifiedOnly = migrationEffects(`${NOTIFY}${trigger("AFTER INSERT", "audit.screen_notify")}`);
+  assert.equal(qualifiedOnly.effects.get("screen_parts"), "*", "public.screen_notify is not audit.screen_notify");
+  // `public.f` and a bare `f` are the same function.
+  assert.deepEqual(effect(`${NOTIFY}${trigger("AFTER INSERT", "public.screen_notify")}`), { screen_parts: [] });
+});

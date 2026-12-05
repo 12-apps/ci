@@ -50,6 +50,10 @@ test selection the effect is narrower when the parse can prove it: an AFTER
 trigger whose PL/pgSQL function only calls `pg_notify` with a literal channel
 (`notifyOnlyBody`) changes no column, and `migrationEffects` reports its
 channels in `notifies` so the selector can route them to their listeners.
+`CREATE OR REPLACE TRIGGER` is never narrowed, a function counts only in the
+schema it was defined in, and `walkMigrations` remembers which tables a
+narrowed trigger bound to its function: a later definition that does more
+than notify charges those tables whole.
 
 ## Registry
 

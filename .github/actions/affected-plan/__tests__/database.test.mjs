@@ -103,7 +103,7 @@ CREATE TABLE "orders" ("id" TEXT NOT NULL, "client_id" TEXT NOT NULL, "status" T
 `,
 };
 
-function repo(changes, padding = 0) {
+function repo(changes, padding = 0, baseExtra = {}) {
   const root = mkdtempSync(join(tmpdir(), "affected-plan-db-"));
   const git = (...args) => spawnSync("git", args, { cwd: root, stdio: "ignore" });
   const put = (path, body) => {
@@ -114,7 +114,7 @@ function repo(changes, padding = 0) {
   git("config", "user.email", "t@example.test");
   git("config", "user.name", "T");
   put(".affected-plan.json", JSON.stringify(CONFIG));
-  for (const [path, body] of Object.entries(SOURCE)) put(path, body);
+  for (const [path, body] of Object.entries({ ...SOURCE, ...baseExtra })) put(path, body);
   // Ignored files (CONFIG.ignore) that only make the tracked list long.
   for (let i = 0; i < padding; i += 1) put(`docs/padding/a-long-enough-file-name-to-fill-the-tree-listing-${i}.md`, "");
   git("add", "-A");
@@ -302,6 +302,39 @@ ${writes}CREATE TRIGGER orders_changed AFTER INSERT ON "orders" FOR EACH ROW EXE
   assert.equal(code, 0, err);
   assert.ok(doc.tests.includes("src/orders.test.ts"), doc.tests.join(","));
   assert.ok(doc.tests.includes("src/label.test.ts") === false);
+});
+
+test("COUNTEREXAMPLE: CREATE OR REPLACE TRIGGER that swaps a writer for a notifier still selects the table's queries", () => {
+  const writer = `-- @domains: orders
+CREATE FUNCTION orders_fix() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW."status" := lower(NEW."status"); RETURN NEW; END; $$;
+CREATE TRIGGER orders_changed BEFORE INSERT ON "orders" FOR EACH ROW EXECUTE FUNCTION orders_fix();
+`;
+  const { root, base } = repo(
+    {
+      "db/migrations/20260103000000_swap/migration.sql": `-- @domains: orders
+${NOTIFY_FN}CREATE OR REPLACE TRIGGER orders_changed AFTER INSERT ON "orders" FOR EACH ROW EXECUTE FUNCTION orders_notify();
+`,
+    },
+    0,
+    { "db/migrations/20260102000000_fix/migration.sql": writer },
+  );
+  const { code, doc, err } = plan(root, base);
+  assert.equal(code, 0, err);
+  assert.ok(doc.tests.includes("src/orders.test.ts"), "the row rewrite is gone: every write to orders reads back differently");
+});
+
+test("COUNTEREXAMPLE: a narrowed trigger's function redefined later in the diff selects the table's queries", () => {
+  const raises = NOTIFY_FN.replace("RETURN NULL;", "RAISE EXCEPTION 'no';\n  RETURN NULL;");
+  const { root, base } = repo({
+    "db/migrations/20260102000000_notify/migration.sql": `-- @domains: orders
+${NOTIFY_FN}CREATE TRIGGER orders_changed AFTER INSERT ON "orders" FOR EACH ROW EXECUTE FUNCTION orders_notify();
+`,
+    "db/migrations/20260103000000_raise/migration.sql": `-- @domains: orders
+${raises}`,
+  });
+  const { code, doc, err } = plan(root, base);
+  assert.equal(code, 0, err);
+  assert.ok(doc.tests.includes("src/orders.test.ts"), doc.tests.join(","));
 });
 
 // ── FUT-5471: an `@@index` line is as inert as the CREATE INDEX it stands for ──

@@ -460,7 +460,9 @@ function dynamicReads(masked, start, end) {
     // f returned, and f was handed the whole module.
     const lead = before.slice(0, group.index).trimEnd();
     const word = /[\w$]+$/.exec(lead)?.[0];
-    const call = word ? !REGEX_AFTER.has(word) : /[)\]`.]$/.test(lead);
+    // `reg.delete(` / `x.new(` is a method named like a keyword: a call.
+    const member = word ? /\.\s*$/.test(lead.slice(0, -word.length)) : false;
+    const call = word ? member || !REGEX_AFTER.has(word) : /[)\]`.]$/.test(lead);
     m = call ? null : /^\s*\)\s*\??\.\s*([A-Za-z_$][\w$]*)/.exec(after);
     return m && m[1] !== "default" ? [m[1]] : null;
   }
