@@ -20,6 +20,11 @@
 #         "build": { "type": "static", "command": "pnpm turbo build --filter=site...",
 #                    "outputPath": "apps/site/out" }, "deploy": { "projectName": "my-site" } },
 #       { "provider": "cloudflare",
+#         "build": { "type": "static", "command": "pnpm --filter admin build",
+#                    "outputPath": "apps/admin/dist", "headers": "apps/admin/deploy/_headers" },
+#         "deploy": { "worker": { "name": "admin", "pathPrefix": "admin",
+#                                 "notFoundHandling": "single-page-application" } } },
+#       { "provider": "cloudflare",
 #         "build": { "type": "worker", "wranglerDir": "apps/api" } }
 #     ]
 #   }
@@ -33,7 +38,10 @@
 # Out ($GITHUB_OUTPUT):
 #   image_namespace=ghcr.io/<lower(owner/repo)>
 #   images=[{app,dir,provider,image,ref,dockerfile,target,cache,role,inputs,reproducible,base}]     has_images=true|false
-#   statics=[{app,dir,provider,command,outputPath,artifact,projectName}]   has_statics=true|false
+#   statics=[{app,dir,provider,command,outputPath,artifact,projectName,headers,worker}]   has_statics=true|false
+#     `worker` is null for a Cloudflare Pages static (the default) and an object
+#     for a Workers static-assets one (descriptor `deploy.worker`, FUT-4704):
+#     {name,compatibilityDate,notFoundHandling,htmlHandling,pathPrefix,carryDir,carryDays}
 #   workers=[{app,dir,provider,wranglerDir,command}]                       has_workers=true|false
 #
 # `dir` is the app directory the descriptor lives in (apps/web/deploy/config.json
@@ -82,8 +90,13 @@ if [ "${#valid[@]}" -gt 0 ]; then
   )"
 fi
 
+# A Workers static-assets target's default compatibility date. Pinned, never
+# "today": a date that moved on its own would change the runtime under an app
+# that changed nothing. A descriptor's deploy.worker.compatibilityDate wins.
+WORKER_COMPAT_DATE="2026-12-01"
+
 # Flatten every descriptor's targets into the three matrices in one jq pass.
-plan="$(jq -n --arg ns "$NS" --arg target "$TARGET" --argjson descs "$descriptors" '
+plan="$(jq -n --arg ns "$NS" --arg target "$TARGET" --arg compat "$WORKER_COMPAT_DATE" --argjson descs "$descriptors" '
   [ $descs[] as $e | ($e.doc.targets // [])[] | . + {app: ($e.doc.name // ""), dir: $e.dir} ]
   | map(select(.app != "" and (.build.type != null)))
   | map(select($target == "all" or .provider == $target))
@@ -104,7 +117,17 @@ plan="$(jq -n --arg ns "$NS" --arg target "$TARGET" --argjson descs "$descriptor
             command: .build.command,
             outputPath: .build.outputPath,
             artifact: ("deploy-static-" + (.deploy.projectName // .app)),
-            projectName: (.deploy.projectName // .app) } ],
+            projectName: (.deploy.projectName // .app),
+            headers: ((.build.headers // "") | ltrimstr("./")),
+            worker: (if (.deploy.worker | type) == "object" then
+              { name: (.deploy.worker.name // .app),
+                compatibilityDate: (.deploy.worker.compatibilityDate // $compat),
+                notFoundHandling: (.deploy.worker.notFoundHandling // "none"),
+                htmlHandling: (.deploy.worker.htmlHandling // "auto-trailing-slash"),
+                pathPrefix: ((.deploy.worker.pathPrefix // "") | ltrimstr("/") | rtrimstr("/")),
+                carryDir: (.deploy.worker.carryDir // "assets"),
+                carryDays: (.deploy.worker.carryDays // 7) }
+              else null end) } ],
       workers: [ .[] | select(.build.type == "worker")
         | { app, dir, provider,
             wranglerDir: ((.build.wranglerDir // "") | ltrimstr("./")),
@@ -142,6 +165,6 @@ emit workers "$workers"; emit has_workers "$(has "$workers")"
 {
   echo "deploy discovery — namespace: $NS  (target: $TARGET)"
   echo "  images : $(jq -r 'if length==0 then "none" else map("\(.image)[\(.dir)]->\(.ref):\(.target)")|join(", ") end' <<<"$images")"
-  echo "  statics: $(jq -r 'if length==0 then "none" else map("\(.app)->\(.projectName)")|join(", ") end' <<<"$statics")"
+  echo "  statics: $(jq -r 'if length==0 then "none" else map(if .worker then "\(.app)->worker:\(.worker.name)" else "\(.app)->\(.projectName)" end)|join(", ") end' <<<"$statics")"
   echo "  workers: $(jq -r 'if length==0 then "none" else map("\(.app)@\(.wranglerDir)")|join(", ") end' <<<"$workers")"
 } >&2

@@ -6,7 +6,33 @@ name: Deploy · Cloudflare
 # JSON inputs from discovery, so it deploys N apps/workers, not a hardcoded one.
 # Enabled by ENABLE_DEPLOY_CLOUDFLARE (gated in cd.yml).
 #
+# A static target deploys one of two ways, chosen per app by its descriptor:
+#   - Cloudflare Pages (no `deploy.worker`): `pages deploy`, as it always has.
+#   - Workers static assets (`deploy.worker`, FUT-4704): an assets-only Worker,
+#     `wrangler deploy` with an `assets` directory, wrangler pinned exactly. The
+#     upload leaves out every source map, keeps the caller's `_headers` and
+#     `_redirects`, and carries the previous releases' files under the app's
+#     `carryDir` for `carryDays` (default 7) out of a GitHub Actions cache, so a
+#     tab opened before the deploy still loads its old hashed chunks. Bounded by
+#     the 20,000 files of one Worker version: carried files retired longest ago
+#     go first. See .github/actions/static-assets-stage and CONSUMING.md.
+#
 # Required secrets (only when enabled): CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID.
+# With `environment` set, every job binds to that GitHub Environment, so QA and
+# prod each read their own pair (an environment secret overrides the repo's).
+#
+# Called by cd.yml; a direct caller passes the discovery outputs:
+#
+#   jobs:
+#     cloudflare:
+#       permissions: { contents: read, packages: read, actions: write }
+#       uses: 12-apps/ci/.github/workflows/deploy-cloudflare.yml@v2
+#       with:
+#         statics: ${{ needs.discover.outputs.statics }}
+#         workers: ${{ needs.discover.outputs.workers }}
+#         environment: qa              # optional; empty = repository-level secrets
+#         worker_name_suffix: -qa      # optional; appended to every Worker name
+#       secrets: inherit
 
 on:
   workflow_call:
@@ -21,6 +47,23 @@ on:
         type: string
         required: false
         default: '[]'
+      environment:
+        description: >-
+          The GitHub Environment every job binds to (qa, prod), so each reads its
+          own CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID. It also keys the
+          static-assets carry-over archive and its queue. Empty: repository-level
+          secrets and no environment, as before.
+        type: string
+        required: false
+        default: ''
+      worker_name_suffix:
+        description: >-
+          Appended to every Workers static-assets Worker name (e.g. `-qa`), for
+          two environments that share one Cloudflare account. Empty: the
+          descriptor's name as is.
+        type: string
+        required: false
+        default: ''
 
 # Least-privilege, enforced at the source. The deploys authenticate to Cloudflare
 # with CLOUDFLARE_API_TOKEN, not with GITHUB_TOKEN, so nothing here needs a write
@@ -41,6 +84,7 @@ permissions:
 jobs:
   validate-secrets:
     name: Validate Secrets
+    environment: ${{ inputs.environment }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
@@ -66,10 +110,44 @@ jobs:
           fi
           echo "All required secrets are configured"
 
+  # Split the statics by how they deploy: no `worker` -> Pages, as before; a
+  # `worker` object -> Workers static assets. Expressions cannot filter an
+  # array, so jq does it once here and each deploy job fans out over its half.
+  plan:
+    name: Plan static targets
+    if: ${{ inputs.statics != '[]' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    # Bound so a HANG fails in minutes instead of running to
+    # GitHub's six-hour default; see job-timeouts.test.mjs.
+    timeout-minutes: 10
+    outputs:
+      pages: ${{ steps.split.outputs.pages }}
+      has_pages: ${{ steps.split.outputs.has_pages }}
+      assets: ${{ steps.split.outputs.assets }}
+      has_assets: ${{ steps.split.outputs.has_assets }}
+    steps:
+      - name: Split static targets
+        id: split
+        shell: bash
+        env:
+          STATICS: ${{ inputs.statics }}
+        run: |
+          set -euo pipefail
+          pages="$(jq -c '[.[] | select(.worker == null)]' <<<"$STATICS")"
+          assets="$(jq -c '[.[] | select(.worker != null)]' <<<"$STATICS")"
+          {
+            echo "pages=$pages"
+            echo "has_pages=$(jq 'length > 0' <<<"$pages")"
+            echo "assets=$assets"
+            echo "has_assets=$(jq 'length > 0' <<<"$assets")"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Pages: $(jq 'length' <<<"$pages") · Workers static assets: $(jq 'length' <<<"$assets")"
+
   deploy-workers:
     name: Deploy Worker · ${{ matrix.app }}
     needs: validate-secrets
     if: ${{ inputs.workers != '[]' }}
+    environment: ${{ inputs.environment }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
@@ -96,8 +174,9 @@ jobs:
 
   deploy-pages:
     name: Deploy Pages · ${{ matrix.app }}
-    needs: validate-secrets
-    if: ${{ inputs.statics != '[]' }}
+    needs: [validate-secrets, plan]
+    if: needs.plan.outputs.has_pages == 'true'
+    environment: ${{ inputs.environment }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
@@ -105,7 +184,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(inputs.statics) }}
+        include: ${{ fromJson(needs.plan.outputs.pages) }}
     steps:
       - name: Download static artifact
         uses: actions/download-artifact@v4
@@ -121,9 +200,103 @@ jobs:
           # would treat the upload as a preview deployment.
           command: pages deploy ./cf-out --project-name=${{ matrix.projectName }} --branch=main
 
+  # Workers static assets (FUT-4704): one assets-only Worker per app.
+  #
+  # The carry-over archive lives in the GitHub Actions cache, one entry per
+  # deploy under a key prefixed by environment and Worker, restored newest
+  # first. It is saved only after wrangler succeeded, so a failed deploy leaves
+  # the archive of the release still live. Its bound is twofold: a file leaves
+  # `carryDays` after the first deploy that no longer shipped it, and GitHub
+  # evicts an entry unread for 7 days (or under the repository's 10 GB cap,
+  # oldest first): a lost archive costs only the carry-over of that one deploy,
+  # and the consumer's chunk-reload fallback covers it.
+  #
+  # One queue per environment and app: the archive is read, extended and
+  # written back, so two deploys of one Worker must never interleave, and a
+  # QA deploy never waits on prod's. Never cancelled mid-upload.
+  deploy-assets:
+    name: Deploy static assets · ${{ matrix.app }}
+    needs: [validate-secrets, plan]
+    if: needs.plan.outputs.has_assets == 'true'
+    environment: ${{ inputs.environment }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    # Bound so a HANG fails in minutes instead of running to
+    # GitHub's six-hour default; see job-timeouts.test.mjs.
+    timeout-minutes: 20
+    concurrency:
+      group: cf-assets-${{ inputs.environment || 'default' }}-${{ matrix.app }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.assets) }}
+    env:
+      # The archive's cache key: environment + the deployed Worker's full name.
+      ARCHIVE_KEY: cf-assets-${{ inputs.environment || 'default' }}-${{ matrix.worker.name }}${{ inputs.worker_name_suffix }}-
+    steps:
+      - name: Download static artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: .cf-assets/build
+      - name: Restore the carry-over archive
+        uses: actions/cache/restore@v4
+        with:
+          path: .cf-assets/archive
+          key: ${{ env.ARCHIVE_KEY }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.ARCHIVE_KEY }}
+      - name: Stage the upload
+        uses: 12-apps/ci/.github/actions/static-assets-stage@v2
+        with:
+          build: .cf-assets/build
+          out: .cf-assets/site/public
+          archive-in: .cf-assets/archive
+          archive-out: .cf-assets/archive-next
+          prefix: ${{ matrix.worker.pathPrefix }}
+          carry-dir: ${{ matrix.worker.carryDir }}
+          days: ${{ matrix.worker.carryDays }}
+          max-files: '20000'
+      - name: Write the Worker config
+        shell: bash
+        env:
+          WORKER_NAME: ${{ matrix.worker.name }}${{ inputs.worker_name_suffix }}
+          COMPAT_DATE: ${{ matrix.worker.compatibilityDate }}
+          NOT_FOUND: ${{ matrix.worker.notFoundHandling }}
+          HTML_HANDLING: ${{ matrix.worker.htmlHandling }}
+        run: |
+          set -euo pipefail
+          # An assets-only Worker: no `main`, nothing runs but the asset server.
+          jq -n --arg name "$WORKER_NAME" --arg date "$COMPAT_DATE" \
+            --arg nf "$NOT_FOUND" --arg html "$HTML_HANDLING" \
+            '{name: $name, compatibility_date: $date,
+              assets: {directory: "./public", not_found_handling: $nf, html_handling: $html}}' \
+            > .cf-assets/site/wrangler.json
+          cat .cf-assets/site/wrangler.json
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # Exact, never a range: a deploy tool that moved on its own would change
+          # what ships with nothing in this repo or the consumer's to point at.
+          wranglerVersion: '4.171.1'
+          workingDirectory: .cf-assets/site
+          command: deploy --config wrangler.json
+      - name: Keep this release's archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .cf-assets/archive
+          mv .cf-assets/archive-next .cf-assets/archive
+      - name: Save the carry-over archive
+        uses: actions/cache/save@v4
+        with:
+          path: .cf-assets/archive
+          key: ${{ env.ARCHIVE_KEY }}${{ github.run_id }}-${{ github.run_attempt }}
+
   trigger-post-cd:
     name: Trigger Post-CD
-    needs: [validate-secrets, deploy-workers, deploy-pages]
+    needs: [validate-secrets, deploy-workers, deploy-pages, deploy-assets]
     # createWorkflowDispatch needs actions:write; the caller (cd.yml) grants it.
     permissions:
       contents: read
@@ -132,7 +305,8 @@ jobs:
     # a deploy skipped by failed secret-validation must not signal a deployment.
     if: >-
       !cancelled() && needs.validate-secrets.result == 'success' &&
-      (needs.deploy-workers.result == 'success' || needs.deploy-pages.result == 'success')
+      (needs.deploy-workers.result == 'success' || needs.deploy-pages.result == 'success' ||
+        needs.deploy-assets.result == 'success')
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
