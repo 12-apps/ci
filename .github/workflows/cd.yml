@@ -13,6 +13,23 @@ name: CD (reusable)
 # resolve to the consumer repo. The engine scripts ship from THIS repo via the
 # discover composite action, so consumers vendor nothing. See CONSUMING.md.
 #
+# Cloudflare Workers static assets (FUT-4704) — a static app whose descriptor
+# has `deploy.worker` ships as an assets-only Worker; per-environment values
+# come in as inputs, so QA and prod are two calls of this workflow:
+#
+#   jobs:
+#     cd:
+#       uses: 12-apps/ci/.github/workflows/cd.yml@v2
+#       with:
+#         target: cloudflare
+#         environment: qa                    # binds the adapter to the `qa` Environment
+#         cloudflare_worker_suffix: -qa      # optional: QA and prod in one account
+#         static_build_env: |                # optional: env of every static build
+#           SENTRY_ORG=my-org
+#           SENTRY_RELEASE=${{ github.sha }}
+#           SITE_ORIGIN=https://qa.example.com
+#       secrets: inherit                     # NPM_TOKEN, SENTRY_AUTH_TOKEN, CLOUDFLARE_*
+#
 # Per-vendor deploys are flag-gated by the consumer's repo Variables
 # ENABLE_DEPLOY_DIGITALOCEAN / ENABLE_DEPLOY_CLOUDFLARE / ENABLE_DEPLOY_AWS.
 # AWS is NOT a lane here: call deploy-aws.yml directly (scripts/deploy/AWS.md). A
@@ -55,12 +72,32 @@ on:
         default: deploy
       environment:
         description: >-
-          The GitHub Environment the DigitalOcean redeploy binds to (qa, prod).
-          Its DEPLOY_HOST, DOPPLER_TOKEN and DO_SSH_PRIVATE_KEY_B override the
-          repository's. Empty: repository-level values, as before.
+          The GitHub Environment the DigitalOcean redeploy and the Cloudflare
+          adapter bind to (qa, prod). Its DEPLOY_HOST, DOPPLER_TOKEN,
+          DO_SSH_PRIVATE_KEY_B, CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID
+          override the repository's. Empty: repository-level values, as before.
         type: string
         required: false
         default: ""
+      static_build_env:
+        description: >-
+          Environment for every static build (`KEY=value`, one per line; blank
+          lines and `#` comments skipped), e.g. SENTRY_ORG, SENTRY_RELEASE, a
+          build number or the site's origins, which differ per environment. For
+          NON-SECRET values only: they are plain text in the caller's workflow.
+          The npm token and SENTRY_AUTH_TOKEN come from secrets, never from
+          here. Empty: the build runs with no extra environment, as before.
+        type: string
+        required: false
+        default: ''
+      cloudflare_worker_suffix:
+        description: >-
+          Appended to every Workers static-assets Worker name (e.g. `-qa`), for
+          two environments that share one Cloudflare account. Empty: the
+          descriptor's names as they are.
+        type: string
+        required: false
+        default: ''
       aws_engine_ref:
         description: Tested immutable 12-apps/ci commit SHA, required for target aws
         type: string
@@ -465,9 +502,67 @@ jobs:
         with:
           node-version: 20
           cache: ${{ !(runner.environment == 'self-hosted' && vars.CI_PNPM_STORE == 'warm') && 'pnpm' || '' }}
-      - run: pnpm install --frozen-lockfile
+      # static_build_env, one `KEY=value` per line, into $GITHUB_ENV for every
+      # later step. A name is checked before it is written: a malformed line or
+      # a runner/credential name fails here, naming the LINE, never its value.
+      - name: Export the static build environment
+        if: inputs.static_build_env != ''
+        shell: bash
+        env:
+          STATIC_BUILD_ENV: ${{ inputs.static_build_env }}
+        run: |
+          set -euo pipefail
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
+            line="${line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            case "$line" in '' | '#'*) continue ;; esac
+            key="${line%%=*}"
+            if [ "$key" = "$line" ] || ! [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "::error::static_build_env line $n is not KEY=value"; exit 1
+            fi
+            case "$key" in
+              GITHUB_* | RUNNER_* | ACTIONS_* | NODE_OPTIONS | NODE_EXTRA_CA_CERTS | NODE_AUTH_TOKEN | NPM_TOKEN | SENTRY_AUTH_TOKEN | PATH | HOME | BASH_ENV | LD_PRELOAD)
+                echo "::error::static_build_env line $n sets $key, which the runner or a secret owns"; exit 1 ;;
+            esac
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+            echo "static build env: $key"
+          done <<<"$STATIC_BUILD_ENV"
+      # NPM_TOKEN reaches the install as NODE_AUTH_TOKEN, which the consumer's
+      # .npmrc reads, and only when it is set: absent, the install runs exactly
+      # as before. A restricted package in the workspace otherwise 404s it.
+      - name: Install dependencies
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then export NODE_AUTH_TOKEN="$NPM_TOKEN"; fi
+          pnpm install --frozen-lockfile
+      # SENTRY_AUTH_TOKEN is handed to the build as the image builds hand it to
+      # theirs (the sentry_auth_token BuildKit secret): the consumer's bundler
+      # uploads the source maps under SENTRY_RELEASE and may delete them. Empty
+      # when the consumer has no such secret, and a build that does not read it
+      # is unchanged. The Cloudflare adapter leaves every *.map out regardless.
       - name: Build static output
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: ${{ matrix.command }}
+      # The descriptor's `build.headers`: the caller's Cloudflare `_headers`,
+      # copied to the output root where Pages and Workers both read it.
+      - name: Add the _headers file
+        if: matrix.headers != ''
+        shell: bash
+        env:
+          HEADERS: ${{ matrix.headers }}
+          OUTPUT_PATH: ${{ matrix.outputPath }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$HEADERS" ]; then echo "::error::build.headers '$HEADERS' is not a file"; exit 1; fi
+          if [ -e "$OUTPUT_PATH/_headers" ]; then
+            echo "::error::$OUTPUT_PATH/_headers already exists: name build.headers or write it in the build, not both"; exit 1
+          fi
+          cp "$HEADERS" "$OUTPUT_PATH/_headers"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -559,7 +654,11 @@ jobs:
     with:
       statics: ${{ needs.discover.outputs.statics }}
       workers: ${{ needs.discover.outputs.workers }}
+      environment: ${{ inputs.environment }}
+      worker_name_suffix: ${{ inputs.cloudflare_worker_suffix }}
     secrets: inherit
+    # One queue per environment, as for digitalocean; inside the adapter each
+    # Workers static-assets app queues on its own too.
     concurrency:
-      group: deploy-cloudflare
+      group: deploy-cloudflare${{ inputs.environment && format('-{0}', inputs.environment) || '' }}
       cancel-in-progress: false

@@ -10,7 +10,7 @@ engine lives in one place and improvements ship to every consumer at once.
 |------|---------|
 | `.github/workflows/cd.yml` | Reusable CD orchestrator (`workflow_call`): discover → build/reuse → flag-gated per-vendor deploy. |
 | `.github/workflows/deploy-digitalocean.yml` | Reusable DigitalOcean adapter (provision / deploy / destroy). |
-| `.github/workflows/deploy-cloudflare.yml` | Reusable Cloudflare adapter (Workers + Pages, fanned out from discovery). |
+| `.github/workflows/deploy-cloudflare.yml` | Reusable Cloudflare adapter (Workers, Pages, and Workers static assets with previous-release carry-over; fanned out from discovery). |
 | `.github/workflows/quality.yml` | Reusable static-quality + test-reliability gate (`workflow_call`). |
 | `.github/workflows/mcp-contract.yml` | Reusable MCP-surface contract gate (`workflow_call`): drift + surface-lint + optional in-process parity. |
 | `.github/workflows/detect-changes.yml` | Reusable path-based change detection (`workflow_call`): caller-declared categories → per-category booleans for job `if:`. |

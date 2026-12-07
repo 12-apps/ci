@@ -124,7 +124,9 @@ Drop `apps/<app>/deploy/config.json` (validated by `app.schema.json`):
 ```
 
 One app may declare several targets. `build.type` is `container` (→ GHCR image),
-`static` (→ Pages artifact) or `worker` (→ wrangler). A server app (e.g. web) is
+`static` (→ Pages artifact; with `deploy.worker`, a Workers static-assets Worker,
+see CONSUMING.md "A static app on Cloudflare Workers static assets") or `worker`
+(→ wrangler). A server app (e.g. web) is
 `container` only; a static site declares a `cloudflare` `static` target. A bare
 `wrangler.toml` with no descriptor is auto-discovered as a worker.
 

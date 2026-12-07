@@ -236,14 +236,98 @@ fire redundantly at worst.
 ```
 
 `build.type` is `container` (→ GHCR image, DigitalOcean), `static` (→ Cloudflare
-Pages), or `worker` (→ Cloudflare Workers; a bare `wrangler.toml` is
-auto-discovered too). See `.github/deploy/README.md` for the full schema.
+Pages, or Workers static assets with `deploy.worker`), or `worker` (→ Cloudflare
+Workers; a bare `wrangler.toml` is auto-discovered too). See
+`.github/deploy/README.md` for the full schema.
+
+### A static app on Cloudflare Workers static assets
+
+A `static` target whose `deploy` names a `worker` ships as an assets-only Worker
+(`wrangler deploy` with an `assets` directory; wrangler pinned to an exact
+version in `deploy-cloudflare.yml`) instead of a Pages project. Without
+`deploy.worker` it stays on Pages, exactly as before.
+
+```jsonc
+{ "name": "admin", "targets": [
+  { "provider": "cloudflare",
+    "build": { "type": "static", "command": "pnpm --filter admin build",
+               "outputPath": "apps/admin/dist",
+               "headers": "apps/admin/deploy/_headers" },      // optional
+    "deploy": { "worker": {
+      "name": "admin",                                         // default: the app name
+      "pathPrefix": "admin",                                   // served below /admin/; default: the root
+      "notFoundHandling": "single-page-application",           // none (default) | 404-page | single-page-application
+      "htmlHandling": "auto-trailing-slash",                   // the default
+      "compatibilityDate": "2026-12-01",                       // default: the engine's pinned date
+      "carryDir": "assets",                                    // the default
+      "carryDays": 7 } } }                                     // the default; 0..30
+] }
+```
+
+What one deploy uploads:
+
+- **The build, under `pathPrefix`**, minus every `*.map`. Source maps are the
+  build's to upload: `build-static` hands it `SENTRY_AUTH_TOKEN` (the same
+  secret the image builds get as a BuildKit secret), so a bundler plugin that
+  uploads under `SENTRY_RELEASE` (passed through `static_build_env`) keeps
+  working, and the adapter drops whatever maps it left behind.
+- **The caller's `_headers` and `_redirects`**, from the root of the build or
+  from `build.headers` (copied there by `build-static`; both at once fails the
+  build). Workers reads them only at the root of the assets directory, so under
+  a `pathPrefix` they move up there unchanged: write their rules with the full
+  served path (`/admin/assets/*`).
+- **A prefixed single-page app's shell at `/index.html` as well**: the
+  `single-page-application` fallback serves the root `index.html`, never
+  `/<pathPrefix>/index.html`, so with both set the build's `index.html` is also
+  copied there. Route only the app's paths to its Worker.
+- **The previous releases' files under `carryDir`**, so a tab opened before the
+  deploy still loads its old hashed chunks. The Workers API never hands old
+  files back, so each deploy saves an archive to the GitHub Actions cache (key
+  `cf-assets/<environment>/<worker name><suffix>/<run>-<attempt>`; each part
+  is slash-free, so one Worker's archive is never restored for another) and the
+  next one restores the newest. Actions caches are scoped to the ref: a deploy
+  from a tag or another branch neither reads nor feeds `main`'s archive. **The bound:** a file stays for less than
+  `carryDays` after the first deploy that no longer shipped it; `.br`/`.gz`
+  twins and maps are never archived; and the upload never exceeds the 20,000
+  files of one Worker version: carried files retired longest ago are dropped
+  first, and a build that alone exceeds it fails. Sizing: a storefront build
+  renames ~173 of its ~199 files, so 7 days of daily deploys carry ~1,200
+  files per app. The archive is saved only after wrangler succeeded; a cache
+  entry unread for 7 days is evicted by GitHub, which costs one deploy its
+  carry-over and nothing else.
+
+Per environment, `cd.yml` takes (all optional, empty by default):
+
+| Input / secret | What it does |
+|---|---|
+| `environment` | the GitHub Environment the adapter binds to, so QA and prod read their own `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`; also keys the archive and the queue (`deploy-cloudflare-<env>`, and one per Worker inside; nothing is cancelled mid-upload, a run still queued is replaced by a newer one). Must not contain `/` |
+| `cloudflare_worker_suffix` | appended to every Worker name (`-qa`), when two environments share one account |
+| `static_build_env` | `KEY=value` lines exported to every static build (`SENTRY_ORG`, `SENTRY_RELEASE=${{ github.sha }}`, a build number, the site's origins). Non-secret only; a runner or credential name is refused |
+| secret `NPM_TOKEN` | handed to the static build's `pnpm install` as `NODE_AUTH_TOKEN` when set (a restricted package in the workspace otherwise 404s it) |
+| secret `SENTRY_AUTH_TOKEN` | handed to the static build command's environment |
+
+```yaml
+jobs:
+  cd:
+    uses: 12-apps/ci/.github/workflows/cd.yml@v2
+    with:
+      target: cloudflare
+      environment: qa
+      cloudflare_worker_suffix: -qa
+      static_build_env: |
+        SENTRY_ORG=my-org
+        SENTRY_RELEASE=${{ github.sha }}
+    secrets: inherit
+```
+
+The lane is still off until `ENABLE_DEPLOY_CLOUDFLARE` is `true`.
 
 ## 4. Supporting files (per build type)
 
 - **container / DigitalOcean:** `docker-compose.yml` referencing
   `${IMAGE_NAMESPACE}-<svc>:${IMAGE_TAG}`, plus the Dockerfiles.
 - **static / worker:** the build command + `outputPath`, or a `wrangler.toml`.
+  A Workers static-assets static needs no wrangler file: the adapter writes it.
 
 ### What a DigitalOcean redeploy keeps on disk
 
@@ -352,7 +436,8 @@ back to in-place replacement per service rather than risking the OOM killer.
 | Variable | `DEPLOY_HOST` | DO droplet IPv4, set after first provision |
 | Secret | `DO_API_TOKEN`, `DO_SSH_PRIVATE_KEY_B64` | DigitalOcean |
 | Secret | `DOPPLER_TOKEN` | **required** for DigitalOcean — read-scoped service token. Both provision and redeploy inject every app secret at container start; no secret-bearing `.env` is written to the droplet. App OAuth credentials (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`) belong in this config, not in repo secrets — the provision path used to interpolate them into cloud-init user-data, which the metadata endpoint serves to any process on the box |
-| Secret | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Cloudflare |
+| Secret | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Cloudflare; with `environment` set, read from that GitHub Environment first |
+| Secret | `SENTRY_AUTH_TOKEN` | optional — image builds get it as the `sentry_auth_token` BuildKit secret, static builds in their environment |
 | Secret | `NPM_TOKEN` | optional — only when installs resolve RESTRICTED npm packages (e.g. a private `@12-apps` package). Every install-running workflow here accepts it (pass `secrets: inherit`); it reaches installs as `NODE_AUTH_TOKEN`, which the consumer's committed `.npmrc` must read (`//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}`), and image builds as the `npm_token` BuildKit secret |
 
 Flags default OFF — until a vendor is enabled, the pipeline builds artifacts but

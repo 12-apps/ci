@@ -1,0 +1,77 @@
+name: 'Static assets stage'
+description: >-
+  Turn one static build plus the retained archive of earlier releases into the
+  directory a Cloudflare Workers static-assets deploy uploads: source maps left
+  out, the caller's _headers/_redirects at the root, previous releases' files
+  carried for a bounded number of days and within the per-version file limit.
+  Writes the archive the next deploy restores. Ships
+  scripts/deploy/static-assets-stage.mjs so consumers vendor nothing.
+
+inputs:
+  build:
+    description: 'Directory holding the downloaded build artifact.'
+    required: true
+  out:
+    description: 'Directory to write the upload to (absent or empty).'
+    required: true
+  archive-in:
+    description: 'The restored archive of earlier releases; absent means none.'
+    required: false
+    default: ''
+  archive-out:
+    description: 'Directory to write the next archive to (absent or empty).'
+    required: true
+  prefix:
+    description: 'Path the app is served below (e.g. admin); empty for the root.'
+    required: false
+    default: ''
+  carry-dir:
+    description: 'Directory of the build, relative to its root, whose files are carried.'
+    required: false
+    default: 'assets'
+  days:
+    description: 'Days a file stays after the first deploy that no longer ships it.'
+    required: false
+    default: '7'
+  max-files:
+    description: "Files one Worker version may hold (Cloudflare's limit)."
+    required: false
+    default: '20000'
+  root-index:
+    description: >-
+      yes: also copy the build's index.html to the upload root, for a prefixed
+      single-page app (the SPA fallback serves /index.html). no: never.
+    required: false
+    default: 'no'
+
+outputs:
+  current:
+    description: 'Files of this build in the upload.'
+    value: ${{ steps.run.outputs.current }}
+  carried:
+    description: 'Files of earlier releases carried into the upload.'
+    value: ${{ steps.run.outputs.carried }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        BUILD: ${{ inputs.build }}
+        OUT: ${{ inputs.out }}
+        ARCHIVE_IN: ${{ inputs.archive-in }}
+        ARCHIVE_OUT: ${{ inputs.archive-out }}
+        PREFIX: ${{ inputs.prefix }}
+        CARRY_DIR: ${{ inputs.carry-dir }}
+        DAYS: ${{ inputs.days }}
+        MAX_FILES: ${{ inputs.max-files }}
+        ROOT_INDEX: ${{ inputs.root-index }}
+      run: |
+        summary="$RUNNER_TEMP/static-assets-stage.json"
+        node "$GITHUB_ACTION_PATH/../../../scripts/deploy/static-assets-stage.mjs" \
+          --build "$BUILD" --out "$OUT" --archive-in "$ARCHIVE_IN" --archive-out "$ARCHIVE_OUT" \
+          --prefix "$PREFIX" --carry-dir "$CARRY_DIR" --days "$DAYS" --max-files "$MAX_FILES" --root-index "$ROOT_INDEX" \
+          --summary "$summary"
+        echo "current=$(jq -r .current "$summary")" >> "$GITHUB_OUTPUT"
+        echo "carried=$(jq -r .carried "$summary")" >> "$GITHUB_OUTPUT"
