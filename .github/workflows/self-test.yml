@@ -259,6 +259,14 @@ jobs:
         shell: bash
         run: node --test .github/workflows/__tests__/deploy-environment.test.mjs
 
+      # The Cloudflare Workers static-assets target (FUT-4704): optional inputs
+      # with empty defaults, one Environment and one queue per environment and
+      # app, the exact wrangler pin, the carry-over archive saved only after a
+      # deploy, and the plan, Worker config and build-env shell bodies run for real.
+      - name: Cloudflare static assets wiring
+        shell: bash
+        run: node --test .github/workflows/__tests__/cloudflare-static-assets.test.mjs
+
       # A reset mid-pull is retried inside the deploy, which keeps what it pulled (FUT-4848).
       - name: Deploy pull retry
         shell: bash
@@ -522,6 +530,19 @@ jobs:
       - name: CD reproducible images
         shell: bash
         run: node --test scripts/deploy/__tests__/discover-reproducible.test.mjs
+
+      # discover.sh carrying a static's `deploy.worker` and `build.headers` into
+      # the statics matrix, with `worker: null` keeping a static on Pages.
+      - name: CD static worker discovery
+        shell: bash
+        run: node --test scripts/deploy/__tests__/discover-static-worker.test.mjs
+
+      # The static-assets stage, deploy after deploy on real files: maps left
+      # out, _headers at the root, earlier releases carried for `days`, the
+      # 20,000-file bound dropping the oldest retirements first.
+      - name: Static assets stage
+        shell: bash
+        run: node --test scripts/deploy/__tests__/static-assets-stage.test.mjs
 
       # One runner-host slot, run for real against stub curl/docker: the JIT
       # registration a consumer's `CI_RUNNER` label has to match, the isolation

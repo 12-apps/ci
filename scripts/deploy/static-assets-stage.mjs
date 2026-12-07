@@ -15,8 +15,9 @@
 //      there, unchanged (their rules name the full served path).
 //   3. Carries the previous releases' files from the archive (`--archive-in`):
 //      a tab opened before this deploy still asks for its old hashed chunks,
-//      and the Workers API never hands old files back. A file stays for
-//      `--days` after the first deploy that no longer shipped it, then goes.
+//      and the Workers API never hands old files back. A file stays for less
+//      than `--days` after the first deploy that no longer shipped it, then
+//      goes (`--days 0` carries nothing).
 //   4. Bounds the upload at `--max-files` (Cloudflare's 20,000 files per Worker
 //      version): the carried files retired LONGEST ago are dropped first. The
 //      current build alone above the bound fails (exit 1): that build cannot
@@ -168,7 +169,7 @@ export function stage(opts, warn = (m) => process.stderr.write(`::warning::${m}\
   for (const [p, entry] of Object.entries(old)) {
     if (!safeEntry(p) || current.has(p)) continue;
     const r = entry && Number.isInteger(entry.retiredAt) ? entry.retiredAt : now;
-    if (now - r > days * DAY) { summary.expired++; continue; }
+    if (now - r >= days * DAY) { summary.expired++; continue; }
     const from = path.join(archiveIn, "files", p);
     if (!existsSync(from)) { summary.missing++; continue; }
     candidates.push({ p, retiredAt: r, from });
