@@ -211,9 +211,18 @@ jobs:
   # oldest first): a lost archive costs only the carry-over of that one deploy,
   # and the consumer's chunk-reload fallback covers it.
   #
-  # One queue per environment and app: the archive is read, extended and
-  # written back, so two deploys of one Worker must never interleave, and a
-  # QA deploy never waits on prod's. Never cancelled mid-upload.
+  # The key is `cf-assets/<environment>/<worker name><suffix>/<run>-<attempt>`,
+  # and restore matches by PREFIX. Each part is slash-free (checked below:
+  # a Worker name is [a-z0-9-], an environment may not hold `/`) and ends at a
+  # `/`, so no Worker's prefix is a prefix of another's: prod's `client` never
+  # restores QA's `client-qa`, nor `client` a `client-legacy`. No environment
+  # is the empty segment (`cf-assets//client/`), distinct from any named one.
+  #
+  # One queue per environment and Worker, keyed the same way: the archive is
+  # read, extended and written back, so two deploys of one Worker must never
+  # interleave, and a QA deploy never waits on prod's. `cancel-in-progress:
+  # false` means nothing is cancelled mid-upload; GitHub still replaces a run
+  # that is only QUEUED in the group by a newer one.
   deploy-assets:
     name: Deploy static assets · ${{ matrix.app }}
     needs: [validate-secrets, plan]
@@ -224,16 +233,32 @@ jobs:
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: 20
     concurrency:
-      group: cf-assets-${{ inputs.environment || 'default' }}-${{ matrix.app }}
+      group: cf-assets/${{ inputs.environment }}/${{ matrix.worker.name }}${{ inputs.worker_name_suffix }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.plan.outputs.assets) }}
     env:
-      # The archive's cache key: environment + the deployed Worker's full name.
-      ARCHIVE_KEY: cf-assets-${{ inputs.environment || 'default' }}-${{ matrix.worker.name }}${{ inputs.worker_name_suffix }}-
+      # The archive's cache key prefix: environment + the deployed Worker's
+      # full name, each a slash-free segment ended by `/` (see above).
+      ARCHIVE_KEY: cf-assets/${{ inputs.environment }}/${{ matrix.worker.name }}${{ inputs.worker_name_suffix }}/
     steps:
+      # The key's prefix-freedom rests on these two shapes, so they are checked
+      # before anything is restored: a Worker name Cloudflare would accept, and
+      # an environment name with no `/`.
+      - name: Check the archive key parts
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          WORKER_NAME: ${{ matrix.worker.name }}${{ inputs.worker_name_suffix }}
+        run: |
+          if ! [[ "$WORKER_NAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+            echo "::error::Worker name '$WORKER_NAME' must be lowercase letters, digits and inner dashes (at most 63)"; exit 1
+          fi
+          if [[ "$ENVIRONMENT" == */* ]]; then
+            echo "::error::environment '$ENVIRONMENT' must not contain '/': it is a segment of the archive key"; exit 1
+          fi
       - name: Download static artifact
         uses: actions/download-artifact@v4
         with:

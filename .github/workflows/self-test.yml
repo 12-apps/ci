@@ -261,7 +261,8 @@ jobs:
 
       # The Cloudflare Workers static-assets target (FUT-4704): optional inputs
       # with empty defaults, one Environment and one queue per environment and
-      # app, the exact wrangler pin, the carry-over archive saved only after a
+      # Worker, an archive key no other Worker's restore can match by prefix,
+      # the exact wrangler pin, the carry-over archive saved only after a
       # deploy, and the plan, Worker config and build-env shell bodies run for real.
       - name: Cloudflare static assets wiring
         shell: bash

@@ -46,9 +46,9 @@ test("cd.yml hands the adapter its environment and suffix, queues per environmen
   assert.match(cf, /vars\.ENABLE_DEPLOY_CLOUDFLARE == 'true'/);
 });
 
-test("each Workers static-assets app queues on its own per environment, never cancelled", () => {
+test("each Workers static-assets Worker queues on its own per environment, never cancelled mid-upload", () => {
   const assets = job(adapter, "deploy-assets");
-  assert.match(assets, /group: cf-assets-\$\{\{ inputs\.environment \|\| 'default' \}\}-\$\{\{ matrix\.app \}\}\n/);
+  assert.match(assets, /group: cf-assets\/\$\{\{ inputs\.environment \}\}\/\$\{\{ matrix\.worker\.name \}\}\$\{\{ inputs\.worker_name_suffix \}\}\n/);
   assert.match(assets, /cancel-in-progress: false/);
 });
 
@@ -76,12 +76,55 @@ test("the archive is restored before the stage and saved only after the deploy",
   // Default step condition (success()): a failed deploy never overwrites the archive.
   assert.doesNotMatch(assets.slice(deploy), /\n        if: /);
   // One key prefix for restore and save: environment + full Worker name.
-  assert.match(assets, /ARCHIVE_KEY: cf-assets-\$\{\{ inputs\.environment \|\| 'default' \}\}-\$\{\{ matrix\.worker\.name \}\}\$\{\{ inputs\.worker_name_suffix \}\}-\n/);
+  assert.match(assets, /ARCHIVE_KEY: cf-assets\/\$\{\{ inputs\.environment \}\}\/\$\{\{ matrix\.worker\.name \}\}\$\{\{ inputs\.worker_name_suffix \}\}\/\n/);
+  assert.ok(at("- name: Check the archive key parts") < restore, "the key parts are checked before the restore");
   assert.match(assets, /restore-keys: \$\{\{ env\.ARCHIVE_KEY \}\}\n/);
   assert.equal(assets.match(/key: \$\{\{ env\.ARCHIVE_KEY \}\}\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/g)?.length, 2);
   assert.match(assets, /max-files: '20000'/);
   // The root shell copy is for a prefixed SPA only.
   assert.match(assets, /root-index: \$\{\{ matrix\.worker\.notFoundHandling == 'single-page-application' && matrix\.worker\.pathPrefix != '' && 'yes' \|\| 'no' \}\}\n/);
+});
+
+/** The archive key prefix as the runner renders it from the ARCHIVE_KEY template. */
+function archivePrefix(environment, worker, suffix) {
+  const tpl = job(adapter, "deploy-assets").match(/\n      ARCHIVE_KEY: ([^\n]*)\n/)[1];
+  return tpl
+    .replace("${{ inputs.environment }}", environment)
+    .replace("${{ matrix.worker.name }}", worker)
+    .replace("${{ inputs.worker_name_suffix }}", suffix);
+}
+
+/** Whether the "Check the archive key parts" step accepts this environment and Worker. */
+function keyPartsAccepted(environment, worker, suffix) {
+  const r = spawnSync("bash", ["-c", runBlock(adapter, "Check the archive key parts")], {
+    env: { PATH: process.env.PATH, ENVIRONMENT: environment, WORKER_NAME: `${worker}${suffix}` }, encoding: "utf8",
+  });
+  return r.status === 0;
+}
+
+test("no accepted environment/Worker pair has a restore prefix that is a prefix of another's", () => {
+  const envs = ["", "qa", "prod", "default", "q", "qa-a", "a/b", "a"];
+  const workers = ["client", "client-qa", "client-legacy", "clien", "b", "b-c", "Client", "a/b", "-x"];
+  const suffixes = ["", "-qa", "-legacy", "/x"];
+  const seen = new Map(); // prefix -> the Worker it belongs to
+  for (const e of envs) for (const w of workers) for (const x of suffixes) {
+    if (!keyPartsAccepted(e, w, x)) continue;
+    // `client` + `-qa` and `client-qa` + `` ARE the same Worker: same archive, rightly.
+    seen.set(archivePrefix(e, w, x), `${e}|${w}${x}`);
+  }
+  assert.ok(seen.size > 20, `the sweep covers enough pairs (${seen.size})`);
+  const keys = [...seen.keys()];
+  const clashes = [];
+  for (const a of keys) for (const b of keys) {
+    if (a !== b && `${b}123-1`.startsWith(a)) clashes.push(`${seen.get(a)} restores ${seen.get(b)}`);
+  }
+  assert.deepEqual(clashes, []);
+  // The review's own case, and the refused shapes.
+  assert.ok(!archivePrefix("", "client", "-qa").startsWith(archivePrefix("", "client", "")));
+  assert.equal(keyPartsAccepted("a/b", "client", ""), false);
+  assert.equal(keyPartsAccepted("qa", "Client", ""), false);
+  assert.equal(keyPartsAccepted("qa", "client", "/x"), false);
+  assert.equal(keyPartsAccepted("qa", "client-", ""), false);
 });
 
 test("post-cd fires after a static-assets deploy too", () => {
@@ -155,6 +198,11 @@ test("a malformed or reserved static_build_env line fails, naming the line, neve
     ["GITHUB_TOKEN=secret-value", /line 1 sets GITHUB_TOKEN/],
     ["SENTRY_AUTH_TOKEN=secret-value", /line 1 sets SENTRY_AUTH_TOKEN/],
     ["PATH=/tmp", /line 1 sets PATH/],
+    ["BASH_ENV=/tmp/x", /line 1 sets BASH_ENV/],
+    ["LD_PRELOAD=/tmp/x.so", /line 1 sets LD_PRELOAD/],
+    ["NODE_OPTIONS=--require=/tmp/x", /line 1 sets NODE_OPTIONS/],
+    ["NODE_EXTRA_CA_CERTS=/tmp/ca", /line 1 sets NODE_EXTRA_CA_CERTS/],
+    ["HOME=/tmp", /line 1 sets HOME/],
   ]) {
     const r = exportEnv(value);
     assert.equal(r.status, 1, value);

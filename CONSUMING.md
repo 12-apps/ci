@@ -283,8 +283,10 @@ What one deploy uploads:
 - **The previous releases' files under `carryDir`**, so a tab opened before the
   deploy still loads its old hashed chunks. The Workers API never hands old
   files back, so each deploy saves an archive to the GitHub Actions cache (key
-  `cf-assets-<environment|default>-<worker name><suffix>-<run>`) and the next
-  one restores the newest. **The bound:** a file stays for less than
+  `cf-assets/<environment>/<worker name><suffix>/<run>-<attempt>`; each part
+  is slash-free, so one Worker's archive is never restored for another) and the
+  next one restores the newest. Actions caches are scoped to the ref: a deploy
+  from a tag or another branch neither reads nor feeds `main`'s archive. **The bound:** a file stays for less than
   `carryDays` after the first deploy that no longer shipped it; `.br`/`.gz`
   twins and maps are never archived; and the upload never exceeds the 20,000
   files of one Worker version: carried files retired longest ago are dropped
@@ -298,7 +300,7 @@ Per environment, `cd.yml` takes (all optional, empty by default):
 
 | Input / secret | What it does |
 |---|---|
-| `environment` | the GitHub Environment the adapter binds to, so QA and prod read their own `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`; also keys the archive and the queue (`deploy-cloudflare-<env>`, and one per app inside) |
+| `environment` | the GitHub Environment the adapter binds to, so QA and prod read their own `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`; also keys the archive and the queue (`deploy-cloudflare-<env>`, and one per Worker inside; nothing is cancelled mid-upload, a run still queued is replaced by a newer one). Must not contain `/` |
 | `cloudflare_worker_suffix` | appended to every Worker name (`-qa`), when two environments share one account |
 | `static_build_env` | `KEY=value` lines exported to every static build (`SENTRY_ORG`, `SENTRY_RELEASE=${{ github.sha }}`, a build number, the site's origins). Non-secret only; a runner or credential name is refused |
 | secret `NPM_TOKEN` | handed to the static build's `pnpm install` as `NODE_AUTH_TOKEN` when set (a restricted package in the workspace otherwise 404s it) |

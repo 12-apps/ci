@@ -976,7 +976,7 @@ install. Nothing carried old hashed assets across a deploy; future-pay's droplet
 
 **Method:** a static whose descriptor names `deploy.worker` is split off by the adapter's new
 `plan` job to `deploy-assets`: download the artifact, restore the newest carry-over archive from
-the Actions cache (`cf-assets-<env>-<worker>-`), stage (`static-assets-stage`: maps out,
+the Actions cache (`cf-assets/<env>/<worker>/`), stage (`static-assets-stage`: maps out,
 `_headers`/`_redirects` to the root, earlier files carried for less than `carryDays`, 20,000-file
 bound dropping the oldest retirements first), write an assets-only `wrangler.json`, `wrangler
 deploy` pinned to 4.171.1, then save the new archive (only after a successful deploy). Every
@@ -999,6 +999,10 @@ unchanged.
 - Reading the diff for "what input makes this lie": a prefixed single-page app had no shell at
   `/index.html`, where the `single-page-application` fallback looks, so every deep link under
   `/admin/` would have 404'd. The stage now copies it there (`root-index`), tested.
+- Review round 1: the first key, `cf-assets-<env|default>-<worker><suffix>-`, was ambiguous under
+  prefix matching (prod's `client` restored QA's `client-qa` archive). The key is now slash-separated
+  segments, each checked slash-free before the restore, with a test that no two accepted
+  (environment, Worker) pairs give keys where one is a prefix of the other.
 - `job-timeouts` caught the new `plan` job at a 5-minute bound (below its 10-minute floor) on the
   first run; raised to 10.
 - Not measured: a real deploy. `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` do not exist yet in

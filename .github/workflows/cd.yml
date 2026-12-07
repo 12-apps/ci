@@ -523,7 +523,7 @@ jobs:
               echo "::error::static_build_env line $n is not KEY=value"; exit 1
             fi
             case "$key" in
-              GITHUB_* | RUNNER_* | ACTIONS_* | NODE_OPTIONS | NODE_AUTH_TOKEN | NPM_TOKEN | SENTRY_AUTH_TOKEN | PATH)
+              GITHUB_* | RUNNER_* | ACTIONS_* | NODE_OPTIONS | NODE_EXTRA_CA_CERTS | NODE_AUTH_TOKEN | NPM_TOKEN | SENTRY_AUTH_TOKEN | PATH | HOME | BASH_ENV | LD_PRELOAD)
                 echo "::error::static_build_env line $n sets $key, which the runner or a secret owns"; exit 1 ;;
             esac
             printf '%s\n' "$line" >> "$GITHUB_ENV"
