@@ -991,11 +991,14 @@ unchanged.
   (`workflow-permissions`, `job-timeouts`, `run-body-interpolation`, `runner-selection`,
   `major-pin-refs`, `declared-inputs`, `reusable-workflow-refs`, `falsy-and-or`,
   `pnpm-cache-warm-store`, `matrix-zero-guard`, `deploy-environment`, `discover-reproducible`):
-  **214/214**. Before the change the twelve existing suites: 185/185.
+  **215/215**. Before the change the twelve existing suites: 185/185.
 - Counterexamples, each a one-line mutation of the shipped code: maps kept (2 cases fail),
   `_headers` not moved to the root (4), the file bound keeping the oldest instead of the newest
   retirements (3), wrangler pinned to a range `'4'` (1), the archive saved on `always()` (1),
   `NODE_AUTH_TOKEN` exported even when empty (1), `deploy.worker` ignored by discovery (2).
+- Reading the diff for "what input makes this lie": a prefixed single-page app had no shell at
+  `/index.html`, where the `single-page-application` fallback looks, so every deep link under
+  `/admin/` would have 404'd. The stage now copies it there (`root-index`), tested.
 - `job-timeouts` caught the new `plan` job at a 5-minute bound (below its 10-minute floor) on the
   first run; raised to 10.
 - Not measured: a real deploy. `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` do not exist yet in

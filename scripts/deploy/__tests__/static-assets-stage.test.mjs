@@ -59,6 +59,17 @@ test("the caller's _headers and _redirects are shipped at the assets root, uncha
   assert.deepEqual(Object.keys(manifest(admin.archive)), ["admin/assets/x.js"]);
 });
 
+test("a prefixed SPA gets its shell at /index.html too, only when asked", () => {
+  const spa = deploy({ "index.html": "shell", "assets/a.js": "a" }, { prefix: "admin", rootIndex: true });
+  assert.deepEqual(spa.uploaded, ["admin/assets/a.js", "admin/index.html", "index.html"]);
+  assert.equal(readFileSync(path.join(spa.out, "index.html"), "utf8"), "shell");
+  assert.ok(!("index.html" in manifest(spa.archive)));
+  const plain = deploy({ "index.html": "shell" }, { prefix: "admin" });
+  assert.deepEqual(plain.uploaded, ["admin/index.html"]);
+  const root = deploy({ "index.html": "shell" }, { rootIndex: true });
+  assert.deepEqual(root.uploaded, ["index.html"], "no prefix: nothing to copy");
+});
+
 test("a nested _headers is an ordinary file, not moved", () => {
   const r = deploy({ "index.html": "i", "docs/_headers": "x" }, { prefix: "app" });
   assert.deepEqual(r.uploaded, ["app/docs/_headers", "app/index.html"]);
@@ -164,6 +175,7 @@ test("usage errors are one line and exit 2", () => {
     [[...base, "--carry-dir", "a//b"], /--carry-dir must be a plain relative path/],
     [["--out", "o", "--archive-out", "a"], /--build is required/],
     [[...base, "--summary"], /--summary needs a value/],
+    [[...base, "--root-index", "true"], /--root-index must be yes or no/],
   ]) {
     assert.throws(() => parseArgs(argv), (e) => e instanceof UsageError && msg.test(e.message), argv.join(" "));
   }

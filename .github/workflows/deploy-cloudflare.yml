@@ -256,6 +256,9 @@ jobs:
           carry-dir: ${{ matrix.worker.carryDir }}
           days: ${{ matrix.worker.carryDays }}
           max-files: '20000'
+          # A prefixed SPA's shell must sit at /index.html, where the
+          # single-page-application fallback looks for it.
+          root-index: ${{ matrix.worker.notFoundHandling == 'single-page-application' && matrix.worker.pathPrefix != '' && 'yes' || 'no' }}
       - name: Write the Worker config
         shell: bash
         env:

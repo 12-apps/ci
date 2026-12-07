@@ -12,7 +12,10 @@
 //      map is uploaded to Sentry by the caller's own build, never served.
 //   2. Keeps the caller's `_headers` and `_redirects`: Workers reads them only
 //      from the ROOT of the assets directory, so with a prefix they move up
-//      there, unchanged (their rules name the full served path).
+//      there, unchanged (their rules name the full served path). With
+//      `--root-index yes` the build's `index.html` is also copied to the root:
+//      single-page-application fallback serves `/index.html`, never
+//      `/<prefix>/index.html`, so a prefixed SPA needs its shell there.
 //   3. Carries the previous releases' files from the archive (`--archive-in`):
 //      a tab opened before this deploy still asks for its old hashed chunks,
 //      and the Workers API never hands old files back. A file stays for less
@@ -43,7 +46,7 @@ export function parseArgs(argv) {
   const flags = {
     "--build": "build", "--out": "out", "--archive-in": "archiveIn", "--archive-out": "archiveOut",
     "--prefix": "prefix", "--carry-dir": "carryDir", "--days": "days", "--max-files": "maxFiles",
-    "--now": "now", "--summary": "summary",
+    "--now": "now", "--summary": "summary", "--root-index": "rootIndex",
   };
   const o = {};
   for (let i = 0; i < argv.length; i += 2) {
@@ -73,7 +76,14 @@ export function parseArgs(argv) {
     maxFiles: int("--max-files", o.maxFiles ?? DEFAULTS.maxFiles, 1, 1000000),
     now: o.now === undefined ? Math.floor(Date.now() / 1000) : int("--now", o.now, 0, 2 ** 40),
     summary: o.summary ?? "",
+    rootIndex: yesNo(o.rootIndex ?? "no", "--root-index"),
   };
+}
+
+function yesNo(v, name) {
+  if (v === "yes") return true;
+  if (v === "no") return false;
+  throw new UsageError(`${name} must be yes or no, not '${v}'`);
 }
 
 /** A relative posix path with no leading/trailing slash; `..` or an absolute path is refused. */
@@ -141,7 +151,7 @@ export function readManifest(archiveIn, warn) {
  * returns `{ ok: false }` when the current build alone exceeds the bound.
  */
 export function stage(opts, warn = (m) => process.stderr.write(`::warning::${m}\n`)) {
-  const { build, out, archiveIn, archiveOut, prefix, carryDir, days, maxFiles, now } = opts;
+  const { build, out, archiveIn, archiveOut, prefix, carryDir, days, maxFiles, now, rootIndex = false } = opts;
   if (!existsSync(build) || !lstatSync(build).isDirectory()) throw new UsageError(`--build '${build}' is not a directory`);
   if (!emptyOrAbsent(out)) throw new UsageError(`--out '${out}' already holds files`);
   if (!emptyOrAbsent(archiveOut)) throw new UsageError(`--archive-out '${archiveOut}' already holds files`);
@@ -157,6 +167,11 @@ export function stage(opts, warn = (m) => process.stderr.write(`::warning::${m}\
     const dest = join(prefix, rel);
     plan.push([path.join(build, rel), dest]);
     current.add(dest);
+    if (rootIndex && prefix && rel === "index.html") {
+      plan.push([path.join(build, rel), "index.html"]);
+      current.add("index.html");
+      summary.rootFiles.push("index.html");
+    }
   }
   summary.current = current.size;
   if (current.size > maxFiles) {

@@ -37,6 +37,12 @@ inputs:
     description: "Files one Worker version may hold (Cloudflare's limit)."
     required: false
     default: '20000'
+  root-index:
+    description: >-
+      yes: also copy the build's index.html to the upload root, for a prefixed
+      single-page app (the SPA fallback serves /index.html). no: never.
+    required: false
+    default: 'no'
 
 outputs:
   current:
@@ -60,11 +66,12 @@ runs:
         CARRY_DIR: ${{ inputs.carry-dir }}
         DAYS: ${{ inputs.days }}
         MAX_FILES: ${{ inputs.max-files }}
+        ROOT_INDEX: ${{ inputs.root-index }}
       run: |
         summary="$RUNNER_TEMP/static-assets-stage.json"
         node "$GITHUB_ACTION_PATH/../../../scripts/deploy/static-assets-stage.mjs" \
           --build "$BUILD" --out "$OUT" --archive-in "$ARCHIVE_IN" --archive-out "$ARCHIVE_OUT" \
-          --prefix "$PREFIX" --carry-dir "$CARRY_DIR" --days "$DAYS" --max-files "$MAX_FILES" \
+          --prefix "$PREFIX" --carry-dir "$CARRY_DIR" --days "$DAYS" --max-files "$MAX_FILES" --root-index "$ROOT_INDEX" \
           --summary "$summary"
         echo "current=$(jq -r .current "$summary")" >> "$GITHUB_OUTPUT"
         echo "carried=$(jq -r .carried "$summary")" >> "$GITHUB_OUTPUT"

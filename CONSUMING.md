@@ -276,6 +276,10 @@ What one deploy uploads:
   build). Workers reads them only at the root of the assets directory, so under
   a `pathPrefix` they move up there unchanged: write their rules with the full
   served path (`/admin/assets/*`).
+- **A prefixed single-page app's shell at `/index.html` as well**: the
+  `single-page-application` fallback serves the root `index.html`, never
+  `/<pathPrefix>/index.html`, so with both set the build's `index.html` is also
+  copied there. Route only the app's paths to its Worker.
 - **The previous releases' files under `carryDir`**, so a tab opened before the
   deploy still loads its old hashed chunks. The Workers API never hands old
   files back, so each deploy saves an archive to the GitHub Actions cache (key

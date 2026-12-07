@@ -80,6 +80,8 @@ test("the archive is restored before the stage and saved only after the deploy",
   assert.match(assets, /restore-keys: \$\{\{ env\.ARCHIVE_KEY \}\}\n/);
   assert.equal(assets.match(/key: \$\{\{ env\.ARCHIVE_KEY \}\}\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/g)?.length, 2);
   assert.match(assets, /max-files: '20000'/);
+  // The root shell copy is for a prefixed SPA only.
+  assert.match(assets, /root-index: \$\{\{ matrix\.worker\.notFoundHandling == 'single-page-application' && matrix\.worker\.pathPrefix != '' && 'yes' \|\| 'no' \}\}\n/);
 });
 
 test("post-cd fires after a static-assets deploy too", () => {
