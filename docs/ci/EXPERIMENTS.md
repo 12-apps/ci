@@ -956,3 +956,72 @@ pre-push) is the first consumer run.
 
 **Revert if:** a consumer's static gates job fails one of the four steps where the heredoc would
 have passed, or the action is not found at `@v2`. Rollback: revert this PR; `v2` moves back.
+
+## E-017 — A static app ships as Workers static assets, with its previous releases carried (FUT-4704)
+
+**Date:** 2026-12-07 · **Status:** Open — not a decision. Engine wiring proven locally; the first
+real deploy is the consumer's QA cutover (future-pay FUT-4706, burn-down `bd:fronts-cloudflare-8`)
+
+**Question:** can a static app deploy as an assets-only Cloudflare Worker instead of a Pages
+project, with per-environment secrets and build inputs, without serving source maps, without
+dropping the caller's `_headers`, and without breaking a tab opened before the deploy (its lazy
+chunks gone), while every existing caller sees no change?
+
+**Baseline:** `deploy-cloudflare.yml` deployed statics only as Pages (`pages deploy ./cf-out`),
+wrangler at wrangler-action's default, one concurrency group for every environment, no
+`environment` binding (repository-level `CLOUDFLARE_*` only). `cd.yml`'s `build-static` took no
+env, no build input and no npm token, so a workspace holding a restricted package 404'd its
+install. Nothing carried old hashed assets across a deploy; future-pay's droplet does it in Caddy
+(`caddy/spa-asset-archive.sh`, 7 days).
+
+**Method:** a static whose descriptor names `deploy.worker` is split off by the adapter's new
+`plan` job to `deploy-assets`: download the artifact, restore the newest carry-over archive from
+the Actions cache (`cf-assets-<env>-<worker>-`), stage (`static-assets-stage`: maps out,
+`_headers`/`_redirects` to the root, earlier files carried for less than `carryDays`, 20,000-file
+bound dropping the oldest retirements first), write an assets-only `wrangler.json`, `wrangler
+deploy` pinned to 4.171.1, then save the new archive (only after a successful deploy). Every
+adapter job binds `environment`; `deploy-assets` queues per environment and app. `build-static`
+gains `static_build_env`, `NPM_TOKEN` as `NODE_AUTH_TOKEN`, `SENTRY_AUTH_TOKEN` in the build's env
+and a descriptor `build.headers` copy. Statics without `deploy.worker` take the Pages job,
+unchanged.
+
+**Results:**
+- `node --test` over the three new suites (`cloudflare-static-assets`, `discover-static-worker`,
+  `static-assets-stage`) and the existing suites that read the changed files
+  (`workflow-permissions`, `job-timeouts`, `run-body-interpolation`, `runner-selection`,
+  `major-pin-refs`, `declared-inputs`, `reusable-workflow-refs`, `falsy-and-or`,
+  `pnpm-cache-warm-store`, `matrix-zero-guard`, `deploy-environment`, `discover-reproducible`):
+  **214/214**. Before the change the twelve existing suites: 185/185.
+- Counterexamples, each a one-line mutation of the shipped code: maps kept (2 cases fail),
+  `_headers` not moved to the root (4), the file bound keeping the oldest instead of the newest
+  retirements (3), wrangler pinned to a range `'4'` (1), the archive saved on `always()` (1),
+  `NODE_AUTH_TOKEN` exported even when empty (1), `deploy.worker` ignored by discovery (2).
+- `job-timeouts` caught the new `plan` job at a 5-minute bound (below its 10-minute floor) on the
+  first run; raised to 10.
+- Not measured: a real deploy. `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` do not exist yet in
+  the consumer, and `ENABLE_DEPLOY_CLOUDFLARE` is off.
+
+**Why:** the Workers API never returns an earlier version's files, so the only place the previous
+release's chunks can come from is something this pipeline kept. The Actions cache needs no new
+credential or bucket, is bounded by GitHub's 7-day eviction on top of the stage's own `carryDays`,
+and a lost entry costs one deploy its carry-over, which the consumer's chunk-reload fallback
+covers. Sizing (consumer triage, 2026-12-07): a storefront build renames ~173 of ~199 files, so 7
+daily deploys carry ~1,200 files per app, far under 20,000.
+
+**Regression watch:** `cloudflare-static-assets.test.mjs` (inputs optional and empty by default,
+environment binding, per-app queue, exact wrangler pin, restore → stage → deploy → save order),
+`static-assets-stage.test.mjs` (maps, root files, carry dates, the bound), and
+`discover-static-worker.test.mjs` (`worker: null` keeps a static on Pages). A change that makes a
+Pages static reach `deploy-assets`, or saves the archive before or without a successful deploy,
+goes red there.
+
+**Verdict:** at the consumer's first QA deploy through the target (future-pay FUT-4706), on or
+before 2027-01-15: the deploy succeeds; a tab opened on release N loads a lazy chunk after release
+N+1 is live; `/assets/*.map` answers 404; the `_headers` rules are on the responses; the stage's
+summary line reports the carried count. Kept or reverted in an addendum with those run ids.
+
+**Revert if:** the QA deploy fails in `deploy-assets` for a reason the inputs cannot fix, a map is
+served, or a carried chunk 404s within `carryDays`. Rollback: the consumer removes `deploy.worker`
+from its descriptors (its statics return to Pages, or it leaves `ENABLE_DEPLOY_CLOUDFLARE` off), or
+this change is reverted and `v2` moves back. Nothing is live before the consumer sets the flag and
+the secrets, so there is no deadline at which the test silently becomes the configuration.
