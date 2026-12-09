@@ -204,11 +204,51 @@ disk_down() {
   rm -f "$img"
 }
 
+# ── the slot's own pnpm store (FUT-6459) ─────────────────────────────────────
+# Every job used to download all of future-pay's ~1900 packages from npm, about
+# 500 MB, which was 61% of the fleet's inbound bytes (and so of the ACKs AWS
+# bills as egress). The image's warm store could not replace it: mounted on its
+# own path it is another mount than the workspace, so pnpm copied every file
+# and the install got slower (30-61 s against 13.6 s, 2026-09-25).
+#
+# So a slot that keeps a store mounts ONE host directory as the whole work
+# folder, with the store inside it: store and node_modules share a mount and
+# pnpm hardlinks. The store outlives the job; nothing else does — the rest of
+# the directory is removed before and after every job. The first job of a slot
+# downloads as before, every later job on that host reuses what it fetched.
+# CI_RUNNER_PNPM_KEEP_SLOTS lists the slots that keep one (default 1: on a
+# two-slot host slot 2 is the control arm), `all` for every slot, empty for
+# none.
+# Never with a per-job disk, whose work folder is reformatted every job.
+keep_store=0
+if [[ -z "${CI_RUNNER_DISK:-}" ]]; then
+  case ",${CI_RUNNER_PNPM_KEEP_SLOTS-1}," in
+    ,all,) keep_store=1 ;;
+    *",${slot},"*) keep_store=1 ;;
+  esac
+fi
+work="${data_dir}/slot-${slot}-work"
+store_max_mb="${CI_RUNNER_PNPM_KEEP_MAX_MB:-16000}"
+work_reset() {
+  (( keep_store )) || return 0
+  mkdir -p "$work"
+  find "$work" -mindepth 1 -maxdepth 1 ! -name .pnpm-store -exec rm -rf {} + 2>/dev/null || true
+  # A store past its cap starts again empty: the disk is the slot's too.
+  local mb
+  [[ -d "$work/.pnpm-store" ]] || return 0
+  mb=$(du -sm "$work/.pnpm-store" 2>/dev/null | cut -f1) || true
+  if [[ -n "$mb" ]] && (( mb > store_max_mb )); then
+    log "pnpm store at ${mb} MB, over ${store_max_mb}: emptied"
+    rm -rf "$work/.pnpm-store"
+  fi
+}
+
 # Whatever happened — job done, crash, timeout, `systemctl stop` — nothing of
 # the job survives this slot.
 cleanup() {
   docker rm -f "$container" >/dev/null 2>&1 || true
   disk_down
+  work_reset
 }
 
 # A runner whose container ended deregisters itself (it is single-use) or is
@@ -379,6 +419,7 @@ watch_job() {
 
 run_one() {
   disk_up
+  work_reset
   local args=(run -d --name "$container" --privileged
     # Chromium dies on Docker's 64 MB default /dev/shm; GitHub's image has GBs.
     --shm-size 2g
@@ -397,7 +438,9 @@ run_one() {
   # The host's warm pnpm store (warm-pnpm-store.sh), shared by the slots:
   # pnpm's store is content-addressed and safe for concurrent installs, so a
   # job links from local disk what setup-node's cache would otherwise download.
-  if [[ -n "${CI_RUNNER_PNPM_STORE:-}" && -d "${CI_RUNNER_PNPM_STORE}" ]]; then
+  if (( keep_store )); then
+    args+=(--volume "${work}:/home/runner/work" --env npm_config_store_dir=/home/runner/work/.pnpm-store)
+  elif [[ -n "${CI_RUNNER_PNPM_STORE:-}" && -d "${CI_RUNNER_PNPM_STORE}" ]]; then
     args+=(--volume "${CI_RUNNER_PNPM_STORE}:/opt/pnpm-store" --env npm_config_store_dir=/opt/pnpm-store)
   fi
   local memory="${CI_RUNNER_MEMORY:-}" slots="${CI_RUNNER_SLOTS:-1}"

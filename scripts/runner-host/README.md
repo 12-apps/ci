@@ -257,6 +257,21 @@ Deleting the variable restores the download everywhere. A package added after
 the image was made is fetched from npm by the job, so the store only needs
 refreshing to stay fast, not to stay correct.
 
+**A slot keeps its own store (FUT-6459).** With the image's store off, every
+job downloaded all ~1900 packages from npm, about 500 MB: 61% of the fleet's
+inbound bytes on 2026-12-09, measured per host with nftables counters, and AWS
+bills the ACKs of that download as egress. So a slot listed in
+`CI_RUNNER_PNPM_KEEP_SLOTS` (default `1`; `all`, or empty for none) mounts one
+host directory, `/var/lib/ci-runner/slot-<n>-work`, as the whole work folder,
+with the store at `/home/runner/work/.pnpm-store` inside it. Store and
+node_modules share that mount, so pnpm hardlinks instead of copying, which is
+what made the image's store slow. The store outlives the job, and nothing else
+does: the rest of the directory is removed before and after every job. A
+store over `CI_RUNNER_PNPM_KEEP_MAX_MB` (16000) is emptied. The first job of a
+slot downloads as before, and every later job on that host reuses what it
+fetched. A per-job disk (`CI_RUNNER_DISK`) turns it off. On a two-slot host,
+slot 2 is left out by default: it is the control arm of the experiment.
+
 ## The switch, and how to undo it
 
 Every job in these reusable workflows says
