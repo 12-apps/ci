@@ -39,13 +39,14 @@ function setup({ failing = false, apiQueued = [] } = {}) {
   const queue = makeQueue({ ...db, table: "q", now: () => clock });
   const api = { reads: 0, ids: apiQueued };
   const launches = [];
+  const github = {
+    queuedJobIds: async () => { api.reads++; return api.ids; },
+    queuedJobs: async () => { api.reads++; return api.ids.length; },
+    idleRunners: async () => 0, lostJobs: async () => 0, rerunFailed: async () => {},
+  };
   const handler = makeScaler({
     secret: "s", label: "fp-ci", repo: "acme/app", slotsPerHost: 2, maxHosts: 10, now: () => clock, queue,
-    github: {
-      queuedJobIds: async () => { api.reads++; return api.ids; },
-      queuedJobs: async () => { api.reads++; return api.ids.length; },
-      idleRunners: async () => 0, lostJobs: async () => 0, rerunFailed: async () => {},
-    },
+    github: { queuedJobIds: (l) => github.queuedJobIds(l), queuedJobs: (l) => github.queuedJobs(l), idleRunners: (l) => github.idleRunners(l), lostJobs: (...a) => github.lostJobs(...a), rerunFailed: (r) => github.rerunFailed(r) },
     ec2: { hosts: async () => [], launch: async (t) => { launches.push(t.length); return t.map((_, i) => `i-${i}`); }, start: async (ids) => ids },
   });
   const deliver = async (action, id) => {
@@ -53,7 +54,8 @@ function setup({ failing = false, apiQueued = [] } = {}) {
     const res = await handler({ headers: { "x-github-event": "workflow_job", "x-hub-signature-256": `sha256=${createHmac("sha256", "s").update(body).digest("hex")}` }, body });
     return { status: res.statusCode, ...JSON.parse(res.body) };
   };
-  return { db, queue, api, launches, deliver, advance: (s) => { clock += s * 1000; } };
+  handler.github = github;
+  return { db, queue, api, launches, deliver, handler, advance: (s) => { clock += s * 1000; } };
 }
 
 test("queued puts the job on the table; in_progress and completed take it off", async () => {
@@ -114,4 +116,24 @@ test("when the table fails, the scaler reads the API as before and still launche
   assert.equal(r.status, 200);
   assert.equal(r.queued, 4);
   assert.deepEqual(s.launches, [2]);
+});
+
+test("a sweep launches for jobs whose delivery failed to evaluate (FUT-6459)", async () => {
+  const s = setup();
+  s.handler.github.idleRunners = async () => { throw new Error("GitHub 403: API rate limit exceeded"); };
+  await assert.rejects(s.deliver("queued", 41));
+  await assert.rejects(s.deliver("queued", 42));
+  assert.deepEqual(s.launches, []);
+  s.handler.github.idleRunners = async () => 0;
+  s.advance(300);
+  const swept = await s.handler.sweep();
+  assert.equal(swept.swept, true);
+  assert.deepEqual(s.launches, [1]);
+});
+
+test("a sweep of an empty table reads nothing from GitHub", async () => {
+  const s = setup();
+  assert.deepEqual(await s.handler.sweep(), { swept: false, reason: "queue empty" });
+  assert.equal(s.api.reads, 0);
+  assert.deepEqual(s.launches, []);
 });

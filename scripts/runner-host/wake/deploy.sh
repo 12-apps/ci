@@ -452,6 +452,20 @@ for _ in 1 2 3 4 5 6; do
 done
 [[ "$answer" == *pong* ]] || { echo "deploy: the function URL did not answer a signed ping: $answer" >&2; exit 1; }
 
+# ── sweep: evaluate what the queue still holds, every 5 minutes ─────────
+# Evaluations run on a delivery, and GitHub never resends a failed one: on
+# 2026-12-09 the jobs queued while the token's hourly limit was spent waited
+# 86 minutes for the next push (FUT-6459). The sweep (scale.mjs) reads nothing
+# from GitHub while the queue table is empty.
+rule="${fn}-sweep"
+rule_arn=$(aws events put-rule --name "$rule" --schedule-expression 'rate(5 minutes)' --state ENABLED \
+  --description "Re-evaluate the ${fn} queue (FUT-6459)" --query RuleArn)
+aws lambda add-permission --function-name "$fn" --statement-id events-sweep --action lambda:InvokeFunction \
+  --principal events.amazonaws.com --source-arn "$rule_arn" >/dev/null 2>&1 || true
+fn_arn=$(aws lambda get-function --function-name "$fn" --query Configuration.FunctionArn)
+jq -n --arg arn "$fn_arn" '[{Id: "sweep", Arn: $arn, Input: "{\"sweep\":true}"}]' > "$work/sweep-targets.json"
+aws events put-targets --rule "$rule" --targets "file://$work/sweep-targets.json" >/dev/null
+
 # ── webhook: the function creates it (token from SSM needs Webhooks: write) ─
 hook="not created (CREATE_WEBHOOK=0)"
 if [[ "${CREATE_WEBHOOK:-1}" == 1 ]]; then

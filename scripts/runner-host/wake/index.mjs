@@ -485,6 +485,7 @@ async function internal(event) {
     const state = await sweepSpend({ force: true });
     return { ...state, budget: budgetCfg.budget, cap: hostCap(state, budgetCfg) };
   }
+  if (event.sweep) return serve.sweep ? serve.sweep() : { error: "this mode has no sweep" };
   if (event.budget === "test-alert") return { delivered: await alert(`Test alert from the CI fleet (${env.RUNNER_LABEL}): the budget hook works.`) };
   return { error: "unknown internal call" };
 }
@@ -501,4 +502,4 @@ async function served(event) {
 }
 
 export const handler = async (event) =>
-  (event?.setup || event?.budget) && !event.requestContext ? internal(event) : served(event);
+  (event?.setup || event?.budget || event?.sweep) && !event.requestContext ? internal(event) : served(event);
