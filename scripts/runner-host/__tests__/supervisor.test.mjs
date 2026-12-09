@@ -142,6 +142,7 @@ function runOnce(env = {}, opts = {}) {
       CI_RUNNER_API: "https://api.test",
       CI_RUNNER_ONCE: "1",
       CI_RUNNER_STATE_DIR: dir,
+      CI_RUNNER_DATA_DIR: dir,
       CI_RUNNER_POLL_SECONDS: "0.2",
       ...env,
     },
@@ -242,13 +243,52 @@ test("memory `auto` is 90% of this host's RAM split across the slots, read at jo
 
 test("a warm pnpm store is shared into every job, and only when the host has one", () => {
   const store = mkdtempSync(path.join(tmpdir(), "pnpm-store-"));
-  const argv = dockerRun(runOnce({ CI_RUNNER_PNPM_STORE: store }).calls).argv;
+  const off = { CI_RUNNER_PNPM_KEEP_SLOTS: "" };
+  const argv = dockerRun(runOnce({ ...off, CI_RUNNER_PNPM_STORE: store }).calls).argv;
   assert.ok(argv.includes(`${store}:/opt/pnpm-store`), argv.join(" "));
   assert.ok(argv.includes("npm_config_store_dir=/opt/pnpm-store"), argv.join(" "));
   // Configured but missing on this host (an image made without one): no mount.
-  const missing = dockerRun(runOnce({ CI_RUNNER_PNPM_STORE: path.join(store, "gone") }).calls).argv;
+  const missing = dockerRun(runOnce({ ...off, CI_RUNNER_PNPM_STORE: path.join(store, "gone") }).calls).argv;
   assert.ok(!missing.some((a) => a.includes("/opt/pnpm-store")), missing.join(" "));
-  assert.ok(!dockerRun(runOnce({}).calls).argv.some((a) => a.includes("/opt/pnpm-store")));
+  assert.ok(!dockerRun(runOnce(off).calls).argv.some((a) => a.includes("/opt/pnpm-store")));
+});
+
+test("a slot that keeps a pnpm store mounts it inside the work folder, so pnpm hardlinks (FUT-6459)", () => {
+  const { calls, dir } = runOnce({});
+  const argv = dockerRun(calls).argv;
+  const work = path.join(dir, "slot-1-work");
+  assert.ok(argv.includes(`${work}:/home/runner/work`), argv.join(" "));
+  assert.ok(argv.includes("npm_config_store_dir=/home/runner/work/.pnpm-store"), argv.join(" "));
+  assert.ok(!argv.some((a) => a.includes("/opt/pnpm-store")), "the image's store is not mounted beside it");
+  // Slot 2 is the control arm by default; `all` takes it in.
+  const control = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2" }, { slot: "2" }).calls).argv;
+  assert.ok(!control.some((a) => a.includes(":/home/runner/work")), control.join(" "));
+  const all = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_KEEP_SLOTS: "all" }, { slot: "2" }).calls);
+  assert.ok(all.argv.some((a) => a.endsWith("slot-2-work:/home/runner/work")), all.argv.join(" "));
+});
+
+test("only the kept store survives a job: the rest of the work folder goes, and a store over its cap too", () => {
+  const { dir } = runOnce({});
+  const work = path.join(dir, "slot-1-work");
+  assert.ok(existsSync(work), "the slot's work folder exists");
+  mkdirSync(path.join(work, ".pnpm-store", "v10"), { recursive: true });
+  writeFileSync(path.join(work, ".pnpm-store", "v10", "blob"), "x");
+  mkdirSync(path.join(work, "app", "app"), { recursive: true });
+  writeFileSync(path.join(work, "app", "app", "checkout.txt"), "x");
+  writeFileSync(path.join(work, ".leftover"), "x");
+  const reset = (vars) => spawnSync("bash", ["-c", `
+    set -euo pipefail
+    slot=1 data_dir="$1" CI_RUNNER_DISK=""
+    log() { echo "$*" >&2; }
+    eval "$(sed -n '/^keep_store=0$/,/^}$/p' "$2")"
+    work_reset`, "_", dir, SCRIPT], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+  const kept = reset({});
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.ok(existsSync(path.join(work, ".pnpm-store", "v10", "blob")), "the store is kept");
+  assert.ok(!existsSync(path.join(work, "app")) && !existsSync(path.join(work, ".leftover")), "the job's files are gone");
+  const over = reset({ CI_RUNNER_PNPM_KEEP_MAX_MB: "-1" });
+  assert.equal(over.status, 0, over.stderr);
+  assert.ok(!existsSync(path.join(work, ".pnpm-store")), "a store over its cap is emptied");
 });
 
 test("the container is removed after the job, whatever it did", () => {
