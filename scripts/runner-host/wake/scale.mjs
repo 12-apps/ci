@@ -256,7 +256,7 @@ export function makeScaler({
     return decision;
   }
 
-  return async (event) => {
+  const handler = async (event) => {
     const headers = Object.fromEntries(Object.entries(event.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
     const raw = event.isBase64Encoded ? Buffer.from(event.body ?? "", "base64") : Buffer.from(event.body ?? "");
     // A function when the secret lives in SSM (index.mjs, WEBHOOK_SECRET_PARAMETER):
@@ -289,4 +289,18 @@ export function makeScaler({
     }
     return reply(200, "evaluated", await evaluate(payload.action === "queued" ? 1 : 0));
   };
+
+  // The sweep (index.mjs, `{ sweep: true }` every few minutes from EventBridge).
+  // Evaluations run only on a delivery, and GitHub never sends a failed one
+  // again: on 2026-12-09 the token's hourly limit ran out at 12:58 UTC, the
+  // deliveries of that minute failed, and the jobs they queued waited 86
+  // minutes, until the next push queued a job and its delivery evaluated
+  // (FUT-6459). The sweep evaluates whatever the table still holds, so a
+  // missed evaluation costs minutes, not the rest of the hour. An empty table
+  // reads nothing from GitHub.
+  handler.sweep = async () => {
+    if ((await kept("count", () => queue.count())) === 0) return { swept: false, reason: "queue empty" };
+    return { swept: true, ...(await evaluate(0)) };
+  };
+  return handler;
 }
