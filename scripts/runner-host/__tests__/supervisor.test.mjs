@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync, execFileSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, statSync, mkdirSync, mkdtempSync, openSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -289,6 +289,22 @@ test("only the kept store survives a job: the rest of the work folder goes, and 
   const over = reset({ CI_RUNNER_PNPM_KEEP_MAX_MB: "-1" });
   assert.equal(over.status, 0, over.stderr);
   assert.ok(!existsSync(path.join(work, ".pnpm-store")), "a store over its cap is emptied");
+});
+
+test("an empty slot store is seeded by hardlinks from the image's store, and never over a kept one (FUT-6459)", () => {
+  const seedDir = mkdtempSync(path.join(tmpdir(), "seed-"));
+  mkdirSync(path.join(seedDir, "v10", "files"), { recursive: true });
+  writeFileSync(path.join(seedDir, "v10", "files", "blob"), "x");
+  const { dir } = runOnce({ CI_RUNNER_PNPM_SEED: seedDir });
+  const seeded = path.join(dir, "slot-1-work", ".pnpm-store", "v10", "files", "blob");
+  assert.ok(existsSync(seeded), "the slot store holds the image's files");
+  assert.equal(statSync(seeded).ino, statSync(path.join(seedDir, "v10", "files", "blob")).ino, "hardlinked, not copied");
+  // The control slot is not seeded.
+  const control = runOnce({ CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_SEED: seedDir }, { slot: "2" });
+  assert.ok(!existsSync(path.join(control.dir, "slot-2-work")), "slot 2 keeps no store");
+  // No seed on this host: nothing is made, the job downloads.
+  const none = runOnce({ CI_RUNNER_PNPM_SEED: path.join(seedDir, "gone") });
+  assert.ok(!existsSync(path.join(none.dir, "slot-1-work", ".pnpm-store")));
 });
 
 test("the container is removed after the job, whatever it did", () => {

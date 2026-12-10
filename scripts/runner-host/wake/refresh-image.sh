@@ -157,6 +157,12 @@ ssm() {
   [[ "$status" == Success ]]
 }
 
+# ssm_one <instance> <one line of shell> → ssm with a script of that line
+ssm_one() {
+  printf '%s\n' "$2" > "$work/ssm-one.sh"
+  ssm "$1" "$work/ssm-one.sh" 120
+}
+
 wait_image() {
   local ami=$1 state
   for _ in $(seq 1 270); do
@@ -283,6 +289,26 @@ command -v aws >/dev/null || snap install aws-cli --classic
 export CI_RUNNER_SCOPE='repos/${REPOSITORY}' CI_RUNNER_LABELS='${RUNNER_LABEL}'"
 fi
 wait_ssm "$golden"
+# The image's pnpm store (FUT-6459): with PNPM_STORE_LOCKFILE, the packages the
+# consumer's lockfile pins are listed here, shipped compressed to the golden
+# host and added to the store by prepare-golden.sh. Each runner slot
+# hardlinks it into its own store (supervisor.sh), so a job downloads only
+# what changed since the image was made.
+store_cmd=""
+if [[ -n "${PNPM_STORE_LOCKFILE:-}" ]]; then
+  [[ -f "$PNPM_STORE_LOCKFILE" ]] || { log "PNPM_STORE_LOCKFILE ${PNPM_STORE_LOCKFILE} does not exist"; exit 1; }
+  node "$here/../pnpm-store-packages.mjs" "$PNPM_STORE_LOCKFILE" --skip-scope @12-apps > "$work/pnpm-packages.txt"
+  gzip -9c "$work/pnpm-packages.txt" | base64 -w0 > "$work/pnpm-packages.b64"
+  log "pnpm store: $(wc -l < "$work/pnpm-packages.txt") packages from ${PNPM_STORE_LOCKFILE}, $(wc -c < "$work/pnpm-packages.b64") bytes to ship"
+  # SendCommand caps one parameter's size, so the list goes over in pieces
+  # small enough for any of them (~20 KB for future-pay: 9 commands).
+  ssm_one "$golden" 'rm -f /root/pnpm-packages.b64'
+  while read -r piece; do
+    ssm_one "$golden" "printf %s '${piece}' >> /root/pnpm-packages.b64"
+  done < <(fold -w 2500 "$work/pnpm-packages.b64")
+  store_cmd="base64 -d /root/pnpm-packages.b64 | gunzip > /root/pnpm-packages.txt
+export PNPM_STORE_PACKAGES=/root/pnpm-packages.txt"
+fi
 cat > "$work/golden.sh" <<EOF
 set -e
 # install.sh starts the slots with the real token parameter and restarts the
@@ -300,6 +326,7 @@ cd /opt/src/ci
 git fetch -q origin "${ref}"
 git checkout -q --detach FETCH_HEAD
 git log --oneline -1
+${store_cmd}
 CI_RUNNER_TOKEN_PARAMETER='${TOKEN_PARAMETER:-/ci-runner/github-app-key}' ./scripts/runner-host/wake/prepare-golden.sh '${SLOTS_PER_HOST:-2}' > /root/golden.log 2>&1 || { tail -40 /root/golden.log; exit 1; }
 grep -E 'ready to image' /root/golden.log
 systemctl stop ci-runner-idle.timer ci-runner-idle.service 2>/dev/null || true
