@@ -342,8 +342,16 @@ if (( have < pool_size )); then
 fi
 
 # ── role: launch from THAT template, read the token, write own logs ─────────
+# Created only when IAM says it does not exist (NoSuchEntity). Any other
+# failure to read it stops here and names it: on 2026-12-10 the refresh's role
+# could not read ci-runner-scale-cpu, the AccessDenied read as "missing", and
+# the run died on CreateRole after three pools had been redeployed (FUT-6459).
 new_role=0
-if ! aws iam get-role --role-name "$role" >/dev/null 2>&1; then
+if ! role_err=$(aws iam get-role --role-name "$role" 2>&1 >/dev/null); then
+  if [[ "$role_err" != *NoSuchEntity* ]]; then
+    echo "deploy: cannot read the role ${role} (not creating it): ${role_err}" >&2
+    exit 1
+  fi
   aws iam create-role --role-name "$role" --tags Key=Project,Value=ci-runner \
     --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
   new_role=1
