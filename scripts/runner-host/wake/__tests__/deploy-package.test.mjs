@@ -79,3 +79,50 @@ test("a queue table the role cannot read is not created, and the deploy goes on"
   assert.match(r.stderr, /could not read the queue table ci-runner-queue-future-pay-ci/);
   assert.match(r.stdout, /done/);
 });
+
+// The scaler's role block, the same way: it creates the role only when IAM
+// says it is missing. On 2026-12-10 the refresh's role could not read
+// ci-runner-scale-cpu; the AccessDenied read as "missing" and the run died on
+// CreateRole after three pools were already redeployed (FUT-6459).
+function roleBlock(getRole) {
+  const start = deploy.indexOf("# Created only when IAM says it does not exist (NoSuchEntity).");
+  const end = deploy.indexOf("\n# The queue the webhooks keep", start);
+  assert.ok(start !== -1 && end !== -1, "the role block is where the test expects it");
+  const dir = mkdtempSync(join(tmpdir(), "deploy-role-"));
+  const calls = join(dir, "calls.log");
+  const script = `set -euo pipefail
+aws() {
+  echo "$*" >> "${calls}"
+  case "$*" in
+    *get-role*) ${getRole} ;;
+    *) return 0 ;;
+  esac
+}
+role=ci-runner-scale-cpu
+${deploy.slice(start, end)}
+echo "done new_role=$new_role"`;
+  const res = spawnSync("bash", ["-c", script], { encoding: "utf8" });
+  const log = existsSync(calls) ? readFileSync(calls, "utf8") : "";
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr, created: /create-role/.test(log) };
+}
+
+test("an existing scaler role is left alone", () => {
+  const r = roleBlock("return 0");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.created, false);
+  assert.match(r.stdout, /new_role=0/);
+});
+
+test("a missing scaler role is created", () => {
+  const r = roleBlock('echo "An error occurred (NoSuchEntity) when calling the GetRole operation: The role with name ci-runner-scale-cpu cannot be found." >&2; return 254');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.created, true);
+  assert.match(r.stdout, /new_role=1/);
+});
+
+test("a scaler role the deployer cannot read is not created, and the deploy stops naming it", () => {
+  const r = roleBlock('echo "An error occurred (AccessDenied) when calling the GetRole operation: not authorized to perform: iam:GetRole" >&2; return 254');
+  assert.notEqual(r.status, 0);
+  assert.equal(r.created, false);
+  assert.match(r.stderr, /cannot read the role ci-runner-scale-cpu \(not creating it\).*AccessDenied/);
+});
