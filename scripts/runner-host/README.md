@@ -272,6 +272,16 @@ slot downloads as before, and every later job on that host reuses what it
 fetched. A per-job disk (`CI_RUNNER_DISK`) turns it off. On a two-slot host,
 slot 2 is left out by default: it is the control arm of the experiment.
 
+**The image's store seeds it.** A host runs few jobs per slot before it stops
+(2026-12-10: 48 slot-1 jobs on 34 hosts), so a store filled by the slot alone
+cut only a third of the downloads; the jobs that reused it installed in 17 s
+against 44 s. So `runner-image-refresh.yml` with `pnpm_store_lockfile` lists
+the caller's lockfile (`pnpm-store-packages.mjs`, minus `@12-apps/*`), and
+`prepare-golden.sh` bakes those packages into `/var/lib/ci-runner/pnpm-store`.
+A slot's empty store is `cp -al` of it (`CI_RUNNER_PNPM_SEED`): the same
+filesystem, so nothing is copied, and the first job on a host reuses it too.
+`ci-runner-prewarm.service` reads it at boot, off the jobs' path.
+
 ## The switch, and how to undo it
 
 Every job in these reusable workflows says

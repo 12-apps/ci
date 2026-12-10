@@ -229,6 +229,12 @@ if [[ -z "${CI_RUNNER_DISK:-}" ]]; then
 fi
 work="${data_dir}/slot-${slot}-work"
 store_max_mb="${CI_RUNNER_PNPM_KEEP_MAX_MB:-16000}"
+# The image's store (prepare-golden.sh with PNPM_STORE_PACKAGES), hardlinked
+# into a slot's empty store: the same filesystem, so no byte is copied, and a
+# host's FIRST job reuses it too. A host runs ~1.4 jobs per slot before it
+# stops (2026-12-10: 48 slot-1 jobs on 34 hosts), so a store filled by the
+# slot alone saved only a third of the downloads (FUT-6459).
+seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 work_reset() {
   (( keep_store )) || return 0
   mkdir -p "$work"
@@ -240,6 +246,16 @@ work_reset() {
   if [[ -n "$mb" ]] && (( mb > store_max_mb )); then
     log "pnpm store at ${mb} MB, over ${store_max_mb}: emptied"
     rm -rf "$work/.pnpm-store"
+  fi
+}
+work_seed() {
+  (( keep_store )) || return 0
+  [[ -d "$seed" && ! -e "$work/.pnpm-store" ]] || return 0
+  if cp -al "$seed" "$work/.pnpm-store.tmp" 2>/dev/null; then
+    mv "$work/.pnpm-store.tmp" "$work/.pnpm-store"
+  else
+    rm -rf "$work/.pnpm-store.tmp"
+    log "could not seed the pnpm store from ${seed}; the job downloads"
   fi
 }
 
@@ -420,6 +436,7 @@ watch_job() {
 run_one() {
   disk_up
   work_reset
+  work_seed
   local args=(run -d --name "$container" --privileged
     # Chromium dies on Docker's 64 MB default /dev/shm; GitHub's image has GBs.
     --shm-size 2g

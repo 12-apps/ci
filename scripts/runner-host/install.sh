@@ -324,7 +324,7 @@ ConditionPathExists=${envfile}
 Type=oneshot
 EnvironmentFile=${envfile}
 Nice=10
-ExecStart=/bin/bash -c 'store="\$\${CI_RUNNER_PNPM_STORE:-}"; [[ -d "\$\$store" ]] || exit 0; find "\$\$store" -type f -print0 | xargs -0 -r -P 32 -n 200 cat > /dev/null'
+ExecStart=/bin/bash -c 'store="\$\${CI_RUNNER_PNPM_STORE:-/var/lib/ci-runner/pnpm-store}"; [[ -d "\$\$store" ]] || exit 0; find "\$\$store" -type f -print0 | xargs -0 -r -P 32 -n 200 cat > /dev/null'
 
 [Install]
 WantedBy=multi-user.target

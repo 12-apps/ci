@@ -105,6 +105,13 @@ on:
           (the default) redeploys no cpu pool.
         type: string
         default: ''
+      pnpm_store_lockfile:
+        description: >-
+          The caller's pnpm lockfile, relative to its root (e.g. pnpm-lock.yaml).
+          Its packages are baked into the image's pnpm store, which every runner
+          slot hardlinks into its own (FUT-6459). Empty bakes no store.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -137,6 +144,15 @@ jobs:
           repository: 12-apps/ci
           ref: ${{ inputs.ci_ref }}
           path: .ci-engine
+          persist-credentials: false
+      # The consumer's lockfile, alone, for the image's pnpm store (FUT-6459).
+      - name: Check out the consumer's lockfile
+        if: inputs.pnpm_store_lockfile != ''
+        uses: actions/checkout@v4
+        with:
+          path: .consumer
+          sparse-checkout: ${{ inputs.pnpm_store_lockfile }}
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Resolve the kit's commit
         id: kit
@@ -173,6 +189,7 @@ jobs:
           LIGHT_FUNCTION_NAME: ${{ inputs.light_function_name }}
           MEDIUM_FUNCTION_NAME: ${{ inputs.medium_function_name }}
           CPU_FUNCTION_NAME: ${{ inputs.cpu_function_name }}
+          PNPM_STORE_LOCKFILE: ${{ inputs.pnpm_store_lockfile != '' && format('.consumer/{0}', inputs.pnpm_store_lockfile) || '' }}
         run: exec bash .ci-engine/scripts/runner-host/wake/refresh-image.sh
       # A cancelled or timed-out step is SIGKILLed with its process tree, so
       # the script's exit trap may never run: terminate what this run tagged.
