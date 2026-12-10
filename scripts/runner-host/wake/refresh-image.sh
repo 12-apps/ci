@@ -303,10 +303,14 @@ if [[ -n "${PNPM_STORE_LOCKFILE:-}" ]]; then
   # SendCommand caps one parameter's size, so the list goes over in pieces
   # small enough for any of them (~20 KB for future-pay: 9 commands).
   ssm_one "$golden" 'rm -f /root/pnpm-packages.b64'
-  while read -r piece; do
+  # `|| [[ -n ]]`: fold ends the last piece without a newline, and a bare
+  # `read` drops it (2026-12-10: the list arrived cut, gunzip failed).
+  while read -r piece || [[ -n "$piece" ]]; do
     ssm_one "$golden" "printf %s '${piece}' >> /root/pnpm-packages.b64"
   done < <(fold -w 2500 "$work/pnpm-packages.b64")
-  store_cmd="base64 -d /root/pnpm-packages.b64 | gunzip > /root/pnpm-packages.txt
+  sum=$(sha256sum "$work/pnpm-packages.b64" | cut -d' ' -f1)
+  store_cmd="echo '${sum}  /root/pnpm-packages.b64' | sha256sum -c --quiet || { echo 'pnpm package list arrived damaged'; exit 1; }
+base64 -d /root/pnpm-packages.b64 | gunzip > /root/pnpm-packages.txt
 export PNPM_STORE_PACKAGES=/root/pnpm-packages.txt"
 fi
 cat > "$work/golden.sh" <<EOF
