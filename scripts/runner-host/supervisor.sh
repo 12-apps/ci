@@ -216,13 +216,14 @@ disk_down() {
 # pnpm hardlinks. The store outlives the job; nothing else does — the rest of
 # the directory is removed before and after every job. The first job of a slot
 # downloads as before, every later job on that host reuses what it fetched.
-# CI_RUNNER_PNPM_KEEP_SLOTS lists the slots that keep one (default 1: on a
-# two-slot host slot 2 is the control arm), `all` for every slot, empty for
-# none.
+# CI_RUNNER_PNPM_KEEP_SLOTS lists the slots that keep one (default `all`), or
+# empty for none. Slot 1 alone was the arm of the experiment: seeded from the
+# image it downloaded 34 packages a job against 2,117 for slot 2 and installed
+# in 19 s against 34 s (2026-12-10/11, 210 and 143 jobs), so every slot keeps one.
 # Never with a per-job disk, whose work folder is reformatted every job.
 keep_store=0
 if [[ -z "${CI_RUNNER_DISK:-}" ]]; then
-  case ",${CI_RUNNER_PNPM_KEEP_SLOTS-1}," in
+  case ",${CI_RUNNER_PNPM_KEEP_SLOTS-all}," in
     ,all,) keep_store=1 ;;
     *",${slot},"*) keep_store=1 ;;
   esac

@@ -290,14 +290,15 @@ export CI_RUNNER_SCOPE='repos/${REPOSITORY}' CI_RUNNER_LABELS='${RUNNER_LABEL}'"
 fi
 wait_ssm "$golden"
 # The image's pnpm store (FUT-6459): with PNPM_STORE_LOCKFILE, the packages the
-# consumer's lockfile pins are listed here, shipped compressed to the golden
+# consumer's lockfile pins (all but @12-apps/state-api, the one restricted
+# package, which needs a token the image must not hold) are listed here, shipped compressed to the golden
 # host and added to the store by prepare-golden.sh. Each runner slot
 # hardlinks it into its own store (supervisor.sh), so a job downloads only
 # what changed since the image was made.
 store_cmd=""
 if [[ -n "${PNPM_STORE_LOCKFILE:-}" ]]; then
   [[ -f "$PNPM_STORE_LOCKFILE" ]] || { log "PNPM_STORE_LOCKFILE ${PNPM_STORE_LOCKFILE} does not exist"; exit 1; }
-  node "$here/../pnpm-store-packages.mjs" "$PNPM_STORE_LOCKFILE" --skip-scope @12-apps > "$work/pnpm-packages.txt"
+  node "$here/../pnpm-store-packages.mjs" "$PNPM_STORE_LOCKFILE" --skip-scope @12-apps/state-api > "$work/pnpm-packages.txt"
   gzip -9c "$work/pnpm-packages.txt" | base64 -w0 > "$work/pnpm-packages.b64"
   log "pnpm store: $(wc -l < "$work/pnpm-packages.txt") packages from ${PNPM_STORE_LOCKFILE}, $(wc -c < "$work/pnpm-packages.b64") bytes to ship"
   # SendCommand caps one parameter's size, so the list goes over in pieces

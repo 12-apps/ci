@@ -260,11 +260,13 @@ test("a slot that keeps a pnpm store mounts it inside the work folder, so pnpm h
   assert.ok(argv.includes(`${work}:/home/runner/work`), argv.join(" "));
   assert.ok(argv.includes("npm_config_store_dir=/home/runner/work/.pnpm-store"), argv.join(" "));
   assert.ok(!argv.some((a) => a.includes("/opt/pnpm-store")), "the image's store is not mounted beside it");
-  // Slot 2 is the control arm by default; `all` takes it in.
-  const control = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2" }, { slot: "2" }).calls).argv;
-  assert.ok(!control.some((a) => a.includes(":/home/runner/work")), control.join(" "));
-  const all = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_KEEP_SLOTS: "all" }, { slot: "2" }).calls);
-  assert.ok(all.argv.some((a) => a.endsWith("slot-2-work:/home/runner/work")), all.argv.join(" "));
+  // Every slot keeps one by default; a list names some, and empty none.
+  const two = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2" }, { slot: "2" }).calls);
+  assert.ok(two.argv.some((a) => a.endsWith("slot-2-work:/home/runner/work")), two.argv.join(" "));
+  const listed = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_KEEP_SLOTS: "1" }, { slot: "2" }).calls).argv;
+  assert.ok(!listed.some((a) => a.includes(":/home/runner/work")), listed.join(" "));
+  const none = dockerRun(runOnce({ CI_RUNNER_PNPM_KEEP_SLOTS: "" }).calls).argv;
+  assert.ok(!none.some((a) => a.includes(":/home/runner/work")), none.join(" "));
 });
 
 test("only the kept store survives a job: the rest of the work folder goes, and a store over its cap too", () => {
@@ -299,9 +301,9 @@ test("an empty slot store is seeded by hardlinks from the image's store, and nev
   const seeded = path.join(dir, "slot-1-work", ".pnpm-store", "v10", "files", "blob");
   assert.ok(existsSync(seeded), "the slot store holds the image's files");
   assert.equal(statSync(seeded).ino, statSync(path.join(seedDir, "v10", "files", "blob")).ino, "hardlinked, not copied");
-  // The control slot is not seeded.
-  const control = runOnce({ CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_SEED: seedDir }, { slot: "2" });
-  assert.ok(!existsSync(path.join(control.dir, "slot-2-work")), "slot 2 keeps no store");
+  // A slot left out of CI_RUNNER_PNPM_KEEP_SLOTS is not seeded.
+  const left = runOnce({ CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_KEEP_SLOTS: "1", CI_RUNNER_PNPM_SEED: seedDir }, { slot: "2" });
+  assert.ok(!existsSync(path.join(left.dir, "slot-2-work")), "slot 2 keeps no store");
   // No seed on this host: nothing is made, the job downloads.
   const none = runOnce({ CI_RUNNER_PNPM_SEED: path.join(seedDir, "gone") });
   assert.ok(!existsSync(path.join(none.dir, "slot-1-work", ".pnpm-store")));

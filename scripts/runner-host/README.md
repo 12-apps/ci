@@ -269,14 +269,16 @@ what made the image's store slow. The store outlives the job, and nothing else
 does: the rest of the directory is removed before and after every job. A
 store over `CI_RUNNER_PNPM_KEEP_MAX_MB` (16000) is emptied. The first job of a
 slot downloads as before, and every later job on that host reuses what it
-fetched. A per-job disk (`CI_RUNNER_DISK`) turns it off. On a two-slot host,
-slot 2 is left out by default: it is the control arm of the experiment.
+fetched. A per-job disk (`CI_RUNNER_DISK`) turns it off. Every slot keeps one
+since 2026-12-11: slot 1 alone was the experiment's arm, and seeded from the
+image it downloaded 34 packages a job against 2,117 for slot 2, installing in
+19 s against 34 s (210 and 143 jobs).
 
 **The image's store seeds it.** A host runs few jobs per slot before it stops
 (2026-12-10: 48 slot-1 jobs on 34 hosts), so a store filled by the slot alone
 cut only a third of the downloads; the jobs that reused it installed in 17 s
 against 44 s. So `runner-image-refresh.yml` with `pnpm_store_lockfile` lists
-the caller's lockfile (`pnpm-store-packages.mjs`, minus `@12-apps/*`), and
+the caller's lockfile (`pnpm-store-packages.mjs`, minus `@12-apps/state-api`, the one restricted package), and
 `prepare-golden.sh` bakes those packages into `/var/lib/ci-runner/pnpm-store`.
 A slot's empty store is `cp -al` of it (`CI_RUNNER_PNPM_SEED`): the same
 filesystem, so nothing is copied, and the first job on a host reuses it too.
