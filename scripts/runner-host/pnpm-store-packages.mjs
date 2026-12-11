@@ -2,7 +2,9 @@
 // Every registry package a pnpm lockfile pins, one `name@version` per line:
 // the list warm-pnpm-store.sh feeds `pnpm store add`.
 //
-//   node pnpm-store-packages.mjs pnpm-lock.yaml [--skip-scope @12-apps] > packages.txt
+//   node pnpm-store-packages.mjs pnpm-lock.yaml [--skip-scope @12-apps/state-api] > packages.txt
+//
+// --skip-scope takes a scope (@12-apps) or one package (@12-apps/state-api).
 //
 // Only plain registry versions are listed; git, file and link dependencies
 // resolve at install time either way. A skipped scope is for packages that
@@ -44,7 +46,7 @@ export function storePackages(lockfile, { skipScopes = [], platform = null } = {
   }
   const out = new Set();
   for (const e of entries) {
-    if (!e || skipScopes.some((s) => e.name.startsWith(`${s}/`))) continue;
+    if (!e || skipScopes.some((s) => e.name === s || e.name.startsWith(`${s}/`))) continue;
     if (platform && !["os", "cpu", "libc"].every((k) => allows(e[k], platform[k]))) continue;
     out.add(e.spec);
   }

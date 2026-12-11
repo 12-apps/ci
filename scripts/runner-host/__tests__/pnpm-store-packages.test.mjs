@@ -44,6 +44,11 @@ test("lists every registry package, scoped or not, and nothing from snapshots", 
   assert.deepEqual(storePackages(lockfile), ["@12-apps/state-api@1.4.0", "@babel/core@7.26.0", "lodash@4.17.21", "typescript@5.6.3"]);
 });
 
+test("one skipped package stays out, and the rest of its scope stays in", () => {
+  assert.deepEqual(storePackages(lockfile, { skipScopes: ["@12-apps/state-api"] }), ["@babel/core@7.26.0", "lodash@4.17.21", "typescript@5.6.3"]);
+  assert.ok(storePackages(lockfile, { skipScopes: ["@12-apps/state"] }).includes("@12-apps/state-api@1.4.0"), "a prefix of a name is not that package");
+});
+
 test("a skipped scope stays out: its packages need a credential the image does not carry", () => {
   assert.deepEqual(storePackages(lockfile, { skipScopes: ["@12-apps"] }), ["@babel/core@7.26.0", "lodash@4.17.21", "typescript@5.6.3"]);
 });
