@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { makeQueue } from "../queue.mjs";
-import { DAILY_BACKOFF_MINUTES, DAILY_MAX_ATTEMPTS, isDailyRun, MAX_ATTEMPTS, makeScaler, retryPolicy } from "../scale.mjs";
+import { DAILY_BACKOFF_MINUTES, DAILY_MAX_ATTEMPTS, isDailyRun, MAX_ATTEMPTS, makeScaler, RECOVERY_TRIES, retryPolicy } from "../scale.mjs";
 
 // A run that lost a host is re-run. The daily run gets more attempts, each
 // re-run after the first waits longer, and a wait or a GitHub error is kept
@@ -26,7 +26,12 @@ function fakeDynamo() {
         return input.ReturnValues === "ALL_OLD" && old ? { Attributes: old } : {};
       }
       if (type === "scan") return { Items: [...items.values()].filter((i) => i.id.S.startsWith(input.ExpressionAttributeValues[":j"].S)) };
-      if (type === "update") items.set(input.Key.id.S, { id: input.Key.id, at: input.ExpressionAttributeValues[":now"] });
+      if (type === "update") {
+        const v = input.ExpressionAttributeValues;
+        const cur = items.get(input.Key.id.S);
+        if (!cur || Number(cur.at.N) > Number(v[":now"].N)) throw Object.assign(new Error("condition"), { name: "ConditionalCheckFailedException" });
+        items.set(input.Key.id.S, { ...cur, at: v[":lease"], tries: { N: String(Number(cur.tries?.N ?? 0) + 1) } });
+      }
       return {};
     },
   };
@@ -38,13 +43,13 @@ function setup({ table = true } = {}) {
   const db = fakeDynamo();
   const queue = table ? makeQueue({ ...db, table: "q", now: () => clock }) : undefined;
   const gh = {
-    lost: 1, reruns: [], runs: new Map(), lostFails: 0, rerunFails: 0,
+    lost: 1, reruns: [], runs: new Map(), lostFails: 0, rerunFails: 0, rerunStatus: 502,
     async lostJobs() {
       if (this.lostFails > 0) { this.lostFails--; throw new Error("GitHub 502 on GET /attempts/2/jobs: Server Error"); }
       return this.lost;
     },
     async rerunFailed(id) {
-      if (this.rerunFails > 0) { this.rerunFails--; throw new Error("GitHub 502 on POST /rerun-failed-jobs"); }
+      if (this.rerunFails > 0) { this.rerunFails--; throw Object.assign(new Error(`GitHub ${this.rerunStatus} on POST /rerun-failed-jobs`), { status: this.rerunStatus }); }
       this.reruns.push(id);
       const r = this.runs.get(id);
       if (r) r.run_attempt++;
@@ -69,7 +74,7 @@ function setup({ table = true } = {}) {
     const res = await handler({ headers: { "x-github-event": "workflow_run", "x-hub-signature-256": `sha256=${createHmac("sha256", SECRET).update(body).digest("hex")}` }, body });
     return { status: res.statusCode, ...JSON.parse(res.body) };
   };
-  return { gh, finish, sweep: () => handler.sweep(), advance: (ms) => { clock += ms; }, db };
+  return { gh, finish, sweep: () => handler.sweep(), advance: (ms) => { clock += ms; }, db, queue };
 }
 
 test("the daily run is a scheduled or dispatched run on the default branch", () => {
@@ -160,7 +165,70 @@ test("a re-run the sweep cannot make is put back for the next sweep", async () =
   assert.match(first.recovered[0].failed, /502/);
   assert.deepEqual(s.gh.reruns, []);
   await s.sweep();
+  assert.deepEqual(s.gh.reruns, [], "leased until the next sweep");
+  s.advance(5 * MIN);
+  await s.sweep();
   assert.deepEqual(s.gh.reruns, [77]);
+  assert.equal(s.db.items.size, 0, "taken off once re-run");
+});
+
+test("a deferred re-run that keeps failing is given up after RECOVERY_TRIES sweeps", async () => {
+  const s = setup();
+  await s.finish({ attempt: 2 });
+  s.gh.rerunFails = 1000;
+  for (let i = 0; i < RECOVERY_TRIES + 3; i++) { s.advance(5 * MIN); await s.sweep(); }
+  assert.equal(s.db.items.size, 0);
+  assert.deepEqual(s.gh.reruns, []);
+});
+
+test("an error GitHub will repeat (404) is given up at once; a rate limit (403) is not", async () => {
+  const s = setup();
+  await s.finish({ attempt: 2 });
+  s.gh.rerunFails = 1; s.gh.rerunStatus = 404;
+  s.advance(5 * MIN);
+  assert.match((await s.sweep()).recovered[0].gaveUp, /404/);
+  assert.equal(s.db.items.size, 0);
+
+  const t = setup();
+  await t.finish({ attempt: 2 });
+  t.gh.rerunFails = 1; t.gh.rerunStatus = 403;
+  t.advance(5 * MIN);
+  assert.match((await t.sweep()).recovered[0].failed, /403/);
+  t.advance(5 * MIN);
+  await t.sweep();
+  assert.deepEqual(t.gh.reruns, [77]);
+});
+
+test("an invocation that dies holding the lease leaves the re-run for a later sweep", async () => {
+  const s = setup();
+  await s.finish({ attempt: 2 });
+  s.advance(5 * MIN);
+  assert.equal(await s.queue.claimRecovery(77, 2, 270), true, "a sweep leases it, then dies");
+  await s.sweep();
+  assert.deepEqual(s.gh.reruns, [], "still leased");
+  s.advance(5 * MIN);
+  await s.sweep();
+  assert.deepEqual(s.gh.reruns, [77]);
+});
+
+test("an expired item is not re-run, even before DynamoDB deletes it", async () => {
+  const s = setup();
+  await s.finish({ attempt: 2 });
+  s.advance(7 * 3600 * 1000);
+  assert.equal((await s.sweep()).recovered, undefined);
+  assert.deepEqual(s.gh.reruns, []);
+});
+
+test("a newer attempt's deferral is never overwritten by an older one", async () => {
+  const s = setup();
+  await s.finish({ attempt: 2 });
+  s.gh.runs.get(77).run_attempt = 3; // re-run by hand, and attempt 3 lost a host too
+  await s.finish({ attempt: 3 });
+  assert.equal(s.db.items.size, 2);
+  s.advance(10 * MIN);
+  await s.sweep();
+  assert.deepEqual(s.gh.reruns, [77], "attempt 2 skipped, attempt 3 re-run");
+  assert.equal(s.db.items.size, 0);
 });
 
 test("a run already on a newer attempt, or that lost nothing, is not re-run by the sweep", async () => {

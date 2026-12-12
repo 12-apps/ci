@@ -53,6 +53,9 @@ const reply = (statusCode, message, extra = {}) => ({ statusCode, body: JSON.str
  */
 export const MAX_ATTEMPTS = 3;
 export const DAILY_MAX_ATTEMPTS = 6;
+/** A deferred re-run is leased for one sweep interval, and tried at most this often. */
+export const RECOVERY_LEASE_SECONDS = 270;
+export const RECOVERY_TRIES = 12;
 /** Minutes a daily run waits before re-run n (index n - 1), from the failed attempt's end. */
 export const DAILY_BACKOFF_MINUTES = [0, 5, 10, 20, 40];
 
@@ -253,25 +256,37 @@ export function makeScaler({
     }
   }
 
-  // The sweep's half of `recover`: every deferred run whose time has come is
-  // claimed (one sweep only), checked on the attempt it was deferred for, and
-  // re-run if it lost a job. A failure puts it back for the next sweep, until
-  // the table's TTL drops it.
+  // The sweep's half of `recover`: every deferred re-run whose time has come
+  // is leased (one sweep only), checked on the attempt it was deferred for,
+  // re-run if it lost a job, and only then taken off the table. An error puts
+  // it back for the next sweep, until RECOVERY_TRIES tries, an error GitHub
+  // will repeat (a 4xx other than a rate limit), or its expiry. An invocation
+  // that dies mid-way leaves the lease to run out.
   async function recoverDue() {
+    const left = allowance();
+    if (left && left.limit > 0 && left.remaining < left.limit * reserve) return [{ skipped: `${left.remaining} of ${left.limit} GitHub requests left` }];
     const due = (await kept("due", () => queue.dueRecoveries())) ?? [];
     const done = [];
-    for (const { run: id, attempt } of due) {
-      if (!(await kept("claim", () => queue.claimRecovery(id)))) continue;
+    for (const { run: id, attempt, tries } of due) {
+      if (!(await kept("lease", () => queue.claimRecovery(id, attempt, RECOVERY_LEASE_SECONDS)))) continue;
+      const finish = () => kept("finish", () => queue.finishRecovery(id, attempt));
       try {
         const run = await github.run(id);
-        if ((run.run_attempt ?? 1) !== attempt) { done.push({ run: id, skipped: `now on attempt ${run.run_attempt}` }); continue; }
-        if (run.status !== "completed" || run.conclusion !== "failure") { done.push({ run: id, skipped: `${run.status} ${run.conclusion}` }); continue; }
-        const r = await rerunIfLost(id, attempt);
-        done.push({ run: id, ...JSON.parse(r.body) });
+        if ((run.run_attempt ?? 1) !== attempt) done.push({ run: id, skipped: `now on attempt ${run.run_attempt}` });
+        else if (run.status !== "completed" || run.conclusion !== "failure") done.push({ run: id, skipped: `${run.status} ${run.conclusion}` });
+        else done.push({ run: id, ...JSON.parse((await rerunIfLost(id, attempt)).body) });
+        await finish();
       } catch (e) {
-        console.log(`run ${id}: deferred re-run failed (${e.message}); next sweep`);
-        await kept("defer", () => queue.deferRecovery(id, attempt, now()));
-        done.push({ run: id, failed: e.message });
+        const permanent = e.status >= 400 && e.status < 500 && e.status !== 403 && e.status !== 429;
+        if (permanent || tries + 1 >= RECOVERY_TRIES) {
+          console.log(`run ${id}: giving up its deferred re-run after ${tries + 1} tries (${e.message})`);
+          await finish();
+          done.push({ run: id, gaveUp: e.message });
+        } else {
+          // The lease ends at the next sweep: it is retried then.
+          console.log(`run ${id}: deferred re-run failed (${e.message}); next sweep`);
+          done.push({ run: id, failed: e.message });
+        }
       }
     }
     return done;
@@ -385,11 +400,13 @@ export function makeScaler({
   // (FUT-6459). The sweep evaluates whatever the table still holds, so a
   // missed evaluation costs minutes, not the rest of the hour. An empty table
   // reads nothing from GitHub.
+  // Launches first: a re-run can wait for the next sweep, a queued job not.
   handler.sweep = async () => {
+    const swept = (await kept("count", () => queue.count())) === 0
+      ? { swept: false, reason: "queue empty" }
+      : { swept: true, ...(await evaluate(0)) };
     const recovered = queue ? await recoverDue() : [];
-    const extra = recovered.length ? { recovered } : {};
-    if ((await kept("count", () => queue.count())) === 0) return { swept: false, reason: "queue empty", ...extra };
-    return { swept: true, ...(await evaluate(0)), ...extra };
+    return recovered.length ? { ...swept, recovered } : swept;
   };
   return handler;
 }

@@ -46,30 +46,54 @@ export function makeQueue({ client, commands, table, now = () => Date.now(), ttl
         TableName: table, ConsistentRead: true, ExclusiveStartKey: start,
         FilterExpression: "begins_with(id, :j)", ExpressionAttributeValues: { ":j": { S: prefix } },
       }));
-      for (const it of out.Items ?? []) found.push({ job: it.id.S.slice(prefix.length), at: Number(it.at?.N ?? 0), attempt: Number(it.attempt?.N ?? 0) });
+      for (const it of out.Items ?? []) found.push({ job: it.id.S.slice(prefix.length), at: Number(it.at?.N ?? 0), tries: Number(it.tries?.N ?? 0), expires: Number(it.expires?.N ?? 0) });
       start = out.LastEvaluatedKey;
     } while (start);
     return found;
   }
 
   return {
-    // Re-check run `run` (its attempt `attempt`) for lost jobs at `dueAt` ms.
-    // One item per run: a later deferral of the same run replaces it.
+    // Re-check attempt `attempt` of run `run` for lost jobs at `dueAt` ms.
+    // One item per run AND attempt, so a newer attempt's item is never
+    // overwritten by an older one. Its expiry is set once, here.
     deferRecovery: (run, attempt, dueAt) => client.send(new PutItemCommand({
       TableName: table,
-      Item: { id: { S: RECOVERY + run }, at: { N: String(dueAt) }, attempt: { N: String(attempt) }, expires: { N: String(Math.floor(now() / 1000) + ttlSeconds) } },
+      Item: {
+        id: { S: `${RECOVERY}${run}#${attempt}` }, at: { N: String(dueAt) }, tries: { N: "0" },
+        expires: { N: String(Math.floor(now() / 1000) + ttlSeconds) },
+      },
     })),
-    // The deferred runs whose time has come, oldest first.
+    // The deferred re-runs whose time has come and whose expiry has not
+    // (DynamoDB deletes expired items lazily, so a Scan still returns them).
     async dueRecoveries() {
-      return (await items(RECOVERY)).filter((i) => i.at <= now()).sort((a, b) => a.at - b.at)
-        .map((i) => ({ run: Number(i.job), attempt: i.attempt, dueAt: i.at }));
+      return (await items(RECOVERY))
+        .filter((i) => i.at <= now() && (i.expires === 0 || i.expires * 1000 > now()))
+        .sort((a, b) => a.at - b.at)
+        .map((i) => {
+          const [run, attempt] = i.job.split("#").map(Number);
+          return { run, attempt, dueAt: i.at, tries: i.tries };
+        });
     },
-    // Take a deferred run off the table; true only for the one caller that
-    // removed it, so two sweeps never re-run the same run twice.
-    async claimRecovery(run) {
-      const out = await client.send(new DeleteItemCommand({ TableName: table, Key: { id: { S: RECOVERY + run } }, ReturnValues: "ALL_OLD" }));
-      return Boolean(out?.Attributes);
+    // A lease, not a delete: only the caller whose conditional update moves
+    // `at` past now holds it, and the item stays until it is finished, so an
+    // invocation that dies mid-way leaves it for the sweep after the lease.
+    async claimRecovery(run, attempt, leaseSeconds) {
+      try {
+        await client.send(new UpdateItemCommand({
+          TableName: table, Key: { id: { S: `${RECOVERY}${run}#${attempt}` } },
+          UpdateExpression: "SET #at = :lease ADD tries :one",
+          ConditionExpression: "attribute_exists(id) AND #at <= :now",
+          ExpressionAttributeNames: { "#at": "at" },
+          ExpressionAttributeValues: { ":lease": { N: String(now() + leaseSeconds * 1000) }, ":now": { N: String(now()) }, ":one": { N: "1" } },
+        }));
+        return true;
+      } catch (e) {
+        if (e.name === "ConditionalCheckFailedException") return false;
+        throw e;
+      }
     },
+    // Done with it: re-run, skipped, or given up on.
+    finishRecovery: (run, attempt) => client.send(new DeleteItemCommand({ TableName: table, Key: { id: { S: `${RECOVERY}${run}#${attempt}` } } })),
     add: (job) => put(String(job)),
     remove: (job) => drop(String(job)),
     async count() {
