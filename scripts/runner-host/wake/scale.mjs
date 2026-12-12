@@ -401,15 +401,16 @@ export function makeScaler({
   // missed evaluation costs minutes, not the rest of the hour. An empty table
   // reads nothing from GitHub.
   // Launches first: a re-run can wait for the next sweep, a queued job not.
-  // The sweep does not settle (it already comes minutes late), and a failed
-  // evaluation never holds back the re-runs: they run, then the error is thrown.
+  // A failed evaluation never holds back the re-runs: they run, then the
+  // error is thrown. A re-run a settle pushes past the invocation keeps its
+  // lease and is made by the next sweep.
   handler.sweep = async () => {
     let swept;
     let failure;
     try {
       swept = (await kept("count", () => queue.count())) === 0
         ? { swept: false, reason: "queue empty" }
-        : { swept: true, ...(await evaluate(0, true)) };
+        : { swept: true, ...(await evaluate(0)) };
     } catch (e) {
       failure = e;
     }
