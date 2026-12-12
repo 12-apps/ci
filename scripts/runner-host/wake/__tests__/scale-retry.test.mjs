@@ -38,7 +38,7 @@ function fakeDynamo() {
   return { client, commands, items };
 }
 
-function setup({ table = true } = {}) {
+function setup({ table = true, failingLaunch = false } = {}) {
   let clock = 1_800_000_000_000;
   const db = fakeDynamo();
   const queue = table ? makeQueue({ ...db, table: "q", now: () => clock }) : undefined;
@@ -59,10 +59,10 @@ function setup({ table = true } = {}) {
   const handler = makeScaler({
     secret: SECRET, label: "fp-ci", repo: "acme/app", slotsPerHost: 2, maxHosts: 10, now: () => clock, queue,
     github: {
-      queuedJobIds: async () => [], queuedJobs: async () => 0, idleRunners: async () => 0,
+      queuedJobIds: async () => (failingLaunch ? [1] : []), queuedJobs: async () => (failingLaunch ? 1 : 0), idleRunners: async () => 0,
       lostJobs: (...a) => gh.lostJobs(...a), rerunFailed: (id) => gh.rerunFailed(id), run: (id) => gh.run(id),
     },
-    ec2: { hosts: async () => [], launch: async () => [], start: async (ids) => ids },
+    ec2: { hosts: async () => [], launch: async () => { if (failingLaunch) throw new Error("launch failed"); return []; }, start: async (ids) => ids },
   });
   // A run finished as a failure on `attempt`; GitHub now reports it so too.
   const finish = async ({ id = 77, attempt = 1, event = "workflow_dispatch", branch = "main", conclusion = "failure" } = {}) => {
@@ -258,4 +258,13 @@ test("without the queue table the daily run is re-run at once, as before", async
   assert.equal((await s.finish({ attempt: 2 })).message, "re-run");
   assert.equal((await s.finish({ attempt: 5 })).message, "re-run");
   assert.deepEqual(s.gh.reruns, [77, 77]);
+});
+
+test("a sweep whose evaluation fails still makes the due re-runs, then reports the failure", async () => {
+  const s = setup({ failingLaunch: true });
+  await s.finish({ attempt: 2 });
+  await s.queue.add(1); // a job waits, so the sweep evaluates and launches
+  s.advance(5 * MIN);
+  await assert.rejects(s.sweep(), /launch failed/);
+  assert.deepEqual(s.gh.reruns, [77]);
 });
