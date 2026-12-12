@@ -40,6 +40,8 @@ async function why(res) {
  * @param {(() => string | Promise<string>) & { reset?(): void }} cfg.token
  * @param {typeof fetch} [cfg.fetchFn]
  */
+const CALL_TIMEOUT_MS = 20_000;
+
 export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) {
   /** @type {Map<string, { etag: string, value: unknown }>} what the last answer for a read meant */
   const kept = new Map();
@@ -52,6 +54,8 @@ export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) 
     const known = memo ? kept.get(memo) : undefined;
     const res = await fetchFn(`https://api.github.com${path}`, {
       method,
+      // A hung connection must not spend the invocation's 120 s (FUT-6806).
+      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
       headers: {
         Authorization: `Bearer ${await token()}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
         ...(known ? { "If-None-Match": known.etag } : {}),
@@ -67,7 +71,7 @@ export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) 
     usage.billed++;
     // An installation token GitHub no longer takes: the next call mints anew.
     if (res.status === 401) token.reset?.();
-    if (!res.ok) throw new Error(`GitHub ${res.status} on ${method} ${path}${await why(res)}`);
+    if (!res.ok) throw Object.assign(new Error(`GitHub ${res.status} on ${method} ${path}${await why(res)}`), { status: res.status });
     const value = derive(res.status === 204 || res.status === 201 ? {} : await res.json());
     const etag = res.headers.get("etag");
     if (memo && etag) kept.set(memo, { etag, value });
@@ -109,6 +113,12 @@ export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) 
       const { jobs } = await call(`/repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`);
       return jobs.filter((j) => j.conclusion === "failure" && j.labels.includes(fleetLabel)
         && (j.steps ?? []).some((s) => s.status !== "completed")).length;
+    },
+    // Where a run stands now: a deferred re-run is made only on the attempt it
+    // was deferred for, and only once that attempt has finished.
+    async run(runId) {
+      const r = await call(`/repos/${repo}/actions/runs/${runId}`);
+      return { id: r.id, status: r.status, conclusion: r.conclusion, run_attempt: r.run_attempt };
     },
     // Needs Actions: Read and write on the token.
     async rerunFailed(runId) {

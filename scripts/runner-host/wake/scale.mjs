@@ -30,6 +30,15 @@
 // any the run's failed jobs are re-run once more, up to MAX_ATTEMPTS attempts
 // in all. A job that failed on its own merits is never the reason for a re-run.
 //
+// The daily run (a `schedule` or `workflow_dispatch` run on the default
+// branch) has no person to press "re-run" and stays red for a day when it
+// loses a host twice: so it gets DAILY_MAX_ATTEMPTS attempts, and each re-run
+// after the first waits longer (DAILY_BACKOFF_MINUTES), because reclaims come
+// in waves. A wait, and a check GitHub answered with an error, are kept in the
+// queue table and made by the sweep; GitHub never delivers a failed
+// `workflow_run` again, and on 2026-12-11 one 502 cost the daily run its
+// third attempt (FUT-6806).
+//
 // Pure logic: index.mjs wires `github` and `ec2`, the tests fake them.
 import { signatureValid } from "./wake.mjs";
 
@@ -43,6 +52,27 @@ const reply = (statusCode, message, extra = {}) => ({ statusCode, body: JSON.str
  * @param {{ hosts(): Promise<{ id: string, state: string, launchedAt: number, pool?: boolean }[]>, launch(tokens: string[]): Promise<string[]>, start(ids: string[]): Promise<string[]> }} cfg.ec2
  */
 export const MAX_ATTEMPTS = 3;
+export const DAILY_MAX_ATTEMPTS = 6;
+/** A deferred re-run is leased for one sweep interval, and tried at most this often. */
+export const RECOVERY_LEASE_SECONDS = 270;
+export const RECOVERY_TRIES = 12;
+/** Minutes a daily run waits before re-run n (index n - 1), from the failed attempt's end. */
+export const DAILY_BACKOFF_MINUTES = [0, 5, 10, 20, 40];
+
+/** A run nobody watches: scheduled or dispatched, on the default branch. */
+export function isDailyRun(run, defaultBranch = "main") {
+  return run.head_branch === defaultBranch && (run.event === "schedule" || run.event === "workflow_dispatch");
+}
+
+/**
+ * How many attempts a run gets and how long attempt `attempt`'s re-run waits.
+ * @returns {{ max: number, waitMs: number }}
+ */
+export function retryPolicy(run, defaultBranch) {
+  const attempt = run.run_attempt ?? 1;
+  if (!isDailyRun(run, defaultBranch)) return { max: MAX_ATTEMPTS, waitMs: 0 };
+  return { max: DAILY_MAX_ATTEMPTS, waitMs: (DAILY_BACKOFF_MINUTES[attempt - 1] ?? DAILY_BACKOFF_MINUTES.at(-1)) * 60_000 };
+}
 
 /**
  * Where a spot launch is tried, in order: every region's pools (type@subnet)
@@ -182,14 +212,84 @@ export function makeScaler({
     return undefined;
   }
 
-  async function recover(run) {
-    if (run.conclusion !== "failure") return reply(202, `run ${run.conclusion}`);
-    if ((run.run_attempt ?? 1) >= MAX_ATTEMPTS) return reply(202, `attempt ${run.run_attempt}; not re-running`);
-    const lost = await github.lostJobs(run.id, run.run_attempt ?? 1);
+  async function rerunIfLost(id, attempt) {
+    const lost = await github.lostJobs(id, attempt);
     if (lost === 0) return reply(202, "no job lost to a reclaimed host");
-    await github.rerunFailed(run.id);
-    console.log(`run ${run.id}: ${lost} job(s) lost to a reclaimed spot host; re-running its failed jobs`);
-    return reply(200, "re-run", { run: run.id, lost });
+    await github.rerunFailed(id);
+    console.log(`run ${id}: ${lost} job(s) lost to a reclaimed spot host; re-running its failed jobs`);
+    return reply(200, "re-run", { run: id, lost });
+  }
+
+  // Keep the run for the sweep. Without the table there is nowhere to keep
+  // it: the re-run happens now, as before the backoff.
+  async function defer(id, attempt, dueAt, why) {
+    if (!queue) return false;
+    const saved = await kept("defer", () => queue.deferRecovery(id, attempt, dueAt).then(() => true));
+    if (saved) console.log(`run ${id}: attempt ${attempt} ${why}; re-checking at ${new Date(dueAt).toISOString()}`);
+    return Boolean(saved);
+  }
+
+  async function recover(run, defaultBranch) {
+    if (run.conclusion !== "failure") return reply(202, `run ${run.conclusion}`);
+    const attempt = run.run_attempt ?? 1;
+    const { max, waitMs } = retryPolicy(run, defaultBranch);
+    if (attempt >= max) return reply(202, `attempt ${attempt}; not re-running`);
+    if (waitMs > 0) {
+      let lost;
+      try {
+        lost = await github.lostJobs(run.id, attempt);
+      } catch (e) {
+        if (await defer(run.id, attempt, now() + waitMs, `could not be read (${e.message})`)) return reply(202, "deferred", { run: run.id });
+        throw e;
+      }
+      if (lost === 0) return reply(202, "no job lost to a reclaimed host");
+      if (await defer(run.id, attempt, now() + waitMs, `lost ${lost} job(s); backing off ${waitMs / 60_000} min`)) {
+        return reply(202, "deferred", { run: run.id, lost });
+      }
+      return rerunIfLost(run.id, attempt);
+    }
+    try {
+      return await rerunIfLost(run.id, attempt);
+    } catch (e) {
+      if (await defer(run.id, attempt, now(), `could not be re-run (${e.message})`)) return reply(202, "deferred", { run: run.id });
+      throw e;
+    }
+  }
+
+  // The sweep's half of `recover`: every deferred re-run whose time has come
+  // is leased (one sweep only), checked on the attempt it was deferred for,
+  // re-run if it lost a job, and only then taken off the table. An error puts
+  // it back for the next sweep, until RECOVERY_TRIES tries, an error GitHub
+  // will repeat (a 4xx other than a rate limit), or its expiry. An invocation
+  // that dies mid-way leaves the lease to run out.
+  async function recoverDue() {
+    const left = allowance();
+    if (left && left.limit > 0 && left.remaining < left.limit * reserve) return [{ skipped: `${left.remaining} of ${left.limit} GitHub requests left` }];
+    const due = (await kept("due", () => queue.dueRecoveries())) ?? [];
+    const done = [];
+    for (const { run: id, attempt, tries } of due) {
+      if (!(await kept("lease", () => queue.claimRecovery(id, attempt, RECOVERY_LEASE_SECONDS)))) continue;
+      const finish = () => kept("finish", () => queue.finishRecovery(id, attempt));
+      try {
+        const run = await github.run(id);
+        if ((run.run_attempt ?? 1) !== attempt) done.push({ run: id, skipped: `now on attempt ${run.run_attempt}` });
+        else if (run.status !== "completed" || run.conclusion !== "failure") done.push({ run: id, skipped: `${run.status} ${run.conclusion}` });
+        else done.push({ run: id, ...JSON.parse((await rerunIfLost(id, attempt)).body) });
+        await finish();
+      } catch (e) {
+        const permanent = e.status >= 400 && e.status < 500 && e.status !== 403 && e.status !== 429;
+        if (permanent || tries + 1 >= RECOVERY_TRIES) {
+          console.log(`run ${id}: giving up its deferred re-run after ${tries + 1} tries (${e.message})`);
+          await finish();
+          done.push({ run: id, gaveUp: e.message });
+        } else {
+          // The lease ends at the next sweep: it is retried then.
+          console.log(`run ${id}: deferred re-run failed (${e.message}); next sweep`);
+          done.push({ run: id, failed: e.message });
+        }
+      }
+    }
+    return done;
   }
 
   async function startPool(ids) {
@@ -274,7 +374,9 @@ export function makeScaler({
     }
     if (payload.repository?.full_name !== repo) return reply(403, "not this repository");
     if (kind === "workflow_run") {
-      return payload.action === "completed" && payload.workflow_run ? recover(payload.workflow_run) : reply(202, `ignored action ${payload.action}`);
+      return payload.action === "completed" && payload.workflow_run
+        ? recover(payload.workflow_run, payload.repository?.default_branch)
+        : reply(202, `ignored action ${payload.action}`);
     }
     if (!["queued", "in_progress", "completed"].includes(payload.action)) return reply(202, `ignored action ${payload.action}`);
     if (!(payload.workflow_job?.labels ?? []).includes(label)) return reply(202, "job is not for this fleet");
@@ -298,9 +400,26 @@ export function makeScaler({
   // (FUT-6459). The sweep evaluates whatever the table still holds, so a
   // missed evaluation costs minutes, not the rest of the hour. An empty table
   // reads nothing from GitHub.
+  // Launches first: a re-run can wait for the next sweep, a queued job not.
+  // A failed evaluation never holds back the re-runs: they run, then the
+  // error is thrown. A re-run a settle pushes past the invocation keeps its
+  // lease and is made by the next sweep.
   handler.sweep = async () => {
-    if ((await kept("count", () => queue.count())) === 0) return { swept: false, reason: "queue empty" };
-    return { swept: true, ...(await evaluate(0)) };
+    let swept;
+    let failure;
+    try {
+      swept = (await kept("count", () => queue.count())) === 0
+        ? { swept: false, reason: "queue empty" }
+        : { swept: true, ...(await evaluate(0)) };
+    } catch (e) {
+      failure = e;
+    }
+    const recovered = queue ? await recoverDue() : [];
+    if (failure) {
+      if (recovered.length) console.log(`sweep: evaluation failed; recovered ${JSON.stringify(recovered)}`);
+      throw failure;
+    }
+    return recovered.length ? { ...swept, recovered } : swept;
   };
   return handler;
 }
