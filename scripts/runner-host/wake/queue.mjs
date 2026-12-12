@@ -16,6 +16,9 @@
 const JOB = "j#";
 const RECONCILE = "#reconcile";
 const SETTLE = "#settle";
+// A run whose lost jobs are to be re-run later (scale.mjs, `recover`): the
+// daily run's backoff, or a check GitHub answered with an error.
+const RECOVERY = "r#";
 
 /**
  * @param {object} cfg
@@ -35,21 +38,38 @@ export function makeQueue({ client, commands, table, now = () => Date.now(), ttl
   }));
   const drop = (job) => client.send(new DeleteItemCommand({ TableName: table, Key: { id: { S: JOB + job } } }));
 
-  async function items() {
+  async function items(prefix = JOB) {
     const found = [];
     let start;
     do {
       const out = await client.send(new ScanCommand({
         TableName: table, ConsistentRead: true, ExclusiveStartKey: start,
-        FilterExpression: "begins_with(id, :j)", ExpressionAttributeValues: { ":j": { S: JOB } },
+        FilterExpression: "begins_with(id, :j)", ExpressionAttributeValues: { ":j": { S: prefix } },
       }));
-      for (const it of out.Items ?? []) found.push({ job: it.id.S.slice(JOB.length), at: Number(it.at?.N ?? 0) });
+      for (const it of out.Items ?? []) found.push({ job: it.id.S.slice(prefix.length), at: Number(it.at?.N ?? 0), attempt: Number(it.attempt?.N ?? 0) });
       start = out.LastEvaluatedKey;
     } while (start);
     return found;
   }
 
   return {
+    // Re-check run `run` (its attempt `attempt`) for lost jobs at `dueAt` ms.
+    // One item per run: a later deferral of the same run replaces it.
+    deferRecovery: (run, attempt, dueAt) => client.send(new PutItemCommand({
+      TableName: table,
+      Item: { id: { S: RECOVERY + run }, at: { N: String(dueAt) }, attempt: { N: String(attempt) }, expires: { N: String(Math.floor(now() / 1000) + ttlSeconds) } },
+    })),
+    // The deferred runs whose time has come, oldest first.
+    async dueRecoveries() {
+      return (await items(RECOVERY)).filter((i) => i.at <= now()).sort((a, b) => a.at - b.at)
+        .map((i) => ({ run: Number(i.job), attempt: i.attempt, dueAt: i.at }));
+    },
+    // Take a deferred run off the table; true only for the one caller that
+    // removed it, so two sweeps never re-run the same run twice.
+    async claimRecovery(run) {
+      const out = await client.send(new DeleteItemCommand({ TableName: table, Key: { id: { S: RECOVERY + run } }, ReturnValues: "ALL_OLD" }));
+      return Boolean(out?.Attributes);
+    },
     add: (job) => put(String(job)),
     remove: (job) => drop(String(job)),
     async count() {

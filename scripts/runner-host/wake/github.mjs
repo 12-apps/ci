@@ -110,6 +110,12 @@ export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) 
       return jobs.filter((j) => j.conclusion === "failure" && j.labels.includes(fleetLabel)
         && (j.steps ?? []).some((s) => s.status !== "completed")).length;
     },
+    // Where a run stands now: a deferred re-run is made only on the attempt it
+    // was deferred for, and only once that attempt has finished.
+    async run(runId) {
+      const r = await call(`/repos/${repo}/actions/runs/${runId}`);
+      return { id: r.id, status: r.status, conclusion: r.conclusion, run_attempt: r.run_attempt };
+    },
     // Needs Actions: Read and write on the token.
     async rerunFailed(runId) {
       await call(`/repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`, { method: "POST" });
