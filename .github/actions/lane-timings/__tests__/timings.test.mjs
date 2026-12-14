@@ -102,3 +102,10 @@ test("unknown items are listed, and the largest item is named", () => {
   assert.deepEqual(sized.unknown, ["new"]);
   assert.deepEqual(sized.largest, { item: "known", seconds: 400 });
 });
+
+test("missingFromInventory: measured, on disk, unlisted — sorted", async () => {
+  const { missingFromInventory, normaliseLedger } = await import("../lib/timings.mjs");
+  const ledger = normaliseLedger({ files: { z: 1, a: 1, gone: 1, listed: 1 } });
+  assert.deepEqual(missingFromInventory(["listed"], ledger, (item) => item !== "gone"), ["a", "z"]);
+  assert.deepEqual(missingFromInventory(["listed", "a", "z"], ledger, () => true), ["gone"]);
+});

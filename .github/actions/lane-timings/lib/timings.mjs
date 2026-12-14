@@ -34,7 +34,7 @@
  * does know (or `defaultSeconds` when it knows nothing), so a new file never
  * piles onto one leg and a broken ledger degrades to an even split by count.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 export const LEDGER_VERSION = "lane-timings-v1";
 
@@ -183,6 +183,16 @@ export function sizeLane(items, ledger, options = {}) {
     unknown: unique.filter((item) => !ledger.files.has(item)).sort(),
     largest: { item: largestItem, seconds: round1(cost(largestItem) / concurrency) },
   };
+}
+
+/**
+ * Items the ledger measured that are still on disk but an enumerated full
+ * inventory does not list: they ran in the last full run and would not run in
+ * this one. Sorted. `exists` is injectable for the tests.
+ */
+export function missingFromInventory(items, ledger, exists = existsSync) {
+  const listed = new Set(items);
+  return [...ledger.files.keys()].filter((item) => !listed.has(item) && exists(item)).sort();
 }
 
 function positive(value, fallback) {

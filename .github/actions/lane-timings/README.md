@@ -57,6 +57,17 @@ leg's expected seconds, the unknown items, the largest one) and, where the
 plan already has them, `counts.shardTotal`, `shardTotal` and `shards`. A
 `full` plan (nothing enumerated) is left alone.
 
+A `full` plan that says `enumerated: true` is packed like any selection: that
+is affected-plan's `inventory: 'true'`, a full run's whole inventory, which
+`monorepo-tests.yml` builds and packs for the unit lane when the caller sets
+`unit-full-timings` (FUT-6961). Before it, a full run split by the runner's
+`--shard=i/n`, which counts files: on future-pay's daily run of 2026-12-14 one
+unit leg of twelve ran 17.8 minutes and another 6.6. For an enumerated plan
+`timings.notInInventory` lists the items the ledger measured that are still on
+disk but absent from the inventory, with a warning: they ran in the last full
+run and will not run in this one. They are not added; the lane's test pattern
+is the contract.
+
 ## `leg` — in each leg, before its tests
 
 ```yaml

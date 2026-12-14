@@ -76,6 +76,15 @@ inputs:
       (default) refuses every whole plan, as before.
     required: false
     default: ''
+  inventory:
+    description: >-
+      `true`: skip the diff and the selection, and write a `full` plan that
+      LISTS the lane's whole inventory (`enumerated: true`), so a full run can
+      pack it onto legs by measured time (lane-timings `size`) instead of a
+      runner's count-based `--shard` (FUT-6961). Refused on a pull request.
+      `base` is not read. Default `false`.
+    required: false
+    default: 'false'
   working-directory:
     description: 'Consumer checkout root.'
     required: false
@@ -128,6 +137,7 @@ runs:
       env:
         INPUTS_REF: ${{ inputs.inputs-ref }}
         WHOLE_SUITE_LABEL: ${{ inputs.whole-suite-label }}
+        INVENTORY: ${{ inputs.inventory }}
       run: |
         set -euo pipefail
         node "$GITHUB_ACTION_PATH/plan.mjs" \
@@ -138,7 +148,8 @@ runs:
           --out "${{ inputs.out }}" \
           --max-shards "${{ inputs.max-shards }}" \
           --min-tests-per-shard "${{ inputs.min-tests-per-shard }}" \
-          --explain "${{ inputs.explain }}"
+          --explain "${{ inputs.explain }}" \
+          --inventory "$INVENTORY"
 
     - name: Summarise the plan
       shell: bash
