@@ -371,3 +371,42 @@ test("E6: an unchecked opaqueImports declaration cannot authorize blind reuse", 
   assert.deepEqual(ok.document.tests, ["src/a.test.ts", "src/b.test.ts"]);
   assert.equal(ok.document.inputs["src/a.test.ts"], null);
 });
+
+// ── `--inventory true`: the full run's whole list (FUT-6961) ─────────────────
+test("an inventory plan lists the lane's whole inventory, needs no diff, and is refused on a pull request", () => {
+  const { root } = repo(
+    { "src/a.ts": "export const a = 1;\n", "src/a.test.ts": "import { a } from './a';\n", "src/b.test.ts": "export {};\n", "README.md": "x\n" },
+    { "README.md": "y\n" },
+  );
+  const run = (event) => {
+    const outputs = join(root, `outputs-${event || "none"}.txt`);
+    writeFileSync(outputs, "");
+    const result = spawnSync(
+      "node",
+      // A base that does not exist: an inventory reads no diff.
+      [CLI, "--lane", "unit", "--base", "no-such-ref", "--config", ".affected-plan.json", "--out", "plan.json", "--max-shards", "4", "--inventory", "true"],
+      { cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: outputs, GITHUB_STEP_SUMMARY: "" } },
+    );
+    return { result, outputs: readFileSync(outputs, "utf8") };
+  };
+  const full = run("workflow_dispatch");
+  assert.equal(full.result.status, 0, full.result.stderr);
+  const document = JSON.parse(readFileSync(join(root, "plan.json"), "utf8"));
+  assert.equal(document.mode, "full");
+  assert.equal(document.enumerated, true);
+  assert.deepEqual(document.tests, ["src/a.test.ts", "src/b.test.ts"]);
+  assert.equal(document.counts.inventory, 2);
+  assert.match(full.outputs, /^count=2$/m);
+
+  const pr = run("pull_request");
+  assert.equal(pr.result.status, 1);
+  assert.match(pr.result.stderr, /refused an inventory plan::unit/);
+});
+
+test("a full plan that is not an inventory says nothing about enumeration", () => {
+  const { root, base } = repo({ "src/a.ts": "export const a = 1;\n", "src/a.test.ts": "import { a } from './a';\n" }, {});
+  writeFileSync(join(root, ".affected-plan.json"), JSON.stringify({ ...CONFIG, lanes: {} }));
+  const { document } = plan(root, base);
+  assert.equal(document.mode, "full");
+  assert.equal("enumerated" in document, false);
+});

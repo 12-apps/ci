@@ -34,7 +34,7 @@
  * does know (or `defaultSeconds` when it knows nothing), so a new file never
  * piles onto one leg and a broken ledger degrades to an even split by count.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 export const LEDGER_VERSION = "lane-timings-v1";
 
@@ -113,19 +113,32 @@ export function costModel(ledger, { defaultSeconds = DEFAULT_ITEM_SECONDS } = {}
 /**
  * Deal `items` onto `total` legs, longest-processing-time-first.
  *
+ * With `concurrency` > 1 (sizeLane passes it for a full run's inventory only),
+ * a leg's wall time is priced as its LONGEST item in full plus the rest
+ * divided by `concurrency` (FUT-6961): a pool runs files side by side, but no
+ * leg finishes before its slowest file does. Priced at `sum / concurrency`
+ * alone, a 585-second root suite on future-pay's unit lane (concurrency 2.44)
+ * cost 240 s, and its leg was filled to the target on top of it. With
+ * `concurrency` 1 (every serial lane) the two prices are the same.
+ *
  * Deterministic, which a shard function has to be: equal cost sorts by name,
- * equal load picks the lowest leg. Returns `total` arrays that together hold
- * every item exactly once, each sorted by name for a stable log.
+ * equal wall picks the lowest leg. Returns `total` arrays that together hold
+ * every item exactly once, each sorted by name for a stable log, with `load`
+ * (summed cost) and `wall` (the price above).
  */
-export function packLegs(items, total, cost) {
-  const legs = Array.from({ length: Math.max(total, 1) }, () => ({ load: 0, items: [] }));
+export function packLegs(items, total, cost, concurrency = 1) {
+  const share = concurrency > 0 ? concurrency : 1;
+  const legs = Array.from({ length: Math.max(total, 1) }, () => ({ load: 0, wall: 0, items: [] }));
   const ordered = [...new Set(items)].sort((a, b) => cost(b) - cost(a) || (a < b ? -1 : a > b ? 1 : 0));
+  // Longest first, so a leg's first item is its longest and is priced in full.
+  const after = (leg, item) => (leg.items.length === 0 ? cost(item) : leg.wall + cost(item) / share);
   for (const item of ordered) {
-    const lightest = legs.reduce((lo, leg) => (leg.load < lo.load ? leg : lo), legs[0]);
+    const lightest = legs.reduce((lo, leg) => (after(leg, item) < after(lo, item) ? leg : lo), legs[0]);
+    lightest.wall = after(lightest, item);
     lightest.load += cost(item);
     lightest.items.push(item);
   }
-  return legs.map((leg) => ({ load: leg.load, items: leg.items.sort() }));
+  return legs.map((leg) => ({ load: leg.load, wall: leg.wall, items: leg.items.sort() }));
 }
 
 const clampInt = (value, lo, hi) => Math.min(hi, Math.max(lo, value));
@@ -167,22 +180,49 @@ export function sizeLane(items, ledger, options = {}) {
   const estimateSeconds = unique.reduce((sum, item) => sum + cost(item), 0) / concurrency;
   const wanted = Math.max(1, Math.ceil(estimateSeconds / itemBudget));
   // Never more legs than items: an empty leg boots a runner to run nothing.
-  const shardTotal = Math.min(clampInt(wanted, minShards, maxShards), unique.length);
-  const packed = packLegs(unique, shardTotal, cost);
+  let shardTotal = Math.min(clampInt(wanted, minShards, maxShards), unique.length);
+  // A pull request's selection packs and prices exactly as before (one pool,
+  // `load / concurrency`); only a full inventory (`fit`) prices each leg by its
+  // longest file too.
+  const fit = options.fit === true;
+  const pack = (total) => packLegs(unique, total, cost, fit ? concurrency : 1);
+  let packed = pack(shardTotal);
+  // `fit` (a full run's inventory, FUT-6961): the count above prices the lane
+  // as one pool, the packing prices each leg by its longest file too. While
+  // the heaviest leg still runs past the budget AND holds more than that one
+  // file, one more leg (up to the cap) can relieve it. Off for a pull
+  // request's selection, which keeps the count it had.
+  const heaviest = (legs) => legs.reduce((top, leg) => (leg.wall > top.wall ? leg : top), legs[0]);
+  const ceiling = Math.min(maxShards, unique.length);
+  const overrun = (legs) => heaviest(legs).wall > itemBudget && heaviest(legs).items.length > 1;
+  while (fit && shardTotal < ceiling && overrun(packed)) {
+    shardTotal += 1;
+    packed = pack(shardTotal);
+  }
   const largestItem = unique.reduce((top, item) => (cost(item) > cost(top) ? item : top), unique[0]);
   return {
     shardTotal,
     legs: packed.map((leg) => leg.items),
-    legSeconds: packed.map((leg) => round1(leg.load / concurrency + fixedSeconds)),
+    legSeconds: packed.map((leg) => round1((fit ? leg.wall : leg.load / concurrency) + fixedSeconds)),
     estimateSeconds: round1(estimateSeconds),
-    wanted,
-    binding: wanted > maxShards,
+    wanted: Math.max(wanted, shardTotal),
+    binding: wanted > maxShards || (fit && shardTotal === maxShards && overrun(packed)),
     targetSeconds,
     concurrency,
     fixedSeconds,
     unknown: unique.filter((item) => !ledger.files.has(item)).sort(),
     largest: { item: largestItem, seconds: round1(cost(largestItem) / concurrency) },
   };
+}
+
+/**
+ * Items the ledger measured that are still on disk but an enumerated full
+ * inventory does not list: they ran in the last full run and would not run in
+ * this one. Sorted. `exists` is injectable for the tests.
+ */
+export function missingFromInventory(items, ledger, exists = existsSync) {
+  const listed = new Set(items);
+  return [...ledger.files.keys()].filter((item) => !listed.has(item) && exists(item)).sort();
 }
 
 function positive(value, fallback) {

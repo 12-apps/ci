@@ -102,3 +102,49 @@ test("unknown items are listed, and the largest item is named", () => {
   assert.deepEqual(sized.unknown, ["new"]);
   assert.deepEqual(sized.largest, { item: "known", seconds: 400 });
 });
+
+test("missingFromInventory: measured, on disk, unlisted — sorted", async () => {
+  const { missingFromInventory, normaliseLedger } = await import("../lib/timings.mjs");
+  const ledger = normaliseLedger({ files: { z: 1, a: 1, gone: 1, listed: 1 } });
+  assert.deepEqual(missingFromInventory(["listed"], ledger, (item) => item !== "gone"), ["a", "z"]);
+  assert.deepEqual(missingFromInventory(["listed", "a", "z"], ledger, () => true), ["gone"]);
+});
+
+test("a leg is priced by its longest file in full: a pool cannot finish before its slowest file (FUT-6961)", async () => {
+  const { packLegs } = await import("../lib/timings.mjs");
+  const cost = (item) => ({ big: 600, a: 100, b: 100, c: 100, d: 100 })[item];
+  const legs = packLegs(["big", "a", "b", "c", "d"], 2, cost, 4);
+  const withBig = legs.find((leg) => leg.items.includes("big"));
+  // Priced at sum / 4, `big` would be 150 s and its leg would take files too.
+  assert.deepEqual(withBig.items, ["big"]);
+  assert.equal(withBig.wall, 600);
+  assert.equal(legs.find((leg) => !leg.items.includes("big")).wall, 100 + 300 / 4);
+  // Serial lanes price exactly as before: wall is load.
+  assert.ok(packLegs(["a", "b", "c"], 2, cost, 1).every((leg) => leg.wall === leg.load));
+});
+
+test("fit: a full run takes one more leg while its heaviest leg overruns with more than one file, up to the cap", () => {
+  const files = { a: 400, b: 350, c: 350 }; // serial: 2 legs hold 400 | 700
+  assert.equal(sizeLane(Object.keys(files), ledgerOf(files), { maxShards: 10 }).shardTotal, 2);
+  const fit = sizeLane(Object.keys(files), ledgerOf(files), { maxShards: 10, fit: true });
+  assert.equal(fit.shardTotal, 3);
+  assert.ok(fit.legSeconds.every((s) => s <= 600), fit.legSeconds.join(","));
+  assert.equal(fit.binding, false);
+  const capped = sizeLane(Object.keys(files), ledgerOf(files), { maxShards: 2, fit: true });
+  assert.equal(capped.shardTotal, 2);
+  assert.equal(capped.binding, true);
+  // One file past the target alone on its leg: more legs cannot help, so none are added.
+  const alone = sizeLane(["huge", "x"], ledgerOf({ huge: 900, x: 10 }), { maxShards: 10, fit: true });
+  assert.equal(alone.shardTotal, 2);
+  assert.equal(alone.binding, false);
+});
+
+test("a pull request's selection (no fit) packs and prices exactly as before: one pool, load / concurrency", () => {
+  const files = { big: 600, a: 100, b: 100, c: 100, d: 100 };
+  const sized = sizeLane(Object.keys(files), ledgerOf(files, 4), { maxShards: 8 });
+  // 1,000 s / 4 = 250 s: one leg, priced as the pool, not by its longest file.
+  assert.equal(sized.shardTotal, 1);
+  assert.deepEqual(sized.legSeconds, [250]);
+  const fit = sizeLane(Object.keys(files), ledgerOf(files, 4), { maxShards: 8, fit: true });
+  assert.ok(fit.shardTotal >= 2, "a full inventory prices `big` in full and takes another leg");
+});

@@ -188,6 +188,31 @@ const resolveCommandRoutes = () => {
 const testRe = rx(laneConfig.test);
 const excludeRe = rx(laneConfig.exclude);
 const isTest = (f) => Boolean(testRe?.test(f)) && !(excludeRe?.test(f) ?? false);
+/** The lane's whole inventory: every test file under its roots. One definition, two readers. */
+const laneInventory = () => [...new Set(listSourceFiles(repoRoot, laneConfig.roots ?? dirs).filter(isTest))].sort();
+
+// `--inventory true` (FUT-6961): no diff and no selection. The plan names the
+// lane's WHOLE inventory, so a full run can deal it onto legs by measured time
+// (lane-timings `size`) instead of a runner's count-based `--shard`. It is the
+// full run's list and nothing else's: on a pull request it is refused here, as
+// emit() refuses any whole plan there.
+if (arg("inventory", "false") === "true") {
+  if (process.env.GITHUB_EVENT_NAME === "pull_request") {
+    console.error(`::error title=affected-plan refused an inventory plan::${lane}: an inventory plan is the full run's, never a pull request's.`);
+    process.exit(1);
+  }
+  const all = laneInventory();
+  emit({
+    mode: "full",
+    enumerated: true,
+    tests: all,
+    why: `the lane's whole inventory (${all.length} test file(s)), enumerated for a full run`,
+    stats: { inventory: all.length },
+    symbols: {},
+    reasons: {},
+  });
+  process.exit(0);
+}
 
 /**
  * `gherkin: { calls, projects: [{ steps, features }] }` — step files are
@@ -509,7 +534,7 @@ let globalState = { files: new Set(), blind: false };
 let selectionGlobals = [];
 let selectionGraph = { edges: new Map(), unresolved: [] };
 const globalChanges = new Set();
-const globalTests = [...new Set(listSourceFiles(repoRoot, laneConfig.roots ?? dirs).filter(isTest))].sort();
+const globalTests = laneInventory();
 if (skipGreen || Object.hasOwn(laneConfig, "selectionGlobals")) {
   try {
     globals = (skipGreen?.globals ?? []).map((source) => new RegExp(source));
@@ -694,6 +719,9 @@ function emit(plan) {
     lane: plan.lane ?? lane,
     base: plan.base ?? null,
     mode: plan.mode,
+    // A `full` plan that DOES list its tests (`--inventory`): lane-timings
+    // packs it; every other full plan enumerates nothing and is left alone.
+    ...(plan.enumerated ? { enumerated: true } : {}),
     why: plan.why,
     generatedFrom: "12-apps/ci .github/actions/affected-plan",
     counts: { ...(plan.stats ?? {}), selected: tests.length, shardTotal },

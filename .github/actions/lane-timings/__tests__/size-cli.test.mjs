@@ -73,3 +73,47 @@ test("a binding cap is a warning in the log and an output", () => {
   assert.equal(outputs.binding, "true");
   assert.match(log, /::warning title=shard cap binds \(t\)::this selection wants 10 leg\(s\)/);
 });
+
+// ── A full run's enumerated inventory (FUT-6961) ─────────────────────────────
+test("an enumerated full plan is packed like a selection", () => {
+  const { plan, outputs } = run(
+    { mode: "full", enumerated: true, tests: ["a", "b", "c", "d"], counts: { selected: 4, shardTotal: 8 } },
+    { concurrency: 1, files: { a: 500, b: 500, c: 400, d: 100 } },
+    ["--max-shards", "8"],
+  );
+  assert.equal(outputs.sized, "true");
+  assert.equal(outputs["shard-total"], "3");
+  assert.equal(plan.counts.shardTotal, 3);
+  assert.deepEqual(plan.legs.flat().sort(), ["a", "b", "c", "d"]);
+  assert.deepEqual(plan.timings.notInInventory, []);
+});
+
+test("a full plan that does not enumerate, or enumerates nothing, is left to the runner", () => {
+  for (const doc of [{ mode: "full", tests: ["a"] }, { mode: "full", enumerated: true, tests: [] }]) {
+    const { plan, outputs } = run(doc, { files: { a: 1 } });
+    assert.equal(outputs.sized, "false", JSON.stringify(doc));
+    assert.equal(plan.legs, undefined);
+  }
+});
+
+test("an item the ledger measured, on disk, but missing from the inventory is warned about, not added", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lane-timings-inventory-"));
+  writeFileSync(join(dir, "kept.test.ts"), "");
+  writeFileSync(join(dir, "dropped.test.ts"), "");
+  const planPath = join(dir, "plan.json");
+  const ledgerPath = join(dir, "ledger.json");
+  writeFileSync(planPath, JSON.stringify({ mode: "full", enumerated: true, tests: ["kept.test.ts"] }));
+  writeFileSync(ledgerPath, JSON.stringify({ files: { "kept.test.ts": 10, "dropped.test.ts": 10, "deleted.test.ts": 10 } }));
+  const log = execFileSync("node", [SIZE, "--lane", "t", "--plan", planPath, "--ledger", ledgerPath], {
+    cwd: dir, env: { ...process.env, GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "" }, encoding: "utf8",
+  });
+  assert.match(log, /::warning title=lane-timings \(t\): the inventory misses measured items::1 item\(s\).*first dropped\.test\.ts/);
+  const plan = JSON.parse(readFileSync(planPath, "utf8"));
+  assert.deepEqual(plan.timings.notInInventory, ["dropped.test.ts"]);
+  assert.deepEqual(plan.legs.flat(), ["kept.test.ts"]);
+});
+
+test("a leg priced past the target is named, whatever set the count", () => {
+  const { log } = run({ mode: "full", enumerated: true, tests: ["huge", "x"] }, { concurrency: 1, files: { huge: 900, x: 10 } }, ["--max-shards", "8"]);
+  assert.match(log, /::warning title=legs past the target \(t\)::leg \d ~15m00s priced past 10m00s; largest item huge/);
+});
