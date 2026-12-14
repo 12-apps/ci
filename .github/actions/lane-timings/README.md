@@ -68,6 +68,12 @@ disk but absent from the inventory, with a warning: they ran in the last full
 run and will not run in this one. They are not added; the lane's test pattern
 is the contract.
 
+A leg is priced as its longest item in full plus the rest divided by the
+ledger's `concurrency`: a pool runs files side by side, but no leg finishes
+before its slowest file. A full run's inventory (only) may then take one more
+leg, up to the cap, while its heaviest leg overruns the target holding more
+than that one file.
+
 ## `leg` — in each leg, before its tests
 
 ```yaml

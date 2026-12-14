@@ -92,6 +92,9 @@ function main() {
     maxShards: arg("max-shards", "4"),
     minShards: arg("min-shards", "1"),
     emptyShards: arg("empty-shards", "0"),
+    // A full run's whole inventory may take one more leg, up to the cap, for a
+    // leg its longest file would push past the target (FUT-6961).
+    fit: enumerated,
   });
 
   plan.legs = sized.legs;
