@@ -201,22 +201,26 @@ test("the JUnit staging steps ship each report's durations JSON when it exists",
     assert.match(size_, /if: \$\{\{ steps\.full-inventory\.outcome == 'success' \}\}/);
     assert.match(size_, /mode: size/);
     assert.match(size_, /ledger: \$\{\{ inputs\.unit-timings-ledger \}\}/);
+    assert.match(size_, /target-seconds: \$\{\{ inputs\.unit-full-target-seconds > 0 && inputs\.unit-full-target-seconds \|\| inputs\.lane-target-seconds \}\}/);
     assert.match(size_, /max-shards: \$\{\{ inputs\.unit-shards \}\}/);
     const up = step("full-upload", "- name: Compute the shard list");
-    assert.match(up, /if: \$\{\{ steps\.full-timings\.outputs\.sized == 'true' \}\}/);
+    assert.match(up, /if: \$\{\{ steps\.full-timings\.outcome == 'success' && steps\.full-timings\.outputs\.sized == 'true' \}\}/);
     assert.match(up, /name: affected-plan-unit/);
+    assert.match(up, /overwrite: true/, "a re-run of the whole workflow uploads under the same name");
     for (const s of [inv, size_, up]) assert.match(s, /continue-on-error: true/, "every full-run step fails open");
   });
 
   test("unit-plan: the checkout covers the full run, and its count wins only with its plan uploaded", () => {
     const checkout = plan.slice(at(plan, "- name: Checkout"), at(plan, "- name: Fetch the base"));
     assert.ok(checkout.includes(OFF_PR), checkout);
-    const sized = "steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success'";
+    const sized = "steps.full-timings.outcome == 'success' && steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success'";
     assert.ok(plan.includes(`full-sized: \${{ ${sized} }}`));
     const list = plan.slice(at(plan, "- name: Compute the shard list"));
     assert.ok(list.includes(`FULL_SIZED: \${{ ${sized} }}`));
     assert.match(list, /if \[ "\$\{FULL_SIZED:-\}" = "true" \] && \[\[ "\$\{FULL_ASKED:-\}" =~ \^\[1-9\]\[0-9\]\*\$ \]\]; then\n\s+PLAN_ASKED="\$FULL_ASKED"/);
     assert.ok(at(list, "FULL_ASKED\"") < at(list, "# Clamp rather than trust"), "the full answer is read before the clamp");
+    assert.ok(list.includes(`FULL_WANTED: \${{ ${OFF_PR} }}`));
+    assert.match(list, /elif \[ "\$\{FULL_WANTED:-\}" = "true" \]; then\n\s+echo "::warning title=unit-full-timings fell back::/, "a fall back to --shard is said out loud");
   });
 
   test("unit-tests: a packed full run downloads the plan and reads its leg", () => {

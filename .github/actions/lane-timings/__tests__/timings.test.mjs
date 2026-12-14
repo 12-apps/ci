@@ -138,3 +138,13 @@ test("fit: a full run takes one more leg while its heaviest leg overruns with mo
   assert.equal(alone.shardTotal, 2);
   assert.equal(alone.binding, false);
 });
+
+test("a pull request's selection (no fit) packs and prices exactly as before: one pool, load / concurrency", () => {
+  const files = { big: 600, a: 100, b: 100, c: 100, d: 100 };
+  const sized = sizeLane(Object.keys(files), ledgerOf(files, 4), { maxShards: 8 });
+  // 1,000 s / 4 = 250 s: one leg, priced as the pool, not by its longest file.
+  assert.equal(sized.shardTotal, 1);
+  assert.deepEqual(sized.legSeconds, [250]);
+  const fit = sizeLane(Object.keys(files), ledgerOf(files, 4), { maxShards: 8, fit: true });
+  assert.ok(fit.shardTotal >= 2, "a full inventory prices `big` in full and takes another leg");
+});

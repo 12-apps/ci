@@ -126,6 +126,16 @@ function main() {
   if (sized.unknown.length) {
     console.log(`[lane-timings] ${lane}: ${sized.unknown.length} item(s) not in the ledger, costed at its mean.`);
   }
+  // The rule is a ceiling on every leg, so say which leg the packing could not
+  // bring under it, whatever set the count (a single file past the target, or
+  // fewer items than legs) — `binding` alone names only the cap.
+  const over = sized.legSeconds.map((s, i) => [i + 1, s]).filter(([, s]) => s > sized.targetSeconds);
+  if (over.length > 0) {
+    console.log(
+      `::warning title=legs past the target (${lane})::${over.map(([leg, s]) => `leg ${leg} ~${minutes(s)}`).join(", ")} ` +
+        `priced past ${minutes(sized.targetSeconds)}; largest item ${sized.largest?.item} (~${minutes(sized.largest?.seconds ?? 0)}).`,
+    );
+  }
   if (sized.binding) {
     console.log(
       `::warning title=shard cap binds (${lane})::this selection wants ${sized.wanted} leg(s) of ` +

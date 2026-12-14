@@ -113,7 +113,8 @@ export function costModel(ledger, { defaultSeconds = DEFAULT_ITEM_SECONDS } = {}
 /**
  * Deal `items` onto `total` legs, longest-processing-time-first.
  *
- * A leg's wall time is priced as its LONGEST item in full plus the rest
+ * With `concurrency` > 1 (sizeLane passes it for a full run's inventory only),
+ * a leg's wall time is priced as its LONGEST item in full plus the rest
  * divided by `concurrency` (FUT-6961): a pool runs files side by side, but no
  * leg finishes before its slowest file does. Priced at `sum / concurrency`
  * alone, a 585-second root suite on future-pay's unit lane (concurrency 2.44)
@@ -180,7 +181,12 @@ export function sizeLane(items, ledger, options = {}) {
   const wanted = Math.max(1, Math.ceil(estimateSeconds / itemBudget));
   // Never more legs than items: an empty leg boots a runner to run nothing.
   let shardTotal = Math.min(clampInt(wanted, minShards, maxShards), unique.length);
-  let packed = packLegs(unique, shardTotal, cost, concurrency);
+  // A pull request's selection packs and prices exactly as before (one pool,
+  // `load / concurrency`); only a full inventory (`fit`) prices each leg by its
+  // longest file too.
+  const fit = options.fit === true;
+  const pack = (total) => packLegs(unique, total, cost, fit ? concurrency : 1);
+  let packed = pack(shardTotal);
   // `fit` (a full run's inventory, FUT-6961): the count above prices the lane
   // as one pool, the packing prices each leg by its longest file too. While
   // the heaviest leg still runs past the budget AND holds more than that one
@@ -189,18 +195,18 @@ export function sizeLane(items, ledger, options = {}) {
   const heaviest = (legs) => legs.reduce((top, leg) => (leg.wall > top.wall ? leg : top), legs[0]);
   const ceiling = Math.min(maxShards, unique.length);
   const overrun = (legs) => heaviest(legs).wall > itemBudget && heaviest(legs).items.length > 1;
-  while (options.fit === true && shardTotal < ceiling && overrun(packed)) {
+  while (fit && shardTotal < ceiling && overrun(packed)) {
     shardTotal += 1;
-    packed = packLegs(unique, shardTotal, cost, concurrency);
+    packed = pack(shardTotal);
   }
   const largestItem = unique.reduce((top, item) => (cost(item) > cost(top) ? item : top), unique[0]);
   return {
     shardTotal,
     legs: packed.map((leg) => leg.items),
-    legSeconds: packed.map((leg) => round1(leg.wall + fixedSeconds)),
+    legSeconds: packed.map((leg) => round1((fit ? leg.wall : leg.load / concurrency) + fixedSeconds)),
     estimateSeconds: round1(estimateSeconds),
     wanted: Math.max(wanted, shardTotal),
-    binding: wanted > maxShards || (options.fit === true && shardTotal === maxShards && overrun(packed)),
+    binding: wanted > maxShards || (fit && shardTotal === maxShards && overrun(packed)),
     targetSeconds,
     concurrency,
     fixedSeconds,

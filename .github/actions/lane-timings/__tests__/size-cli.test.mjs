@@ -112,3 +112,8 @@ test("an item the ledger measured, on disk, but missing from the inventory is wa
   assert.deepEqual(plan.timings.notInInventory, ["dropped.test.ts"]);
   assert.deepEqual(plan.legs.flat(), ["kept.test.ts"]);
 });
+
+test("a leg priced past the target is named, whatever set the count", () => {
+  const { log } = run({ mode: "full", enumerated: true, tests: ["huge", "x"] }, { concurrency: 1, files: { huge: 900, x: 10 } }, ["--max-shards", "8"]);
+  assert.match(log, /::warning title=legs past the target \(t\)::leg \d ~15m00s priced past 10m00s; largest item huge/);
+});

@@ -433,6 +433,15 @@ on:
         type: boolean
         required: false
         default: false
+      unit-full-target-seconds:
+        description: >-
+          With `unit-full-timings`: test-step seconds a FULL run's unit leg is
+          packed to, below `lane-target-seconds` for headroom when the ledger's
+          price is calibrated on another runner shape. 0 (default) uses
+          `lane-target-seconds`. Pull requests always use `lane-target-seconds`.
+        type: number
+        required: false
+        default: 0
       integration-timings-ledger:
         description: 'The same as `unit-timings-ledger`, for the integration lane, capped by `integration-shards`.'
         type: string
@@ -710,7 +719,7 @@ jobs:
       count: ${{ steps.plan.outputs.count }}
       # `true` when a FULL run's inventory was packed by measured time and the
       # plan artifact the legs read was uploaded (`unit-full-timings`).
-      full-sized: ${{ steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success' }}
+      full-sized: ${{ steps.full-timings.outcome == 'success' && steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success' }}
       # The lane verdict key this run computed, handed to the post-matrix
       # recorder. Passed rather than recomputed: two computations of one key are
       # two things that can disagree, and a recorder writing a DIFFERENT key
@@ -911,11 +920,11 @@ jobs:
           lane: unit
           plan: affected-plan.unit.json
           ledger: ${{ inputs.unit-timings-ledger }}
-          target-seconds: ${{ inputs.lane-target-seconds }}
+          target-seconds: ${{ inputs.unit-full-target-seconds > 0 && inputs.unit-full-target-seconds || inputs.lane-target-seconds }}
           max-shards: ${{ inputs.unit-shards }}
       - name: Upload the full run's packed plan
         id: full-upload
-        if: ${{ steps.full-timings.outputs.sized == 'true' }}
+        if: ${{ steps.full-timings.outcome == 'success' && steps.full-timings.outputs.sized == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
@@ -923,6 +932,8 @@ jobs:
           path: affected-plan.unit.json
           if-no-files-found: error
           retention-days: 14
+          # A re-run of the whole workflow uploads again under the same name.
+          overwrite: true
 
       # ── Has this exact tree already passed THIS LANE? (opt-in) ─────────────
       # The verdict lookup lives HERE, ahead of sizing, rather than inside each
@@ -1049,7 +1060,9 @@ jobs:
           # The same answer for a FULL run packed by measured time, counted only
           # when the plan the legs read was uploaded: a count without its list
           # would size a matrix whose legs fall back to `--shard` over the wrong n.
-          FULL_SIZED: ${{ steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success' }}
+          FULL_SIZED: ${{ steps.full-timings.outcome == 'success' && steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success' }}
+          # Asked for, so a fall back to the `--shard` split is said out loud.
+          FULL_WANTED: ${{ inputs.unit-full-timings && inputs.unit-timings-ledger != '' && inputs.affected-plan-config != '' && github.event_name != 'pull_request' }}
           FULL_ASKED: ${{ steps.full-timings.outputs.shard-total }}
           # PR-ONLY, and this is the load-bearing half of the input. The push
           # run is the post-merge safety net: it skips nothing, by definition.
@@ -1076,6 +1089,8 @@ jobs:
           # A full run's count is never 0 here: an empty inventory is not sized.
           if [ "${FULL_SIZED:-}" = "true" ] && [[ "${FULL_ASKED:-}" =~ ^[1-9][0-9]*$ ]]; then
             PLAN_ASKED="$FULL_ASKED"
+          elif [ "${FULL_WANTED:-}" = "true" ]; then
+            echo "::warning title=unit-full-timings fell back::the full run was not packed by measured time (inventory, sizing or upload failed — see the steps above); the legs split by --shard=i/n instead."
           fi
           # Clamp rather than trust: a bad INPUT must never reach the matrix.
           if ! [[ "$SHARDS" =~ ^[0-9]+$ ]] || [ "$SHARDS" -lt 1 ]; then
