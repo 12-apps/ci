@@ -415,6 +415,24 @@ on:
         type: string
         required: false
         default: ''
+      unit-full-timings:
+        description: >-
+          Pack the FULL run's unit lane by measured time too (FUT-6961). Off a
+          pull request, with `unit-timings-ledger` and `affected-plan-config`
+          set, the plan job lists the lane's whole inventory (affected-plan
+          `inventory`, the same config the pull requests select from), sizes
+          it from the ledger exactly as a pull request's selection is sized
+          (`ceil(estimate / lane-target-seconds)` legs, capped by
+          `unit-shards`), and each leg runs its own list through
+          `LANE_LEG_FILE`. `unit-full-command` must then run that list and
+          drop the appended `--shard`, as `unit-test-command` already does.
+          Without it the full run splits by the runner's `--shard=i/n`, which
+          counts FILES: on future-pay's daily run of 2026-12-14 one leg of
+          twelve ran 17.8 minutes and the shortest 6.6. Any failure of the
+          inventory or the sizing leaves that `--shard` split in force.
+        type: boolean
+        required: false
+        default: false
       integration-timings-ledger:
         description: 'The same as `unit-timings-ledger`, for the integration lane, capped by `integration-shards`.'
         type: string
@@ -690,6 +708,9 @@ jobs:
       # input, so the job names and the guard conditions describe the matrix
       # that actually ran.
       count: ${{ steps.plan.outputs.count }}
+      # `true` when a FULL run's inventory was packed by measured time and the
+      # plan artifact the legs read was uploaded (`unit-full-timings`).
+      full-sized: ${{ steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success' }}
       # The lane verdict key this run computed, handed to the post-matrix
       # recorder. Passed rather than recomputed: two computations of one key are
       # two things that can disagree, and a recorder writing a DIFFERENT key
@@ -708,10 +729,11 @@ jobs:
       # command hashes the TREE, so there has to be one.
       - name: Checkout
         if: >-
-          ${{ (inputs.unit-plan-command != ''
+          ${{ ((inputs.unit-plan-command != ''
               || inputs.affected-plan-config != ''
               || inputs.unit-fingerprint-command != '')
-              && github.event_name == 'pull_request' }}
+              && github.event_name == 'pull_request')
+              || (inputs.unit-full-timings && inputs.unit-timings-ledger != '' && inputs.affected-plan-config != '' && github.event_name != 'pull_request') }}
         uses: actions/checkout@v4
         with:
           # The caller's plan command almost certainly diffs against a merge
@@ -857,6 +879,51 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # ── Pack the FULL run by measured time too (opt-in, FUT-6961) ──────────
+      # A full run selects nothing, so it used to hand the runner `--shard=i/n`,
+      # which splits by FILE COUNT: the slow files bunched up and one leg of
+      # future-pay's daily run took 17.8 minutes while another took 6.6. Here
+      # the plan lists the lane's whole inventory instead, the ledger sizes and
+      # packs it exactly as a pull request's selection, and each leg reads its
+      # own list. Every step fails OPEN: no inventory, no sizing or no upload
+      # leaves `full-sized` false and the legs split by `--shard` as before.
+      - name: List the lane's whole inventory for the full run
+        id: full-inventory
+        if: ${{ inputs.unit-full-timings && inputs.unit-timings-ledger != '' && inputs.affected-plan-config != '' && github.event_name != 'pull_request' }}
+        continue-on-error: true
+        uses: 12-apps/ci/.github/actions/affected-plan@v2
+        with:
+          lane: unit
+          base: HEAD
+          inventory: 'true'
+          config: ${{ inputs.affected-plan-config }}
+          out: affected-plan.unit.json
+          max-shards: ${{ inputs.unit-shards }}
+          upload-artifact: 'false'
+          explain: 'false'
+      - name: Size the full run by measured time
+        id: full-timings
+        if: ${{ steps.full-inventory.outcome == 'success' }}
+        continue-on-error: true
+        uses: 12-apps/ci/.github/actions/lane-timings@v2
+        with:
+          mode: size
+          lane: unit
+          plan: affected-plan.unit.json
+          ledger: ${{ inputs.unit-timings-ledger }}
+          target-seconds: ${{ inputs.lane-target-seconds }}
+          max-shards: ${{ inputs.unit-shards }}
+      - name: Upload the full run's packed plan
+        id: full-upload
+        if: ${{ steps.full-timings.outputs.sized == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: affected-plan-unit
+          path: affected-plan.unit.json
+          if-no-files-found: error
+          retention-days: 14
+
       # ── Has this exact tree already passed THIS LANE? (opt-in) ─────────────
       # The verdict lookup lives HERE, ahead of sizing, rather than inside each
       # shard — and that placement is the whole point.
@@ -979,6 +1046,11 @@ jobs:
           # sized the list the legs run (after skip-green), so it wins over both.
           TIMINGS_SIZED: ${{ steps.timings.outputs.sized }}
           TIMINGS_ASKED: ${{ steps.timings.outputs.shard-total }}
+          # The same answer for a FULL run packed by measured time, counted only
+          # when the plan the legs read was uploaded: a count without its list
+          # would size a matrix whose legs fall back to `--shard` over the wrong n.
+          FULL_SIZED: ${{ steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success' }}
+          FULL_ASKED: ${{ steps.full-timings.outputs.shard-total }}
           # PR-ONLY, and this is the load-bearing half of the input. The push
           # run is the post-merge safety net: it skips nothing, by definition.
           # A selector asked to size a push diff has no PR base to narrow
@@ -1000,6 +1072,10 @@ jobs:
           fi
           if [ "${TIMINGS_SIZED:-}" = "true" ] && [[ "${TIMINGS_ASKED:-}" =~ ^[0-9]+$ ]]; then
             PLAN_ASKED="$TIMINGS_ASKED"
+          fi
+          # A full run's count is never 0 here: an empty inventory is not sized.
+          if [ "${FULL_SIZED:-}" = "true" ] && [[ "${FULL_ASKED:-}" =~ ^[1-9][0-9]*$ ]]; then
+            PLAN_ASKED="$FULL_ASKED"
           fi
           # Clamp rather than trust: a bad INPUT must never reach the matrix.
           if ! [[ "$SHARDS" =~ ^[0-9]+$ ]] || [ "$SHARDS" -lt 1 ]; then
@@ -1212,7 +1288,7 @@ jobs:
       # can silently disagree with the plan that sized its matrix, and nothing
       # in the run compares the two.
       - name: Download the affected test plan
-        if: ${{ inputs.affected-plan-config != '' && github.event_name == 'pull_request' }}
+        if: ${{ (inputs.affected-plan-config != '' && github.event_name == 'pull_request') || needs.unit-plan.outputs.full-sized == 'true' }}
         uses: actions/download-artifact@v4
         with:
           name: affected-plan-unit
@@ -1222,9 +1298,11 @@ jobs:
       # plan's `legs`), checked to cover the plan exactly once. The caller's
       # command reads LANE_LEG_FILE and runs exactly those files, dropping
       # its own `--shard`. A plan that was never sized hands back no file.
+      # A full run packed by measured time (`unit-full-timings`) reads its leg
+      # the same way: the plan job uploads only a plan it sized.
       - name: Read this leg's list from the plan
         id: leg
-        if: ${{ inputs.unit-timings-ledger != '' && inputs.affected-plan-config != '' && github.event_name == 'pull_request' }}
+        if: ${{ (inputs.unit-timings-ledger != '' && inputs.affected-plan-config != '' && github.event_name == 'pull_request') || needs.unit-plan.outputs.full-sized == 'true' }}
         uses: 12-apps/ci/.github/actions/lane-timings@v2
         with:
           mode: leg

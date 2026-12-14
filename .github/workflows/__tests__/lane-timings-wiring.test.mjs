@@ -164,3 +164,68 @@ test("the JUnit staging steps ship each report's durations JSON when it exists",
     }
   }
 });
+
+// ── The FULL run packed by measured time (`unit-full-timings`, FUT-6961) ─────
+// A full run lists the lane's inventory, sizes it from the same ledger, uploads
+// the plan, and only then counts it; the legs read their list exactly as a pull
+// request's do. Every step fails open, so a broken inventory leaves `--shard`.
+{
+  const plan = job(tests, "unit-plan");
+  const legs = job(tests, "unit-tests");
+  const at = (text, needle) => {
+    const i = text.indexOf(needle);
+    assert.notEqual(i, -1, `missing: ${needle}`);
+    return i;
+  };
+  const step = (id, until) => plan.slice(at(plan, `id: ${id}`), until ? at(plan, until) : undefined);
+  const OFF_PR = "inputs.unit-full-timings && inputs.unit-timings-ledger != '' && inputs.affected-plan-config != '' && github.event_name != 'pull_request'";
+
+  test("unit-full-timings is an opt-in boolean, off by default", () => {
+    const input = tests.slice(at(tests, "      unit-full-timings:\n"), at(tests, "      integration-timings-ledger:\n"));
+    assert.match(input, /type: boolean/);
+    assert.match(input, /default: false/);
+  });
+
+  test("unit-plan: full run inventory → size → upload → shard list, off a pull request only, failing open", () => {
+    const inventory = at(plan, "id: full-inventory");
+    const size = at(plan, "id: full-timings");
+    const upload = at(plan, "id: full-upload");
+    const list = at(plan, "- name: Compute the shard list");
+    assert.ok(inventory < size && size < upload && upload < list);
+    const inv = step("full-inventory", "id: full-timings");
+    assert.ok(inv.includes(`if: \${{ ${OFF_PR} }}`), inv);
+    assert.match(inv, /uses: 12-apps\/ci\/\.github\/actions\/affected-plan@v2/);
+    assert.match(inv, /inventory: 'true'/);
+    assert.match(inv, /upload-artifact: 'false'/);
+    const size_ = step("full-timings", "id: full-upload");
+    assert.match(size_, /if: \$\{\{ steps\.full-inventory\.outcome == 'success' \}\}/);
+    assert.match(size_, /mode: size/);
+    assert.match(size_, /ledger: \$\{\{ inputs\.unit-timings-ledger \}\}/);
+    assert.match(size_, /max-shards: \$\{\{ inputs\.unit-shards \}\}/);
+    const up = step("full-upload", "- name: Compute the shard list");
+    assert.match(up, /if: \$\{\{ steps\.full-timings\.outputs\.sized == 'true' \}\}/);
+    assert.match(up, /name: affected-plan-unit/);
+    for (const s of [inv, size_, up]) assert.match(s, /continue-on-error: true/, "every full-run step fails open");
+  });
+
+  test("unit-plan: the checkout covers the full run, and its count wins only with its plan uploaded", () => {
+    const checkout = plan.slice(at(plan, "- name: Checkout"), at(plan, "- name: Fetch the base"));
+    assert.ok(checkout.includes(OFF_PR), checkout);
+    const sized = "steps.full-timings.outputs.sized == 'true' && steps.full-upload.outcome == 'success'";
+    assert.ok(plan.includes(`full-sized: \${{ ${sized} }}`));
+    const list = plan.slice(at(plan, "- name: Compute the shard list"));
+    assert.ok(list.includes(`FULL_SIZED: \${{ ${sized} }}`));
+    assert.match(list, /if \[ "\$\{FULL_SIZED:-\}" = "true" \] && \[\[ "\$\{FULL_ASKED:-\}" =~ \^\[1-9\]\[0-9\]\*\$ \]\]; then\n\s+PLAN_ASKED="\$FULL_ASKED"/);
+    assert.ok(at(list, "FULL_ASKED\"") < at(list, "# Clamp rather than trust"), "the full answer is read before the clamp");
+  });
+
+  test("unit-tests: a packed full run downloads the plan and reads its leg", () => {
+    const download = legs.slice(at(legs, "- name: Download the affected test plan"), at(legs, "- name: Read this leg's list"));
+    assert.match(download, /\|\| needs\.unit-plan\.outputs\.full-sized == 'true' \}\}/);
+    const leg = legs.slice(at(legs, "- name: Read this leg's list"), at(legs, "- name: Run unit tests"));
+    assert.match(leg, /\|\| needs\.unit-plan\.outputs\.full-sized == 'true' \}\}/);
+    const run = legs.slice(at(legs, "- name: Run unit tests"));
+    assert.match(run, /LANE_LEG_FILE: \$\{\{ steps\.leg\.outputs\.file != ''/);
+    assert.match(run, /AFFECTED_PLAN_FILE: \$\{\{ inputs\.affected-plan-config != '' && github\.event_name == 'pull_request'/, "a full run is handed its leg, never a plan to select from");
+  });
+}
