@@ -284,6 +284,19 @@ A slot's empty store is `cp -al` of it (`CI_RUNNER_PNPM_SEED`): the same
 filesystem, so nothing is copied, and the first job on a host reuses it too.
 `ci-runner-prewarm.service` reads it at boot, off the jobs' path.
 
+**A slot keeps its checkouts' git objects too (FUT-6459).** With npm off the
+wire, the checkout was most of what a host downloads: 146 MB a job on 7 hosts
+(89 jobs, 2026-12-16), against 108 MB for a depth-1 fetch of future-pay and
+194 MB for its history. So the work folder also keeps each checkout's `.git`
+(`<repo>/<repo>/.git`, none of its tree) and the runner's `_actions` and
+`_tool`; a half-done rebase or merge and lock files are removed. actions/checkout
+finds the repository, cleans and resets it, and fetches only what the slot
+lacks (a week-old `.git`: 19 MB instead of 108). A slot ran 2.84 jobs that
+evening, so about two checkouts in three fetch next to nothing.
+`CI_RUNNER_GIT_KEEP=0` turns it off; kept checkouts over
+`CI_RUNNER_GIT_KEEP_MAX_MB` (6000) are dropped. It needs a slot that keeps a
+store.
+
 ## The switch, and how to undo it
 
 Every job in these reusable workflows says
