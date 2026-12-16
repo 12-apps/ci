@@ -293,6 +293,45 @@ test("only the kept store survives a job: the rest of the work folder goes, and 
   assert.ok(!existsSync(path.join(work, ".pnpm-store")), "a store over its cap is emptied");
 });
 
+test("a slot keeps each checkout's .git, _actions and _tool, and nothing of the tree (FUT-6459)", () => {
+  const { dir } = runOnce({});
+  const work = path.join(dir, "slot-1-work");
+  const put = (rel) => { mkdirSync(path.dirname(path.join(work, rel)), { recursive: true }); writeFileSync(path.join(work, rel), "x"); };
+  put("app/app/.git/objects/pack/p.pack");
+  put("app/app/.git/rebase-merge/done");
+  put("app/app/.git/index.lock");
+  put("app/app/src/file.ts");
+  put("app/app/.env");
+  put("app/other/file.txt");
+  put("_actions/actions/checkout/v4/action.yml");
+  put("_tool/node/24/x64/bin/node");
+  put("_temp/script.sh");
+  put(".leftover");
+  put("loose.txt");
+  const reset = (vars) => spawnSync("bash", ["-c", `
+    set -euo pipefail
+    slot=1 data_dir="$1" CI_RUNNER_DISK=""
+    log() { echo "$*" >&2; }
+    eval "$(sed -n '/^keep_store=0$/,/^}$/p' "$2")"
+    work_reset`, "_", dir, SCRIPT], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+  const kept = reset({});
+  assert.equal(kept.status, 0, kept.stderr);
+  const has = (rel) => existsSync(path.join(work, rel));
+  assert.ok(has("app/app/.git/objects/pack/p.pack"), "the checkout's objects are kept");
+  assert.ok(has("_actions/actions/checkout/v4/action.yml") && has("_tool/node/24/x64/bin/node"));
+  assert.ok(!has("app/app/.git/rebase-merge") && !has("app/app/.git/index.lock"), "a half-done rebase and locks go");
+  assert.ok(!has("app/app/src") && !has("app/app/.env") && !has("app/other"), "nothing of the tree is kept");
+  assert.ok(!has("_temp") && !has(".leftover") && !has("loose.txt"));
+  // Over the cap, the kept checkouts go; CI_RUNNER_GIT_KEEP=0 keeps none.
+  const over = reset({ CI_RUNNER_GIT_KEEP_MAX_MB: "-1" });
+  assert.equal(over.status, 0, over.stderr);
+  assert.ok(!has("app/app/.git") && has("_actions/actions/checkout/v4/action.yml"));
+  put("app/app/.git/HEAD");
+  const off = reset({ CI_RUNNER_GIT_KEEP: "0" });
+  assert.equal(off.status, 0, off.stderr);
+  assert.ok(!has("app") && !has("_actions") && !has("_tool"), "off, only the store survives");
+});
+
 test("an empty slot store is seeded by hardlinks from the image's store, and never over a kept one (FUT-6459)", () => {
   const seedDir = mkdtempSync(path.join(tmpdir(), "seed-"));
   mkdirSync(path.join(seedDir, "v10", "files"), { recursive: true });

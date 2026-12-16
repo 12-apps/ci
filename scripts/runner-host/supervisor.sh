@@ -213,9 +213,10 @@ disk_down() {
 #
 # So a slot that keeps a store mounts ONE host directory as the whole work
 # folder, with the store inside it: store and node_modules share a mount and
-# pnpm hardlinks. The store outlives the job; nothing else does — the rest of
-# the directory is removed before and after every job. The first job of a slot
-# downloads as before, every later job on that host reuses what it fetched.
+# pnpm hardlinks. The store outlives the job (and, below, the checkouts' git
+# objects); nothing else does: the rest of the directory is removed before and
+# after every job. The first job of a slot downloads as before, every later job
+# on that host reuses what it fetched.
 # CI_RUNNER_PNPM_KEEP_SLOTS lists the slots that keep one (default `all`), or
 # empty for none. Slot 1 alone was the arm of the experiment: seeded from the
 # image it downloaded 34 packages a job against 2,117 for slot 2 and installed
@@ -236,10 +237,48 @@ store_max_mb="${CI_RUNNER_PNPM_KEEP_MAX_MB:-16000}"
 # stops (2026-12-10: 48 slot-1 jobs on 34 hosts), so a store filled by the
 # slot alone saved only a third of the downloads (FUT-6459).
 seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
+# ── the slot's git objects and actions (FUT-6459) ────────────────────────────
+# With npm off the wire, a job's checkout was the bulk of what a host downloads:
+# 146 MB a job on 7 hosts (89 jobs, 2026-12-16 20:30-20:55 UTC), against 108 MB
+# for a depth-1 fetch of future-pay and 194 MB for its history. So the work
+# folder also keeps each checkout's `.git` (`<repo>/<repo>/.git`, nothing of its
+# tree) and the runner's `_actions` and `_tool`. actions/checkout finds the
+# repository, cleans and resets it, and fetches only what the slot lacks: a
+# week-old `.git` took 19 MB instead of 108 (2026-12-16), a minutes-old one
+# about nothing. A slot ran 2.84 jobs that evening (301 jobs on 106 slots), so
+# about two checkouts in three fetch next to nothing. A checkout it cannot
+# reuse it deletes and fetches whole, as before. CI_RUNNER_GIT_KEEP=0 turns it off; past CI_RUNNER_GIT_KEEP_MAX_MB they
+# are dropped like an over-cap store.
+keep_git=0
+(( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-1}" != 0 ]] && keep_git=1
+git_max_mb="${CI_RUNNER_GIT_KEEP_MAX_MB:-6000}"
 work_reset() {
   (( keep_store )) || return 0
   mkdir -p "$work"
-  find "$work" -mindepth 1 -maxdepth 1 ! -name .pnpm-store -exec rm -rf {} + 2>/dev/null || true
+  if (( keep_git )); then
+    local mb
+    mb=$(find "$work" -mindepth 3 -maxdepth 3 -name .git -type d -print0 2>/dev/null | xargs -0 -r du -scm 2>/dev/null | tail -n1 | cut -f1) || true
+    if [[ -n "$mb" ]] && (( mb > git_max_mb )); then
+      log "kept checkouts at ${mb} MB, over ${git_max_mb}: dropped"
+      find "$work" -mindepth 3 -maxdepth 3 -name .git -type d -exec rm -rf {} + 2>/dev/null || true
+    fi
+    find "$work" -mindepth 1 -maxdepth 1 ! -name .pnpm-store ! -name _actions ! -name _tool ! -name '[._]*' -type d -print0 2>/dev/null \
+      | while IFS= read -r -d '' top; do
+          find "$top" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' sub; do
+            if [[ -d "$sub/.git" && ! -L "$sub" ]]; then
+              find "$sub" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} + 2>/dev/null || true
+              # What a killed job may leave half done; checkout removes the locks too.
+              rm -rf "$sub"/.git/{rebase-merge,rebase-apply,sequencer,MERGE_HEAD,CHERRY_PICK_HEAD,REVERT_HEAD,index.lock,shallow.lock} 2>/dev/null || true
+            else
+              rm -rf "$sub" 2>/dev/null || true
+            fi
+          done
+        done || true
+    find "$work" -mindepth 1 -maxdepth 1 -type d -empty ! -name .pnpm-store -delete 2>/dev/null || true
+    find "$work" -mindepth 1 -maxdepth 1 ! -name .pnpm-store ! -name _actions ! -name _tool \( ! -type d -o -name '[._]*' \) -exec rm -rf {} + 2>/dev/null || true
+  else
+    find "$work" -mindepth 1 -maxdepth 1 ! -name .pnpm-store -exec rm -rf {} + 2>/dev/null || true
+  fi
   # A store past its cap starts again empty: the disk is the slot's too.
   local mb
   [[ -d "$work/.pnpm-store" ]] || return 0
