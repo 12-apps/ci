@@ -134,7 +134,7 @@ function runOnce(env = {}, opts = {}) {
     timeout: opts.stopAfterMs ?? 30_000,
     killSignal: "SIGTERM",
     env: {
-      PATH: `${dir}:${process.env.PATH}`,
+      PATH: `${opts.extraPath ? `${opts.extraPath}:` : ""}${dir}:${process.env.PATH}`,
       CI_RUNNER_TOKEN: "pat",
       CI_RUNNER_SCOPE: "repos/acme/app",
       CI_RUNNER_LABELS: "acme-ci, gpu ,",
@@ -144,6 +144,7 @@ function runOnce(env = {}, opts = {}) {
       CI_RUNNER_STATE_DIR: dir,
       CI_RUNNER_DATA_DIR: dir,
       CI_RUNNER_POLL_SECONDS: "0.2",
+      CI_RUNNER_GITHUB_PIN: "0",
       ...env,
     },
   });
@@ -824,4 +825,36 @@ test("a job too short for the poll to see still has its ledger line logged", () 
   // The container came and went between two polls: no "Running job:" was read.
   const { stderr } = runOnce({}, { runPolls: 0, logs: "", usage: `${LEDGER}\n` });
   assert.ok(stderr.includes(`usage ${LEDGER}`), stderr);
+});
+
+/** A host where github.com resolves to `resolved` and only `answering` addresses answer on 443 (PROT-526). */
+function githubStubs(dir, resolved, answering) {
+  writeFileSync(path.join(dir, "getent"), `#!/usr/bin/env bash\necho "${resolved} STREAM github.com"\n`);
+  writeFileSync(path.join(dir, "timeout"), `#!/usr/bin/env bash
+if [[ "$*" == */dev/tcp/* ]]; then
+  for ip in ${answering.join(" ")}; do [[ "$*" == */dev/tcp/$ip/443* ]] && exit 0; done
+  exit 124
+fi
+shift; exec "$@"
+`);
+  for (const bin of ["getent", "timeout"]) chmodSync(path.join(dir, bin), 0o755);
+}
+
+test("a github.com address that does not answer is replaced in the job container by one that does (PROT-526)", () => {
+  const pin = (resolved, answering, env = {}) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "gh-pin-"));
+    githubStubs(dir, resolved, answering);
+    return runOnce({ CI_RUNNER_GITHUB_PIN: "1", CI_RUNNER_GITHUB_FALLBACK_IPS: "10.0.0.2 10.0.0.3", ...env }, { extraPath: dir });
+  };
+  const silent = pin("10.0.0.1", ["10.0.0.3"]);
+  assert.equal(silent.status, 0, silent.stderr);
+  assert.equal(argAfter(dockerRun(silent.calls).argv, "--add-host"), "github.com:10.0.0.3", "the first fallback that answers");
+  assert.match(silent.stderr, /github\.com at 10\.0\.0\.1 does not answer on 443: the job uses 10\.0\.0\.3/);
+  const fine = pin("10.0.0.1", ["10.0.0.1"]);
+  assert.ok(!dockerRun(fine.calls).argv.includes("--add-host"), "an address that answers is left alone");
+  const none = pin("10.0.0.1", []);
+  assert.equal(none.status, 0, none.stderr);
+  assert.ok(!dockerRun(none.calls).argv.includes("--add-host"), "no fallback answers: the job runs as before");
+  const off = pin("10.0.0.1", ["10.0.0.3"], { CI_RUNNER_GITHUB_PIN: "0" });
+  assert.ok(!dockerRun(off.calls).argv.includes("--add-host"), "CI_RUNNER_GITHUB_PIN=0 turns it off");
 });

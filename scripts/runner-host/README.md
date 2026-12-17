@@ -665,6 +665,18 @@ it:
   not answer, instead of reading that as a finished job; with docker down it
   does not register a runner at all, it waits.
 
+## A github.com address that does not answer
+
+On 2026-12-17 from 17:20 UTC (PROT-526), three github.com addresses stopped
+answering every host in eu-north-1 while the others kept serving the same
+hosts. DNS hands a job one address, so a job given a silent one hung 135 s in
+git and failed, and a re-run passed or failed by luck. Before each job the slot
+now connects to the address github.com resolves to; if it does not answer in
+`CI_RUNNER_GITHUB_PROBE_S` (3) seconds, the job container gets
+`--add-host github.com:<ip>` with the first of `CI_RUNNER_GITHUB_FALLBACK_IPS`
+that answers, and the slot logs it. An address that answers is left alone.
+`CI_RUNNER_GITHUB_PIN=0` turns it off.
+
 ## Operating it
 
 ```bash
