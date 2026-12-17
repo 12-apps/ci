@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync, execFileSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, statSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, statSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -414,7 +414,46 @@ test("a kept .git with no valid HEAD or origin URL drops the checkout (FUT-7169)
     const r = workReset(dir, KEEP_GIT);
     assert.equal(r.status, 0, r.stderr);
     assert.ok(!existsSync(path.join(work, "app")), `dropped: ${JSON.stringify(opts)}`);
-    assert.match(r.stderr, /no valid HEAD or origin URL: dropped/);
+    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL or a symlink\): dropped/);
+    assert.ok(existsSync(path.join(work, ".pnpm-store")), "the store is kept");
+  }
+});
+
+test("a kept .git holding a symlink is dropped, and the host file it points at is untouched (FUT-7169)", () => {
+  // Root follows a symlink in the middle of a path: each shape here once made
+  // work_reset delete, move or read a file outside the work folder.
+  const cases = [
+    { name: "objects/info -> a host folder (rm -rf of its alternates)", link: "objects/info", host: { "alternates/keep": "x" } },
+    { name: "refs -> a host folder (its remotes/ moved into the work folder)", link: "refs", host: { "remotes/origin/main": "x" } },
+    { name: "refs -> a host folder, HEAD a ref into it (a host file read into HEAD)", link: "refs", head: "ref: refs/token", host: { token: `${SHA}\n` } },
+    { name: "refs/heads -> a host folder, HEAD a ref into it", link: "refs/heads", head: "ref: refs/heads/token", host: { token: `${SHA}\n` } },
+    { name: "objects itself", link: "objects", host: { "pack/p.pack": "x" } },
+    { name: "a pack inside objects", link: "objects/pack/p.pack", file: true },
+    { name: "HEAD", link: "HEAD", file: true, body: `${SHA}\n` },
+    { name: "config", link: "config", file: true, body: '[remote "origin"]\n\turl = https://github.com/acme/app\n' },
+    { name: "packed-refs", link: "packed-refs", file: true, body: `${OLD} refs/remotes/origin/old\n` },
+    { name: "shallow", link: "shallow", file: true, body: `${SHA}\n` },
+  ];
+  for (const c of cases) {
+    const { dir } = runOnce({});
+    const work = path.join(dir, "slot-1-work");
+    const g = sparseCheckout(work, { head: c.head });
+    const host = mkdtempSync(path.join(tmpdir(), "host-"));
+    const files = c.file ? { target: c.body ?? "x" } : c.host;
+    for (const [rel, body] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(host, rel)), { recursive: true });
+      writeFileSync(path.join(host, rel), body);
+    }
+    rmSync(path.join(g, c.link), { recursive: true, force: true });
+    symlinkSync(c.file ? path.join(host, "target") : host, path.join(g, c.link));
+    mkdirSync(path.join(work, ".pnpm-store"), { recursive: true });
+    const r = workReset(dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(path.join(work, "app")), `dropped: ${c.name}`);
+    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL or a symlink\): dropped/, c.name);
+    for (const [rel, body] of Object.entries(files)) {
+      assert.equal(readFileSync(path.join(host, rel), "utf8"), body, `${c.name}: the host's ${rel} is untouched`);
+    }
     assert.ok(existsSync(path.join(work, ".pnpm-store")), "the store is kept");
   }
 });

@@ -265,7 +265,8 @@ git_max_mb="${CI_RUNNER_GIT_KEEP_MAX_MB:-6000}"
 # and refs/remotes move into a fresh `.git`, with HEAD detached at the commit it
 # held and a config that names only the origin URL. Files are moved, written and
 # read as data: no git runs as root on a config a job wrote. A HEAD or URL that
-# does not parse drops the checkout, and the next job fetches whole.
+# does not parse, or a symlink in what is used, drops the checkout, and the next
+# job fetches whole.
 git_origin_url() {
   awk '
     /^[[:space:]]*\[/ { s = ($0 ~ /^[[:space:]]*\[remote "origin"\][[:space:]]*$/); next }
@@ -291,6 +292,13 @@ git_head_sha() {
 git_rebuild() {
   local g="$1/.git" n="$1/.git.rebuild" url sha owner
   [[ -d "$g" && ! -L "$g" && -d "$g/objects" && ! -L "$g/objects" ]] || return 1
+  # Root follows a symlink anywhere along a path, not only at its end: a job's
+  # `objects/info -> /etc` or `refs -> /host/dir` would have it delete, move or
+  # read host files. So any symlink in what is used refuses the whole `.git`,
+  # before anything is touched; a FIFO for config or HEAD would hang the read.
+  [[ -f "$g/config" && ! -L "$g/config" && -f "$g/HEAD" && ! -L "$g/HEAD" && ! -L "$g/refs" ]] || return 1
+  [[ ! -L "$g/packed-refs" && ! -L "$g/shallow" ]] || return 1
+  [[ -z "$(find "$g/objects" "$g/refs" -type l -print -quit 2>/dev/null)" ]] || return 1
   url=$(git_origin_url "$g") || true
   [[ "$url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
   sha=$(git_head_sha "$g") || true
@@ -306,7 +314,7 @@ git_rebuild() {
     grep -E '^(# pack-refs with:.*|[0-9a-f]{40} refs/remotes/[^[:space:]]+)$' "$g/packed-refs" > "$n/packed-refs" || true
   fi
   [[ -d "$g/refs/remotes" && ! -L "$g/refs/remotes" ]] && { mv "$g/refs/remotes" "$n/refs/remotes" || return 1; }
-  find "$n/objects" "$n/refs" \( -type l -o -name '*.lock' \) -prune -exec rm -rf {} + 2>/dev/null || true
+  find "$n/refs" -name '*.lock' -prune -exec rm -rf {} + 2>/dev/null || true
   printf '%s\n' "$sha" > "$n/HEAD" || return 1
   printf '[remote "origin"]\n\turl = %s\n' "$url" > "$n/config" || return 1
   # Moved files keep the job's owner; what is written here is root's until chowned.
@@ -331,7 +339,7 @@ work_reset() {
             if [[ -d "$sub/.git" && ! -L "$sub" && ! -L "$sub/.git" ]]; then
               find "$sub" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} + 2>/dev/null || true
               if ! git_rebuild "$sub"; then
-                log "kept checkout ${sub#"$work"/} has no valid HEAD or origin URL: dropped"
+                log "kept checkout ${sub#"$work"/} could not be rebuilt (HEAD, origin URL or a symlink): dropped"
                 rm -rf "$sub" 2>/dev/null || true
               fi
             else

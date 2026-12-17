@@ -294,8 +294,8 @@ alternates), `shallow` and the remote refs move into a fresh one, with HEAD deta
 the commit it held and a config that names only `remote.origin.url`. The last job's
 config, index, `info/` (sparse patterns), hooks, branches and worktrees go: a kept
 non-cone sparse config made the next full checkout write a few paths of the old ref.
-No git runs as root on a job's config; a HEAD or URL that does not parse drops the
-checkout, and the next job fetches whole. actions/checkout
+No git runs as root on a job's config; a HEAD or URL that does not parse, or a
+symlink anywhere in what is used, drops the checkout, and the next job fetches whole. actions/checkout
 finds the repository, cleans and resets it, and fetches only what the slot
 lacks (a week-old `.git`: 19 MB instead of 108). A slot ran 2.84 jobs that
 evening, so about two checkouts in three fetch next to nothing.
