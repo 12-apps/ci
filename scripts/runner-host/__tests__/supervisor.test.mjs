@@ -851,7 +851,7 @@ test("a github.com address that does not answer is replaced in the job container
   assert.equal(argAfter(dockerRun(silent.calls).argv, "--add-host"), "github.com:10.0.0.3", "the first fallback that answers");
   assert.match(silent.stderr, /github\.com at 10\.0\.0\.1 does not answer on 443: the job uses 10\.0\.0\.3/);
   const fine = pin("10.0.0.1", ["10.0.0.1"]);
-  assert.ok(!dockerRun(fine.calls).argv.includes("--add-host"), "an address that answers is left alone");
+  assert.equal(argAfter(dockerRun(fine.calls).argv, "--add-host"), "github.com:10.0.0.1", "an address that answers is pinned, so a later lookup cannot land on a silent one");
   const none = pin("10.0.0.1", []);
   assert.equal(none.status, 0, none.stderr);
   assert.ok(!dockerRun(none.calls).argv.includes("--add-host"), "no fallback answers: the job runs as before");

@@ -674,7 +674,9 @@ git and failed, and a re-run passed or failed by luck. Before each job the slot
 now connects to the address github.com resolves to; if it does not answer in
 `CI_RUNNER_GITHUB_PROBE_S` (3) seconds, the job container gets
 `--add-host github.com:<ip>` with the first of `CI_RUNNER_GITHUB_FALLBACK_IPS`
-that answers, and the slot logs it. An address that answers is left alone.
+that answers, and the slot logs it. An address that answers is pinned the same
+way: a job that checked out fine looked github.com up again 26 s later, got a
+silent address and failed.
 `CI_RUNNER_GITHUB_PIN=0` turns it off.
 
 ## Operating it
