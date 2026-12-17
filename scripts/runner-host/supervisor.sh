@@ -575,8 +575,10 @@ watch_job() {
 # failed. So before each job the slot connects to the address github.com
 # resolves to, and if it does not answer in CI_RUNNER_GITHUB_PROBE_S seconds,
 # pins github.com in the job container (--add-host) to the first of
-# CI_RUNNER_GITHUB_FALLBACK_IPS that does. Nothing changes while the resolved
-# address answers. CI_RUNNER_GITHUB_PIN=0 turns it off.
+# CI_RUNNER_GITHUB_FALLBACK_IPS that does. An address that answers is pinned
+# too: on 12-17 a job whose checkout fetched fine looked github.com up again
+# 26 s later, got a silent address and failed. CI_RUNNER_GITHUB_PIN=0 turns it
+# off.
 github_reach() {
   timeout "${CI_RUNNER_GITHUB_PROBE_S:-3}" bash -c "exec 3<>/dev/tcp/$1/443" 2>/dev/null
 }
@@ -585,7 +587,12 @@ github_pin() {
   local ip c
   ip=$(getent ahostsv4 github.com 2>/dev/null | awk 'NR == 1 {print $1}')
   [[ -n "$ip" ]] || return 0
-  github_reach "$ip" && return 0
+  # Pinned even when it answers: github.com's DNS rotates, and a job's later
+  # lookup could land on a silent address (a 135 s fetch after a good checkout).
+  if github_reach "$ip"; then
+    args+=(--add-host "github.com:${ip}")
+    return 0
+  fi
   for c in ${CI_RUNNER_GITHUB_FALLBACK_IPS-172.130.201.80 172.130.153.16 172.130.18.192 172.130.45.112 172.130.99.48 140.82.121.4 140.82.121.3}; do
     [[ "$c" == "$ip" ]] && continue
     if github_reach "$c"; then
