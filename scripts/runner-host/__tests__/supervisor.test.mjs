@@ -422,7 +422,7 @@ test("a kept .git with no valid HEAD or origin URL drops the checkout (FUT-7169)
     const r = workReset(dir, KEEP_GIT);
     assert.equal(r.status, 0, r.stderr);
     assert.ok(!existsSync(path.join(work, "app")), `dropped: ${JSON.stringify(opts)}`);
-    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL or a symlink\): dropped/);
+    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL, a symlink or a partial clone\): dropped/);
     assert.ok(existsSync(path.join(work, ".pnpm-store")), "the store is kept");
   }
 });
@@ -458,7 +458,7 @@ test("a kept .git holding a symlink is dropped, and the host file it points at i
     const r = workReset(dir);
     assert.equal(r.status, 0, r.stderr);
     assert.ok(!existsSync(path.join(work, "app")), `dropped: ${c.name}`);
-    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL or a symlink\): dropped/, c.name);
+    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL, a symlink or a partial clone\): dropped/, c.name);
     for (const [rel, body] of Object.entries(files)) {
       assert.equal(readFileSync(path.join(host, rel), "utf8"), body, `${c.name}: the host's ${rel} is untouched`);
     }
