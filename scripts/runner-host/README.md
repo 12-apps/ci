@@ -315,6 +315,14 @@ looked at which files survived. Now:
 - it is an experiment again: `CI_RUNNER_GIT_KEEP_SLOTS` lists the slots that
   keep checkouts (default `1`, so slot 2 is the control on the same host;
   `all`, or empty for none), and `CI_RUNNER_GIT_KEEP=0` turns it off everywhere.
+- a partial clone (a sparse job's `--filter=blob:none` fetch) is never kept: its
+  tip would be a "have" whose blobs never come, and every later fetch of that
+  line would fail. The job after a sparse one starts fresh.
+
+The cost to measure on the arm: a rebuilt `.git` has no index, so checkout's
+`reset --hard` writes the previous commit's whole tree before the new one
+(future-pay: about 34,000 files, 327 MB). That can eat the time the smaller
+fetch saves, so the verdict compares job time, not only bytes.
 
 ## The switch, and how to undo it
 

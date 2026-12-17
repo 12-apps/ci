@@ -312,6 +312,13 @@ git_rebuild() {
   [[ -f "$g/config" && ! -L "$g/config" && -f "$g/HEAD" && ! -L "$g/HEAD" && ! -L "$g/refs" ]] || return 1
   [[ ! -L "$g/packed-refs" && ! -L "$g/shallow" ]] || return 1
   [[ -z "$(find "$g/objects" "$g/refs" -type l -print -quit 2>/dev/null)" ]] || return 1
+  # A sparse checkout fetches with --filter=blob:none: its objects miss blobs,
+  # and only the config this rebuild drops tells git so. Kept, its tip is a
+  # "have" whose blobs the server never sends, and every later fetch of that
+  # line fails ("remote did not send all necessary objects"). So a partial
+  # clone is never kept; the job after a sparse one starts fresh.
+  [[ -z "$(find "$g/objects/pack" -maxdepth 1 -name '*.promisor' -print -quit 2>/dev/null)" ]] || return 1
+  grep -Eqi '^[[:space:]]*(promisor|partialclonefilter)[[:space:]]*=' "$g/config" 2>/dev/null && return 1
   url=$(git_origin_url "$g") || true
   [[ "$url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
   sha=$(git_head_sha "$g") || true
@@ -352,7 +359,7 @@ work_reset() {
             if [[ -d "$sub/.git" && ! -L "$sub" && ! -L "$sub/.git" ]]; then
               find "$sub" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} + 2>/dev/null || true
               if ! git_rebuild "$sub"; then
-                log "kept checkout ${sub#"$work"/} could not be rebuilt (HEAD, origin URL or a symlink): dropped"
+                log "kept checkout ${sub#"$work"/} could not be rebuilt (HEAD, origin URL, a symlink or a partial clone): dropped"
                 rm -rf "$sub" 2>/dev/null || true
               fi
             else
