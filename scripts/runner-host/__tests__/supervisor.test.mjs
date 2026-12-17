@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync, execFileSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, statSync, mkdirSync, mkdtempSync, openSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, statSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -269,6 +269,24 @@ test("a slot that keeps a pnpm store mounts it inside the work folder, so pnpm h
   assert.ok(!none.some((a) => a.includes(":/home/runner/work")), none.join(" "));
 });
 
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const OLD = "fedcba9876543210fedcba9876543210fedcba98";
+
+/**
+ * Run supervisor.sh's work_reset (and the functions it calls, defined between
+ * `keep_store=0` and `work_seed`) on a data dir, as cleanup() does.
+ */
+// Kept checkouts are off by default since FUT-7169; these cases turn them on.
+const KEEP_GIT = { CI_RUNNER_GIT_KEEP: "1" };
+function workReset(dir, vars = {}) {
+  return spawnSync("bash", ["-c", `
+    set -euo pipefail
+    slot=1 data_dir="$1" CI_RUNNER_DISK=""
+    log() { echo "$*" >&2; }
+    eval "$(sed -n '/^keep_store=0$/,/^work_seed() {$/{/^work_seed() {$/!p}' "$2")"
+    work_reset`, "_", dir, SCRIPT], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+}
+
 test("only the kept store survives a job: the rest of the work folder goes, and a store over its cap too", () => {
   const { dir } = runOnce({});
   const work = path.join(dir, "slot-1-work");
@@ -278,12 +296,7 @@ test("only the kept store survives a job: the rest of the work folder goes, and 
   mkdirSync(path.join(work, "app", "app"), { recursive: true });
   writeFileSync(path.join(work, "app", "app", "checkout.txt"), "x");
   writeFileSync(path.join(work, ".leftover"), "x");
-  const reset = (vars) => spawnSync("bash", ["-c", `
-    set -euo pipefail
-    slot=1 data_dir="$1" CI_RUNNER_DISK=""
-    log() { echo "$*" >&2; }
-    eval "$(sed -n '/^keep_store=0$/,/^}$/p' "$2")"
-    work_reset`, "_", dir, SCRIPT], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+  const reset = (vars) => workReset(dir, vars);
   const kept = reset({});
   assert.equal(kept.status, 0, kept.stderr);
   assert.ok(existsSync(path.join(work, ".pnpm-store", "v10", "blob")), "the store is kept");
@@ -293,11 +306,13 @@ test("only the kept store survives a job: the rest of the work folder goes, and 
   assert.ok(!existsSync(path.join(work, ".pnpm-store")), "a store over its cap is emptied");
 });
 
-test("with CI_RUNNER_GIT_KEEP=1 a slot keeps each checkout's .git, _actions and _tool; off by default (FUT-7169)", () => {
+test("a slot in CI_RUNNER_GIT_KEEP_SLOTS keeps each checkout's .git, _actions and _tool (FUT-7169)", () => {
   const { dir } = runOnce({});
   const work = path.join(dir, "slot-1-work");
   const put = (rel) => { mkdirSync(path.dirname(path.join(work, rel)), { recursive: true }); writeFileSync(path.join(work, rel), "x"); };
   put("app/app/.git/objects/pack/p.pack");
+  writeFileSync(path.join(work, "app/app/.git/HEAD"), `${SHA}\n`);
+  writeFileSync(path.join(work, "app/app/.git/config"), '[remote "origin"]\n\turl = https://github.com/acme/app\n');
   put("app/app/.git/rebase-merge/done");
   put("app/app/.git/index.lock");
   put("app/app/src/file.ts");
@@ -308,12 +323,7 @@ test("with CI_RUNNER_GIT_KEEP=1 a slot keeps each checkout's .git, _actions and 
   put("_temp/script.sh");
   put(".leftover");
   put("loose.txt");
-  const reset = (vars) => spawnSync("bash", ["-c", `
-    set -euo pipefail
-    slot=1 data_dir="$1" CI_RUNNER_DISK=""
-    log() { echo "$*" >&2; }
-    eval "$(sed -n '/^keep_store=0$/,/^}$/p' "$2")"
-    work_reset`, "_", dir, SCRIPT], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+  const reset = (vars) => workReset(dir, vars);
   const kept = reset({ CI_RUNNER_GIT_KEEP: "1" });
   assert.equal(kept.status, 0, kept.stderr);
   const has = (rel) => existsSync(path.join(work, rel));
@@ -327,9 +337,158 @@ test("with CI_RUNNER_GIT_KEEP=1 a slot keeps each checkout's .git, _actions and 
   assert.equal(over.status, 0, over.stderr);
   assert.ok(!has("app/app/.git") && has("_actions/actions/checkout/v4/action.yml"));
   put("app/app/.git/HEAD");
-  const off = reset({});
+  const off = reset({ CI_RUNNER_GIT_KEEP: "0" });
   assert.equal(off.status, 0, off.stderr);
-  assert.ok(!has("app") && !has("_actions") && !has("_tool"), "off by default (FUT-7169), only the store survives");
+  assert.ok(!has("app") && !has("_actions") && !has("_tool"), "CI_RUNNER_GIT_KEEP=0: only the store survives");
+  // Slot 1 is the arm by default; a slot not listed keeps nothing.
+  put("_actions/a/b");
+  const none = reset({ CI_RUNNER_GIT_KEEP_SLOTS: "" });
+  assert.equal(none.status, 0, none.stderr);
+  assert.ok(!has("_actions"), "an empty slot list keeps nothing");
+  put("_actions/a/b");
+  assert.equal(reset({}).status, 0);
+  assert.ok(has("_actions/a/b"), "slot 1 keeps by default");
+});
+
+/** A kept checkout as a non-cone sparse job leaves it, on a branch (FUT-7169). */
+function sparseCheckout(work, { head = "ref: refs/heads/main", url = "https://github.com/acme/app", packedHead = false } = {}) {
+  const g = path.join(work, "app", "app", ".git");
+  const put = (rel, body = "x") => { mkdirSync(path.dirname(path.join(g, rel)), { recursive: true }); writeFileSync(path.join(g, rel), body); };
+  put("objects/pack/p.pack");
+  put("objects/ab/cdef");
+  put("objects/info/alternates", "/elsewhere/objects\n");
+  put("shallow", `${SHA}\n`);
+  put("HEAD", `${head}\n`);
+  if (packedHead) put("packed-refs", `# pack-refs with: peeled fully-peeled sorted \n${SHA} refs/heads/main\n${OLD} refs/remotes/origin/old\n${OLD} refs/tags/v1\n`);
+  else {
+    put("refs/heads/main", `${SHA}\n`);
+    put("packed-refs", `# pack-refs with: peeled fully-peeled sorted \n${OLD} refs/remotes/origin/old\n${OLD} refs/heads/stale\n`);
+  }
+  put("refs/heads/feature", `${OLD}\n`);
+  put("refs/remotes/origin/main", `${SHA}\n`);
+  put("refs/remotes/origin/main.lock", "x");
+  put("refs/tags/v1", `${OLD}\n`);
+  put("config", `[core]\n\trepositoryformatversion = 0\n\tsparseCheckout = true\n\thooksPath = /tmp/evil\n\tfsmonitor = /tmp/evil\n[remote "origin"]\n\turl = ${url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic x\n`);
+  put("config.worktree", "[core]\n\tsparseCheckout = false\n");
+  put("info/sparse-checkout", "/scripts/diagnose/\n");
+  put("index", "DIRC");
+  put("hooks/post-checkout", "#!/bin/sh\n");
+  put("worktrees/page-load/HEAD", `${SHA}\n`);
+  put("FETCH_HEAD", `${SHA}\n`);
+  put("logs/HEAD", "x");
+  put("rebase-merge/done");
+  put("index.lock");
+  return g;
+}
+
+test("a kept .git is rebuilt: no sparse config, index, hooks or branches, HEAD detached (FUT-7169)", () => {
+  for (const packedHead of [false, true]) {
+    const { dir } = runOnce({});
+    const g = sparseCheckout(path.join(dir, "slot-1-work"), { packedHead });
+    const r = workReset(dir, KEEP_GIT);
+    assert.equal(r.status, 0, r.stderr);
+    const has = (rel) => existsSync(path.join(g, rel));
+    const read = (rel) => readFileSync(path.join(g, rel), "utf8");
+    assert.equal(read("HEAD"), `${SHA}\n`, "HEAD is detached at the commit the branch held");
+    assert.equal(read("config"), '[remote "origin"]\n\turl = https://github.com/acme/app\n', "the config names only the origin URL");
+    assert.ok(has("objects/pack/p.pack") && has("objects/ab/cdef") && has("shallow"), "objects and shallow are kept");
+    assert.equal(read("shallow"), `${SHA}\n`);
+    assert.ok(!has("objects/info/alternates"), "alternates are not kept");
+    assert.ok(has("refs/remotes/origin/main") && !has("refs/remotes/origin/main.lock"), "remote refs are kept, their locks are not");
+    assert.equal(read("packed-refs"), `# pack-refs with: peeled fully-peeled sorted \n${OLD} refs/remotes/origin/old\n`, "packed-refs keeps only remote refs");
+    assert.ok(has("refs/heads") && has("refs/tags"), "a repository needs refs/");
+    assert.deepEqual(readdirSync(path.join(g, "info")), [], "info/ is there, empty: a non-cone checkout appends to info/sparse-checkout");
+    for (const gone of ["refs/heads/feature", "refs/heads/main", "refs/tags/v1", "config.worktree", "info/sparse-checkout", "index", "hooks",
+      "worktrees", "FETCH_HEAD", "logs", "rebase-merge", "index.lock"]) assert.ok(!has(gone), `${gone} is dropped`);
+    assert.ok(!existsSync(path.join(dir, "slot-1-work", "app", "app", ".git.rebuild")));
+  }
+});
+
+test("a kept .git with no valid HEAD or origin URL drops the checkout (FUT-7169)", () => {
+  const cases = [
+    { url: "https://evil.example/acme/app" },
+    { url: "https://github.com/acme" },
+    { url: "file:///tmp/acme" },
+    { head: "ref: refs/heads/missing" },
+    { head: "ref: refs/heads/../../../etc/x" },
+    { head: "not-a-sha" },
+    { head: "" },
+  ];
+  for (const opts of cases) {
+    const { dir } = runOnce({});
+    const work = path.join(dir, "slot-1-work");
+    sparseCheckout(work, opts);
+    mkdirSync(path.join(work, ".pnpm-store"), { recursive: true });
+    const r = workReset(dir, KEEP_GIT);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(path.join(work, "app")), `dropped: ${JSON.stringify(opts)}`);
+    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL, a symlink or a partial clone\): dropped/);
+    assert.ok(existsSync(path.join(work, ".pnpm-store")), "the store is kept");
+  }
+});
+
+test("a kept .git holding a symlink is dropped, and the host file it points at is untouched (FUT-7169)", () => {
+  // Root follows a symlink in the middle of a path: each shape here once made
+  // work_reset delete, move or read a file outside the work folder.
+  const cases = [
+    { name: "objects/info -> a host folder (rm -rf of its alternates)", link: "objects/info", host: { "alternates/keep": "x" } },
+    { name: "refs -> a host folder (its remotes/ moved into the work folder)", link: "refs", host: { "remotes/origin/main": "x" } },
+    { name: "refs -> a host folder, HEAD a ref into it (a host file read into HEAD)", link: "refs", head: "ref: refs/token", host: { token: `${SHA}\n` } },
+    { name: "refs/heads -> a host folder, HEAD a ref into it", link: "refs/heads", head: "ref: refs/heads/token", host: { token: `${SHA}\n` } },
+    { name: "objects itself", link: "objects", host: { "pack/p.pack": "x" } },
+    { name: "a pack inside objects", link: "objects/pack/p.pack", file: true },
+    { name: "HEAD", link: "HEAD", file: true, body: `${SHA}\n` },
+    { name: "config", link: "config", file: true, body: '[remote "origin"]\n\turl = https://github.com/acme/app\n' },
+    { name: "packed-refs", link: "packed-refs", file: true, body: `${OLD} refs/remotes/origin/old\n` },
+    { name: "shallow", link: "shallow", file: true, body: `${SHA}\n` },
+  ];
+  for (const c of cases) {
+    const { dir } = runOnce({});
+    const work = path.join(dir, "slot-1-work");
+    const g = sparseCheckout(work, { head: c.head });
+    const host = mkdtempSync(path.join(tmpdir(), "host-"));
+    const files = c.file ? { target: c.body ?? "x" } : c.host;
+    for (const [rel, body] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(host, rel)), { recursive: true });
+      writeFileSync(path.join(host, rel), body);
+    }
+    rmSync(path.join(g, c.link), { recursive: true, force: true });
+    symlinkSync(c.file ? path.join(host, "target") : host, path.join(g, c.link));
+    mkdirSync(path.join(work, ".pnpm-store"), { recursive: true });
+    const r = workReset(dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!existsSync(path.join(work, "app")), `dropped: ${c.name}`);
+    assert.match(r.stderr, /could not be rebuilt \(HEAD, origin URL, a symlink or a partial clone\): dropped/, c.name);
+    for (const [rel, body] of Object.entries(files)) {
+      assert.equal(readFileSync(path.join(host, rel), "utf8"), body, `${c.name}: the host's ${rel} is untouched`);
+    }
+    assert.ok(existsSync(path.join(work, ".pnpm-store")), "the store is kept");
+  }
+});
+
+test("a rebuilt .git is a repository git reads, detached, with no sparse checkout (FUT-7169)", () => {
+  const { dir } = runOnce({});
+  const repo = path.join(dir, "slot-1-work", "app", "app");
+  mkdirSync(repo, { recursive: true });
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  git("init", "-q", "-b", "main");
+  writeFileSync(path.join(repo, "package.json"), "{}");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "add", "package.json");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x");
+  const sha = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", "https://github.com/acme/app");
+  git("update-ref", "refs/remotes/origin/main", sha);
+  git("config", "core.sparseCheckout", "true");
+  writeFileSync(path.join(repo, ".git", "info", "sparse-checkout"), "/scripts/\n");
+  const r = workReset(dir, KEEP_GIT);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(git("rev-parse", "HEAD"), sha);
+  assert.equal(git("rev-parse", "--symbolic-full-name", "HEAD"), "HEAD", "detached");
+  assert.equal(git("rev-parse", "refs/remotes/origin/main"), sha);
+  assert.equal(git("config", "--get", "remote.origin.url"), "https://github.com/acme/app");
+  assert.equal(spawnSync("git", ["-C", repo, "config", "--get", "core.sparseCheckout"]).status, 1, "no sparse checkout");
+  git("checkout", "-q", "--force", "refs/remotes/origin/main");
+  assert.ok(existsSync(path.join(repo, "package.json")), "a full checkout writes the whole tree");
 });
 
 test("an empty slot store is seeded by hardlinks from the image's store, and never over a kept one (FUT-6459)", () => {
