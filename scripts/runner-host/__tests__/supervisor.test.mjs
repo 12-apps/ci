@@ -278,10 +278,10 @@ const OLD = "fedcba9876543210fedcba9876543210fedcba98";
  */
 // Kept checkouts are off by default since FUT-7169; these cases turn them on.
 const KEEP_GIT = { CI_RUNNER_GIT_KEEP: "1" };
-function workReset(dir, vars = {}) {
+function workReset(dir, vars = {}, slot = 1) {
   return spawnSync("bash", ["-c", `
     set -euo pipefail
-    slot=1 data_dir="$1" CI_RUNNER_DISK=""
+    slot=${slot} data_dir="$1" CI_RUNNER_DISK=""
     log() { echo "$*" >&2; }
     eval "$(sed -n '/^keep_store=0$/,/^work_seed() {$/{/^work_seed() {$/!p}' "$2")"
     work_reset`, "_", dir, SCRIPT], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
@@ -340,7 +340,7 @@ test("a slot in CI_RUNNER_GIT_KEEP_SLOTS keeps each checkout's .git, _actions an
   const off = reset({ CI_RUNNER_GIT_KEEP: "0" });
   assert.equal(off.status, 0, off.stderr);
   assert.ok(!has("app") && !has("_actions") && !has("_tool"), "CI_RUNNER_GIT_KEEP=0: only the store survives");
-  // Slot 1 is the arm by default; a slot not listed keeps nothing.
+  // An empty slot list keeps nothing.
   put("_actions/a/b");
   const none = reset({ CI_RUNNER_GIT_KEEP_SLOTS: "" });
   assert.equal(none.status, 0, none.stderr);
@@ -348,6 +348,14 @@ test("a slot in CI_RUNNER_GIT_KEEP_SLOTS keeps each checkout's .git, _actions an
   put("_actions/a/b");
   assert.equal(reset({}).status, 0);
   assert.ok(has("_actions/a/b"), "slot 1 keeps by default");
+  // Every slot keeps by default; a slot left out of a list keeps nothing.
+  const work2 = path.join(dir, "slot-2-work");
+  const put2 = () => { mkdirSync(path.join(work2, "_actions/a"), { recursive: true }); writeFileSync(path.join(work2, "_actions/a/b"), "x"); };
+  put2();
+  assert.equal(workReset(dir, {}, 2).status, 0);
+  assert.ok(existsSync(path.join(work2, "_actions/a/b")), "slot 2 keeps by default");
+  assert.equal(workReset(dir, { CI_RUNNER_GIT_KEEP_SLOTS: "1" }, 2).status, 0);
+  assert.ok(!existsSync(path.join(work2, "_actions")), "slot 2 out of the list keeps nothing");
 });
 
 /** A kept checkout as a non-cone sparse job leaves it, on a branch (FUT-7169). */
