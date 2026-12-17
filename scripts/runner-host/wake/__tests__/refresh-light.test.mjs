@@ -157,3 +157,11 @@ test("the workflow passes light_function_name through, empty by default", () => 
   assert.match(source, /light_function_name:\n(?: {8}.*\n)*? {8}default: ''\n/);
   assert.match(source, /LIGHT_FUNCTION_NAME: \$\{\{ inputs\.light_function_name \}\}/);
 });
+
+test("IDLE_OVERRIDE changes the main fleet's idle wait only; the light pool keeps its own", () => {
+  const r = refresh({ env: { LIGHT_FUNCTION_NAME: "ci-runner-scale-light", IDLE_OVERRIDE: "1" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /idle: 2 -> 1 \(IDLE_OVERRIDE\)/);
+  assert.equal(r.deploys[0].IDLE_MINUTES, "1");
+  assert.equal(r.deploys[1].IDLE_MINUTES, "5");
+});

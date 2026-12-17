@@ -81,6 +81,14 @@ on:
           live value.
         type: string
         default: ''
+      idle_minutes:
+        description: >-
+          Replace the fleet's live IDLE_MINUTES (how long a host waits with no
+          job before it powers off) for this deploy and every later refresh
+          (refresh-image.sh, IDLE_OVERRIDE), 1 to 60. Empty keeps the live
+          value. The light, medium and cpu pools keep their own.
+        type: string
+        default: ''
       light_function_name:
         description: >-
           A second scaler whose fleet launches this image under its own label
@@ -186,6 +194,7 @@ jobs:
           GOLDEN_BASE: ${{ inputs.golden_base }}
           ROOT_GB: ${{ inputs.root_gb }}
           SETTLE_OVERRIDE: ${{ inputs.settle_seconds }}
+          IDLE_OVERRIDE: ${{ inputs.idle_minutes }}
           LIGHT_FUNCTION_NAME: ${{ inputs.light_function_name }}
           MEDIUM_FUNCTION_NAME: ${{ inputs.medium_function_name }}
           CPU_FUNCTION_NAME: ${{ inputs.cpu_function_name }}

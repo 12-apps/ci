@@ -211,6 +211,24 @@ if [[ -n "${SETTLE_OVERRIDE:-}" ]]; then
   fi
   export SETTLE_SECONDS="$settle"
 fi
+# IDLE_OVERRIDE replaces the fleet's live IDLE_MINUTES (how long a host waits
+# with no job before it powers off, idle-stop.sh), read from the launch
+# template's user data. Like the settle, a refresh carries the live value over,
+# so this is the reviewed way to change it, and later refreshes keep it. A
+# whole number of minutes from 1 to 60: 0 is install.sh's "never power off",
+# which would leave every host running until the budget stops the fleet. It
+# applies to this fleet only; each pool keeps its own live value (step 4).
+if [[ -n "${IDLE_OVERRIDE:-}" ]]; then
+  [[ "$IDLE_OVERRIDE" =~ ^[0-9]{1,2}$ ]] && (( 10#$IDLE_OVERRIDE >= 1 && 10#$IDLE_OVERRIDE <= 60 )) \
+    || { log "IDLE_OVERRIDE must be a whole number of minutes from 1 to 60, got '${IDLE_OVERRIDE}': nothing launched"; exit 64; }
+  idle=$(( 10#$IDLE_OVERRIDE ))
+  if [[ "$idle" == "${IDLE_MINUTES:-}" ]]; then
+    log "idle: ${idle} (IDLE_OVERRIDE, unchanged)"
+  else
+    log "idle: ${IDLE_MINUTES:-default} -> ${idle} (IDLE_OVERRIDE)"
+  fi
+  export IDLE_MINUTES="$idle"
+fi
 # The value carried over must pass deploy.sh's own bound too, checked here so a
 # bad live value stops the run before ~50 minutes of golden and smoke hosts.
 if [[ -n "${SETTLE_SECONDS:-}" ]] && ! { [[ "$SETTLE_SECONDS" =~ ^[0-9]{1,3}$ ]] && (( 10#$SETTLE_SECONDS <= 90 )); }; then
@@ -377,7 +395,7 @@ for pool in "${pools[@]}"; do
     # Nothing of the first fleet's may leak in: every setting the pool's scaler
     # does not state falls back to deploy.sh's default, as a hand deploy would.
     while read -r name; do unset "$name"; done < <(printf '%s\n' "$settings" | sed -n 's/^export \([A-Z_]*\)=.*/\1/p')
-    unset SETTLE_SECONDS HOST_LABELS HOST_SLOTS WEBHOOK_SECRET_PARAMETER
+    unset SETTLE_SECONDS IDLE_MINUTES HOST_LABELS HOST_SLOTS WEBHOOK_SECRET_PARAMETER
     eval "${pool_settings[$kind]}"
     # The pool's webhook is the one its owner made by hand: never touched here.
     AMI_ID="$ami" WAKE_SECRET_FILE="$work/${kind}-secret" AWS_REGION="$region" FUNCTION_NAME="$pool_fn" CREATE_WEBHOOK=0 \

@@ -412,3 +412,34 @@ test("a live TYPE_PRIORITY is carried over and named in the deploy line; without
   const plain = { ...lambdaEnv, SPOT_STRATEGY: "capacity-optimized", SETTLE_SECONDS: "30" };
   assert.match(runWithLambda(plain, {}).stderr, /deploying ami-new with the live settings: .*spot capacity-optimized, settle 30$/m);
 });
+
+// A refresh carries the live idle wait over (live-settings.mjs reads it from
+// the launch template), so IDLE_OVERRIDE is the reviewed way to change it.
+test("without IDLE_OVERRIDE the deploy keeps the live idle wait", () => {
+  const { stderr } = runWith({ IDLE_OVERRIDE: undefined });
+  assert.doesNotMatch(stderr, /IDLE_OVERRIDE/);
+  assert.match(stderr, /deploying ami-new with the live settings: .*idle default,/m);
+});
+
+test("IDLE_OVERRIDE replaces the live idle wait for the deploy", () => {
+  for (const [given, want] of [["1", "1"], ["60", "60"], ["01", "1"]]) {
+    const { stderr } = runWith({ IDLE_OVERRIDE: given });
+    assert.match(stderr, new RegExp(`idle: default -> ${want} \\(IDLE_OVERRIDE\\)`));
+    assert.match(stderr, new RegExp(`deploying ami-new with the live settings: .*idle ${want},`, "m"));
+  }
+});
+
+for (const bad of ["0", "00", "61", "1.5", "-1", " 1", "1m", "100"]) {
+  test(`IDLE_OVERRIDE=${JSON.stringify(bad)} is refused before any host starts`, () => {
+    const { status, stderr, log } = runWith({ IDLE_OVERRIDE: bad });
+    assert.equal(status, 64);
+    assert.match(stderr, /IDLE_OVERRIDE must be a whole number of minutes from 1 to 60/);
+    assert.ok(!log.some((l) => l.includes("run-instances")), "no host launched");
+  });
+}
+
+test("the workflow passes idle_minutes through, empty by default", () => {
+  const source = readFileSync(workflow, "utf8");
+  assert.match(source, /idle_minutes:\n(?: {8}.*\n)*? {8}default: ''\n/);
+  assert.match(source, /IDLE_OVERRIDE: \$\{\{ inputs\.idle_minutes \}\}/);
+});
