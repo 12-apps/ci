@@ -254,6 +254,67 @@ seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 keep_git=0
 (( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-0}" == 1 ]] && keep_git=1
 git_max_mb="${CI_RUNNER_GIT_KEEP_MAX_MB:-6000}"
+# A kept `.git` is rebuilt from what the fetch saves, never kept whole (FUT-7169).
+# Its config, index and info/ are the last job's: a non-cone sparse checkout
+# leaves core.sparseCheckout=true and its patterns there, the next full
+# checkout's `sparse-checkout disable` + `--unset-all extensions.worktreeConfig`
+# brings them back, and that job checks out a few paths of the old ref (no
+# package.json, "not uptodate" errors). Its hooks and config (core.fsmonitor,
+# core.hooksPath) would also run in the next job, which may hold more privilege.
+# So only objects/ (without alternates), shallow, the remote refs of packed-refs
+# and refs/remotes move into a fresh `.git`, with HEAD detached at the commit it
+# held and a config that names only the origin URL. Files are moved, written and
+# read as data: no git runs as root on a config a job wrote. A HEAD or URL that
+# does not parse drops the checkout, and the next job fetches whole.
+git_origin_url() {
+  awk '
+    /^[[:space:]]*\[/ { s = ($0 ~ /^[[:space:]]*\[remote "origin"\][[:space:]]*$/); next }
+    s && /^[[:space:]]*url[[:space:]]*=/ { sub(/^[[:space:]]*url[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }
+  ' "$1/config" 2>/dev/null
+}
+git_head_sha() {
+  local g="$1" line ref
+  [[ -f "$g/HEAD" && ! -L "$g/HEAD" ]] || return 1
+  IFS= read -r line < "$g/HEAD" || [[ -n "$line" ]] || return 1
+  if [[ "$line" =~ ^[0-9a-f]{40}$ ]]; then
+    printf '%s\n' "$line"
+  elif [[ "$line" =~ ^ref:\ (refs/[A-Za-z0-9._/-]+)$ && "$line" != *..* ]]; then
+    ref="${BASH_REMATCH[1]}"
+    if [[ -f "$g/$ref" && ! -L "$g/$ref" ]]; then
+      IFS= read -r line < "$g/$ref" || [[ -n "$line" ]] || return 1
+      printf '%s\n' "$line"
+    elif [[ -f "$g/packed-refs" && ! -L "$g/packed-refs" ]]; then
+      awk -v r="$ref" '$2 == r { print $1; exit }' "$g/packed-refs"
+    fi
+  fi
+}
+git_rebuild() {
+  local g="$1/.git" n="$1/.git.rebuild" url sha owner
+  [[ -d "$g" && ! -L "$g" && -d "$g/objects" && ! -L "$g/objects" ]] || return 1
+  url=$(git_origin_url "$g") || true
+  [[ "$url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+  sha=$(git_head_sha "$g") || true
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  owner=$(stat -c '%u:%g' "$g") || return 1
+  # An empty info/ as `git init` makes: a non-cone sparse checkout appends to
+  # info/sparse-checkout and does not create the folder.
+  rm -rf "$n" && mkdir -p "$n/refs/heads" "$n/refs/tags" "$n/info" || return 1
+  mv "$g/objects" "$n/objects" || return 1
+  rm -rf "$n/objects/info/alternates" "$n/objects/info/http-alternates"
+  [[ -f "$g/shallow" && ! -L "$g/shallow" ]] && { mv "$g/shallow" "$n/shallow" || return 1; }
+  if [[ -f "$g/packed-refs" && ! -L "$g/packed-refs" ]]; then
+    grep -E '^(# pack-refs with:.*|[0-9a-f]{40} refs/remotes/[^[:space:]]+)$' "$g/packed-refs" > "$n/packed-refs" || true
+  fi
+  [[ -d "$g/refs/remotes" && ! -L "$g/refs/remotes" ]] && { mv "$g/refs/remotes" "$n/refs/remotes" || return 1; }
+  find "$n/objects" "$n/refs" \( -type l -o -name '*.lock' \) -prune -exec rm -rf {} + 2>/dev/null || true
+  printf '%s\n' "$sha" > "$n/HEAD" || return 1
+  printf '[remote "origin"]\n\turl = %s\n' "$url" > "$n/config" || return 1
+  # Moved files keep the job's owner; what is written here is root's until chowned.
+  # Only these: a moved file could be a job's hardlink, and chown follows inodes.
+  chown -h "$owner" "$n" "$n/refs" "$n/refs/heads" "$n/refs/tags" "$n/info" "$n/HEAD" "$n/config" || return 1
+  [[ -f "$n/packed-refs" ]] && { chown -h "$owner" "$n/packed-refs" || return 1; }
+  rm -rf "$g" && mv "$n" "$g"
+}
 work_reset() {
   (( keep_store )) || return 0
   mkdir -p "$work"
@@ -267,10 +328,12 @@ work_reset() {
     find "$work" -mindepth 1 -maxdepth 1 ! -name .pnpm-store ! -name _actions ! -name _tool ! -name '[._]*' -type d -print0 2>/dev/null \
       | while IFS= read -r -d '' top; do
           find "$top" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' sub; do
-            if [[ -d "$sub/.git" && ! -L "$sub" ]]; then
+            if [[ -d "$sub/.git" && ! -L "$sub" && ! -L "$sub/.git" ]]; then
               find "$sub" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} + 2>/dev/null || true
-              # What a killed job may leave half done; checkout removes the locks too.
-              rm -rf "$sub"/.git/{rebase-merge,rebase-apply,sequencer,MERGE_HEAD,CHERRY_PICK_HEAD,REVERT_HEAD,index.lock,shallow.lock} 2>/dev/null || true
+              if ! git_rebuild "$sub"; then
+                log "kept checkout ${sub#"$work"/} has no valid HEAD or origin URL: dropped"
+                rm -rf "$sub" 2>/dev/null || true
+              fi
             else
               rm -rf "$sub" 2>/dev/null || true
             fi
