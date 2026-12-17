@@ -299,10 +299,22 @@ symlink anywhere in what is used, drops the checkout, and the next job fetches w
 finds the repository, cleans and resets it, and fetches only what the slot
 lacks (a week-old `.git`: 19 MB instead of 108). A slot ran 2.84 jobs that
 evening, so about two checkouts in three fetch next to nothing.
-**Off by default since FUT-7169:** the kept config and sparse patterns broke the
-next checkout. `CI_RUNNER_GIT_KEEP=1` turns it on; kept checkouts over
-`CI_RUNNER_GIT_KEEP_MAX_MB` (6000) are dropped. It needs a slot that keeps a
-store.
+Kept checkouts over `CI_RUNNER_GIT_KEEP_MAX_MB` (6000) are dropped. It needs a
+slot that keeps a store.
+
+**FUT-7169.** The first version kept the `.git` whole, config and sparse patterns
+included. A full checkout after a non-cone sparse one then wrote only the last
+job's few paths, and other PRs failed for about 80 minutes. Its unit tests only
+looked at which files survived. Now:
+- each kept `.git` is rebuilt from its objects, `shallow` and remote refs, with
+  a detached HEAD and a config that holds only the origin URL; one with a
+  symlink, a bad HEAD or a bad URL is dropped;
+- `kept-checkout-replay.test.mjs` runs actions/checkout's own command order,
+  job after job on one slot with `work_reset` in between, and checks every
+  job's tree against the commit (it fails on the first version);
+- it is an experiment again: `CI_RUNNER_GIT_KEEP_SLOTS` lists the slots that
+  keep checkouts (default `1`, so slot 2 is the control on the same host;
+  `all`, or empty for none), and `CI_RUNNER_GIT_KEEP=0` turns it off everywhere.
 
 ## The switch, and how to undo it
 

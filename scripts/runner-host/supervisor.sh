@@ -247,12 +247,25 @@ seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 # week-old `.git` took 19 MB instead of 108 (2026-12-16), a minutes-old one
 # about nothing. A slot ran 2.84 jobs that evening (301 jobs on 106 slots), so
 # about two checkouts in three fetch next to nothing. A checkout it cannot
-# reuse it deletes and fetches whole, as before. OFF by default since FUT-7169: the
-# kept config and sparse patterns broke the next checkout. CI_RUNNER_GIT_KEEP=1
-# turns it on; past CI_RUNNER_GIT_KEEP_MAX_MB they
-# are dropped like an over-cap store.
+# reuse it deletes and fetches whole, as before. Past CI_RUNNER_GIT_KEEP_MAX_MB
+# they are dropped like an over-cap store.
+#
+# FUT-7169: the first version kept the `.git` whole, config and sparse patterns
+# included, and a full checkout after a non-cone sparse one wrote only the last
+# job's few paths. It ran on the fleet for about 80 minutes and broke other
+# PRs. Its unit tests only looked at which files survived. So a kept `.git` is now rebuilt
+# (git_rebuild, below), kept-checkout-replay.test.mjs runs actions/checkout's
+# own command order job after job on one slot, and the change comes back as an
+# experiment: CI_RUNNER_GIT_KEEP_SLOTS lists the slots that keep checkouts
+# (default `1`, the arm; slot 2 is the control on the same host; `all`, or
+# empty for none). CI_RUNNER_GIT_KEEP=0 turns it off everywhere.
 keep_git=0
-(( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-0}" == 1 ]] && keep_git=1
+if (( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-1}" != 0 ]]; then
+  case ",${CI_RUNNER_GIT_KEEP_SLOTS-1}," in
+    ,all,) keep_git=1 ;;
+    *",${slot},"*) keep_git=1 ;;
+  esac
+fi
 git_max_mb="${CI_RUNNER_GIT_KEEP_MAX_MB:-6000}"
 # A kept `.git` is rebuilt from what the fetch saves, never kept whole (FUT-7169).
 # Its config, index and info/ are the last job's: a non-cone sparse checkout

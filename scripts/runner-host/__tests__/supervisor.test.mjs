@@ -306,7 +306,7 @@ test("only the kept store survives a job: the rest of the work folder goes, and 
   assert.ok(!existsSync(path.join(work, ".pnpm-store")), "a store over its cap is emptied");
 });
 
-test("with CI_RUNNER_GIT_KEEP=1 a slot keeps each checkout's .git, _actions and _tool; off by default (FUT-7169)", () => {
+test("a slot in CI_RUNNER_GIT_KEEP_SLOTS keeps each checkout's .git, _actions and _tool (FUT-7169)", () => {
   const { dir } = runOnce({});
   const work = path.join(dir, "slot-1-work");
   const put = (rel) => { mkdirSync(path.dirname(path.join(work, rel)), { recursive: true }); writeFileSync(path.join(work, rel), "x"); };
@@ -337,9 +337,17 @@ test("with CI_RUNNER_GIT_KEEP=1 a slot keeps each checkout's .git, _actions and 
   assert.equal(over.status, 0, over.stderr);
   assert.ok(!has("app/app/.git") && has("_actions/actions/checkout/v4/action.yml"));
   put("app/app/.git/HEAD");
-  const off = reset({});
+  const off = reset({ CI_RUNNER_GIT_KEEP: "0" });
   assert.equal(off.status, 0, off.stderr);
-  assert.ok(!has("app") && !has("_actions") && !has("_tool"), "off by default (FUT-7169), only the store survives");
+  assert.ok(!has("app") && !has("_actions") && !has("_tool"), "CI_RUNNER_GIT_KEEP=0: only the store survives");
+  // Slot 1 is the arm by default; a slot not listed keeps nothing.
+  put("_actions/a/b");
+  const none = reset({ CI_RUNNER_GIT_KEEP_SLOTS: "" });
+  assert.equal(none.status, 0, none.stderr);
+  assert.ok(!has("_actions"), "an empty slot list keeps nothing");
+  put("_actions/a/b");
+  assert.equal(reset({}).status, 0);
+  assert.ok(has("_actions/a/b"), "slot 1 keeps by default");
 });
 
 /** A kept checkout as a non-cone sparse job leaves it, on a branch (FUT-7169). */
