@@ -568,6 +568,35 @@ watch_job() {
   fi
 }
 
+# PROT-526: on 2026-12-17 from 17:20 UTC, three github.com addresses
+# (4.225.11.194, 4.225.187.240, 4.225.189.240) stopped answering every host in
+# eu-north-1, while github.com's other addresses kept serving the same hosts.
+# DNS hands a job one address; a job given a silent one hung 135 s in git and
+# failed. So before each job the slot connects to the address github.com
+# resolves to, and if it does not answer in CI_RUNNER_GITHUB_PROBE_S seconds,
+# pins github.com in the job container (--add-host) to the first of
+# CI_RUNNER_GITHUB_FALLBACK_IPS that does. Nothing changes while the resolved
+# address answers. CI_RUNNER_GITHUB_PIN=0 turns it off.
+github_reach() {
+  timeout "${CI_RUNNER_GITHUB_PROBE_S:-3}" bash -c "exec 3<>/dev/tcp/$1/443" 2>/dev/null
+}
+github_pin() {
+  [[ "${CI_RUNNER_GITHUB_PIN:-1}" != 0 ]] || return 0
+  local ip c
+  ip=$(getent ahostsv4 github.com 2>/dev/null | awk 'NR == 1 {print $1}')
+  [[ -n "$ip" ]] || return 0
+  github_reach "$ip" && return 0
+  for c in ${CI_RUNNER_GITHUB_FALLBACK_IPS-172.130.201.80 172.130.153.16 172.130.18.192 172.130.45.112 172.130.99.48 140.82.121.4 140.82.121.3}; do
+    [[ "$c" == "$ip" ]] && continue
+    if github_reach "$c"; then
+      log "github.com at ${ip} does not answer on 443: the job uses ${c}"
+      args+=(--add-host "github.com:${c}")
+      return 0
+    fi
+  done
+  log "github.com at ${ip} does not answer on 443, nor does any fallback"
+}
+
 run_one() {
   disk_up
   work_reset
@@ -607,6 +636,7 @@ run_one() {
   if [[ "${CI_RUNNER_PIN_CPUS:-1}" != 0 ]] && (( per >= 1 && slot <= slots )); then
     args+=(--cpuset-cpus "$(( (slot - 1) * per ))-$(( slot * per - 1 ))")
   fi
+  github_pin
   args+=("$image")
 
   if ! RUNNER_JITCONFIG="$1" docker "${args[@]}" >/dev/null; then
