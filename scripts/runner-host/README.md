@@ -312,17 +312,21 @@ looked at which files survived. Now:
 - `kept-checkout-replay.test.mjs` runs actions/checkout's own command order,
   job after job on one slot with `work_reset` in between, and checks every
   job's tree against the commit (it fails on the first version);
-- it is an experiment again: `CI_RUNNER_GIT_KEEP_SLOTS` lists the slots that
-  keep checkouts (default `1`, so slot 2 is the control on the same host;
-  `all`, or empty for none), and `CI_RUNNER_GIT_KEEP=0` turns it off everywhere.
+- it came back as an experiment: `CI_RUNNER_GIT_KEEP_SLOTS` lists the slots
+  that keep checkouts (`1`, `all`, or empty for none), and
+  `CI_RUNNER_GIT_KEEP=0` turns it off everywhere. Slot 1 ran as the arm against
+  slot 2 on the same hosts for ten hours (2,922 jobs): 1.1% failed jobs against
+  2.9%, none on a checkout; checkout 33% and jobs 11% faster (same job names);
+  73 MB of git per checkout against 175 MB. The default is now `all`.
 - a partial clone (a sparse job's `--filter=blob:none` fetch) is never kept: its
   tip would be a "have" whose blobs never come, and every later fetch of that
   line would fail. The job after a sparse one starts fresh.
 
-The cost to measure on the arm: a rebuilt `.git` has no index, so checkout's
+The cost measured on the arm: a rebuilt `.git` has no index, so checkout's
 `reset --hard` writes the previous commit's whole tree before the new one
 (future-pay: about 34,000 files, 327 MB). That can eat the time the smaller
-fetch saves, so the verdict compares job time, not only bytes.
+fetch saves, so the verdict compared job time, not only bytes: jobs on the
+arm were faster.
 
 ## The switch, and how to undo it
 

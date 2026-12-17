@@ -257,11 +257,13 @@ seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 # (git_rebuild, below), kept-checkout-replay.test.mjs runs actions/checkout's
 # own command order job after job on one slot, and the change comes back as an
 # experiment: CI_RUNNER_GIT_KEEP_SLOTS lists the slots that keep checkouts
-# (default `1`, the arm; slot 2 is the control on the same host; `all`, or
-# empty for none). CI_RUNNER_GIT_KEEP=0 turns it off everywhere.
+# (`1`, `all`, or empty for none). Slot 1 ran as the arm against slot 2 for
+# ten hours: fewer failed jobs, checkout 33% and jobs 11% faster, and 58% fewer
+# git bytes per checkout. So the default is `all`. CI_RUNNER_GIT_KEEP=0 turns
+# it off everywhere.
 keep_git=0
 if (( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-1}" != 0 ]]; then
-  case ",${CI_RUNNER_GIT_KEEP_SLOTS-1}," in
+  case ",${CI_RUNNER_GIT_KEEP_SLOTS-all}," in
     ,all,) keep_git=1 ;;
     *",${slot},"*) keep_git=1 ;;
   esac
