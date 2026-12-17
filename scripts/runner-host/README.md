@@ -293,7 +293,8 @@ wire, the checkout was most of what a host downloads: 146 MB a job on 7 hosts
 finds the repository, cleans and resets it, and fetches only what the slot
 lacks (a week-old `.git`: 19 MB instead of 108). A slot ran 2.84 jobs that
 evening, so about two checkouts in three fetch next to nothing.
-`CI_RUNNER_GIT_KEEP=0` turns it off; kept checkouts over
+**Off by default since FUT-7169:** the kept config and sparse patterns broke the
+next checkout. `CI_RUNNER_GIT_KEEP=1` turns it on; kept checkouts over
 `CI_RUNNER_GIT_KEEP_MAX_MB` (6000) are dropped. It needs a slot that keeps a
 store.
 

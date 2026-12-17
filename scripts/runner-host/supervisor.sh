@@ -247,10 +247,12 @@ seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 # week-old `.git` took 19 MB instead of 108 (2026-12-16), a minutes-old one
 # about nothing. A slot ran 2.84 jobs that evening (301 jobs on 106 slots), so
 # about two checkouts in three fetch next to nothing. A checkout it cannot
-# reuse it deletes and fetches whole, as before. CI_RUNNER_GIT_KEEP=0 turns it off; past CI_RUNNER_GIT_KEEP_MAX_MB they
+# reuse it deletes and fetches whole, as before. OFF by default since FUT-7169: the
+# kept config and sparse patterns broke the next checkout. CI_RUNNER_GIT_KEEP=1
+# turns it on; past CI_RUNNER_GIT_KEEP_MAX_MB they
 # are dropped like an over-cap store.
 keep_git=0
-(( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-1}" != 0 ]] && keep_git=1
+(( keep_store )) && [[ "${CI_RUNNER_GIT_KEEP:-0}" == 1 ]] && keep_git=1
 git_max_mb="${CI_RUNNER_GIT_KEEP_MAX_MB:-6000}"
 work_reset() {
   (( keep_store )) || return 0
