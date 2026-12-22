@@ -440,8 +440,11 @@ jobs:
       # every push to the default branch re-saved the ~1.3GB entry anyway
       # (motoboy run 36738667935, 2026-09-30: restored one key, saved another,
       # same package.json; two prebuilds that differ only in GITHUB_RUN_NUMBER
-      # differ in that one line). That line is dropped before hashing; every
-      # other line of the Gradle files still moves the key.
+      # differ in that one line). An app may name its version after the run too
+      # (`versionName "1.0.<run number>"`), which moves the key the same way.
+      # Both lines are dropped before hashing, each only when it holds that one
+      # value and nothing else; every other line of the Gradle files still moves
+      # the key.
       - name: Key the Gradle caches
         id: gradle-key
         working-directory: ${{ inputs.app-path }}
@@ -453,7 +456,10 @@ jobs:
               | while IFS= read -r f; do
                   [[ -f "$f" ]] || continue
                   printf '== %s\n' "$f"
-                  sed -E '/^[[:space:]]*versionCode[[:space:]]+[0-9]+[[:space:]]*$/d' "$f"
+                  sed -E \
+                    -e '/^[[:space:]]*versionCode[[:space:]]+[0-9]+[[:space:]]*$/d' \
+                    -e '/^[[:space:]]*versionName[[:space:]]+"[^"]*"[[:space:]]*$/d' \
+                    "$f"
                 done \
               | sha256sum | cut -d' ' -f1
           )
