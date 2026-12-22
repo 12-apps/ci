@@ -64,7 +64,7 @@ test("the key does not move with the versionName, which an app may name after th
   assert.equal(hashOf(withApp("android/app/build.gradle", (s) => s.replace('"0.1.0"', '"1.0.492"'))), hashOf(APP));
 });
 
-test("the key still moves with a line that only mentions versionName", () => {
+test("the key still moves with a line that only mentions versionName or versionCode", () => {
   const withLine = (line) => hashOf(withApp("android/app/build.gradle", (s) => s.replace("dependencies {\n", `dependencies {\n${line}\n`)));
   const base = hashOf(APP);
   for (const [one, other] of [
@@ -72,6 +72,8 @@ test("the key still moves with a line that only mentions versionName", () => {
     ['        versionName "1.0.1" + suffix', '        versionName "1.0.2" + suffix'],
     ['        versionName "1.0.1" // "a"', '        versionName "1.0.1" // "b"'],
     ['        versionNameSuffix "-a"', '        versionNameSuffix "-b"'],
+    ['        // versionName "1.0.1"', '        // versionName "1.0.2"'],
+    ["        // versionCode 101", "        // versionCode 102"],
   ]) {
     assert.notEqual(withLine(one), base, one);
     assert.notEqual(withLine(one), withLine(other), one);
