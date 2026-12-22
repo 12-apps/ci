@@ -48,6 +48,17 @@ on:
         type: string
         required: false
         default: ''
+      integration-runner:
+        description: >-
+          Runner label for the Integration Tests jobs only, read before
+          `cpu-runner`. It lets a caller route them apart from Unit Tests and
+          Build: set it alone to move only Integration Tests, or set it to the
+          usual label next to `cpu-runner` to move only Unit Tests and Build.
+          Empty (the default) leaves Integration Tests where `cpu-runner`
+          sends them, so a caller that passes nothing sees no change.
+        type: string
+        required: false
+        default: ''
       light-runner:
         description: >-
           Runner label for this workflow's short jobs only: the Unit and Integration Plan, Signal and Verdict jobs.
@@ -2434,7 +2445,7 @@ jobs:
     # byte-identical or every consumer requiring `Tests / Integration Tests` in a
     # branch ruleset starts waiting on a context that no longer reports.
     name: ${{ needs.integration-plan.outputs.count > 1 && format('Integration Tests · shard {0}/{1}', matrix.shard, needs.integration-plan.outputs.count) || 'Integration Tests' }}
-    runs-on: ${{ inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.integration-runner || inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.integration-timeout-minutes }}

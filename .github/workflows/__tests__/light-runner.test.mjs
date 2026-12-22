@@ -87,9 +87,9 @@ for (const [file, light] of LIGHT_JOBS) {
   });
 
   test(`${file}: a caller that passes no light-runner runs every job where it runs today`, () => {
-    const fleet = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "future-pay-ci" };
-    const hosted = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "" };
-    const pinned = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.runner": "ubuntu-latest", "vars.CI_RUNNER": "future-pay-ci" };
+    const fleet = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.integration-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "future-pay-ci" };
+    const hosted = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.integration-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "" };
+    const pinned = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.integration-runner": "", "inputs.runner": "ubuntu-latest", "vars.CI_RUNNER": "future-pay-ci" };
     const hasRunner = declaredInputs(source).includes("runner");
     for (const j of jobs) {
       const runsOn = runnerOf(source, j.name);
@@ -100,7 +100,7 @@ for (const [file, light] of LIGHT_JOBS) {
   });
 
   test(`${file}: a light label moves the listed jobs and no other`, () => {
-    const values = { "inputs.light-runner": "future-pay-ci-light", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "future-pay-ci" };
+    const values = { "inputs.light-runner": "future-pay-ci-light", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.integration-runner": "", "inputs.runner": "", "vars.CI_RUNNER": "future-pay-ci" };
     const moved = jobs.filter((j) => choose(runnerOf(source, j.name), values) === "future-pay-ci-light").map((j) => j.name);
     assert.deepEqual(moved.sort(), [...light].sort());
   });
