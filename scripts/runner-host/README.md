@@ -560,6 +560,8 @@ pool** keeps their four cores and gives them compute-sized memory instead:
 - `monorepo-tests.yml` takes `cpu-runner` and sends only Unit Tests,
   Integration Tests and Build to it (`.github/workflows/__tests__/cpu-runner.test.mjs`). Empty, every
   job runs where it runs today, so the input can land before the pool.
+  `integration-runner` routes Integration Tests apart from the other two, for a
+  caller that wants them on different slots.
 
 ```bash
 RUNNER_LABEL=future-pay-ci-cpu FUNCTION_NAME=ci-runner-scale-cpu HOST_LABELS=future-pay-ci-cpu \
