@@ -88,6 +88,15 @@ test("a re-export hands on the changed name alone", () => {
     assert.deepEqual(bump({ "src/m.ts": `${line}\n`, ...readers }, ["src/m.ts#@pkg/x/sub:a"]).tests, ["src/a.test.ts"], line);
 });
 
+test("a renamed re-export hands on the name it is exported as", () => {
+  const files = {
+    "src/m.ts": 'export { a as z, b } from "@pkg/x/sub";\n',
+    "src/z.test.ts": 'import { z } from "./m";\nz();\n',
+    "src/b.test.ts": 'import { b } from "./m";\nb();\n',
+  };
+  assert.deepEqual(bump(files, ["src/m.ts#@pkg/x/sub:a"]).tests, ["src/z.test.ts"]);
+});
+
 test("a binding no export can see seeds nothing, and is still reported", () => {
   const files = {
     "src/m.ts": 'import { a } from "@pkg/x/sub";\nexport function stays() {\n  return 1;\n}\n',
