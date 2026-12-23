@@ -22,12 +22,13 @@ const APP_KEY = "/ci-runner/github-app-private-key";
 const PAT = "/ci-runner/github-app-key";
 const MEMORY = "/run/ci-runner-credential";
 
-function fetchCredential(env, value, { awsStatus = 0, before = {} } = {}) {
+function fetchCredential(env, value, { awsStatus = 0, before = {}, snap = false } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "credential-"));
   for (const [name, text] of Object.entries(before)) writeFileSync(path.join(dir, name), text);
   writeFileSync(path.join(dir, "value"), value);
   writeFileSync(path.join(dir, "aws"), `#!/usr/bin/env bash
 echo "$*" >> "${dir}/calls"
+${snap ? "[[ -p /dev/stdout ]] || exit 0" : ""}
 cat "${dir}/value"
 exit ${awsStatus}
 `, { mode: 0o755 });
@@ -65,6 +66,17 @@ test("with the App's key, the personal token is not read, and one left behind is
   assert.equal(r.status, 0, r.stderr);
   assert.ok(!r.calls.some((c) => c.includes(PAT)));
   assert.equal(r.file("token.env"), null);
+});
+
+// A clean Ubuntu's aws is a snap: handed a file under /run as its stdout, it
+// writes nothing and exits 0 (measured on a host, 2026-12-23), and the first
+// App image was refused for an empty key.
+test("both kinds are read through a pipe: the snap's aws writes nothing to a file in /run", () => {
+  for (const [env, value, name] of [[{ CI_RUNNER_APP_KEY_PARAMETER: APP_KEY }, pem, "app.pem"], [{ CI_RUNNER_TOKEN_PARAMETER: PAT }, "a-value\n", "token.env"]]) {
+    const r = fetchCredential(env, value, { snap: true });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.file(name).includes(value.trim()), name);
+  }
 });
 
 test("a value that is not a private key fails, keeps the key in place and is not printed", () => {
