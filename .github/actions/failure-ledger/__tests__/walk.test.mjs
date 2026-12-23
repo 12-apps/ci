@@ -123,15 +123,20 @@ test("the gate pattern matches the job monorepo-static.yml declares", () => {
   }
 });
 
-test("the probe itself lists runs once, walks, and writes the merged ledger", () => {
-  // The real program, with GitHub stubbed at `fetch` and `unzip` at PATH: the
-  // cases above hold the walk, this holds that `main` uses it.
+/**
+ * Run the real program, with GitHub stubbed at `fetch` and `unzip` at PATH.
+ *
+ * The cases above hold the walk; these hold what `main` does with it. `ledgers`
+ * is keyed by run id, all below the current run's.
+ */
+function probe(ledgers, { present = [], quarantine = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "probe-walk-"));
   try {
-    writeFileSync(join(dir, "t.test.ts"), "");
+    for (const file of present) writeFileSync(join(dir, file), "");
+    writeFileSync(join(dir, "flaky.json"), JSON.stringify(quarantine));
     writeFileSync(join(dir, "unzip"), '#!/bin/sh\ncat "$2"\n');
     chmodSync(join(dir, "unzip"), 0o755);
-    const ledgers = { 2: gated(2), 1: ledger(1, [entry("unit", "t.test.ts")]) };
+    const runs = Object.keys(ledgers).map((id) => ({ id: Number(id), name: "CI", conclusion: "failure" }));
     writeFileSync(
       join(dir, "stub.mjs"),
       `const ledgers = ${JSON.stringify(ledgers)};
@@ -140,7 +145,7 @@ test("the probe itself lists runs once, walks, and writes the merged ledger", ()
         const run = /runs\\/(\\d+)\\/artifacts/.exec(url)?.[1];
         if (run) return Response.json({ artifacts: [{ name: "ci-failure-ledger", archive_download_url: "zip:" + run }] });
         if (url.startsWith("zip:")) return Response.json(ledgers[url.slice(4)]);
-        return Response.json({ workflow_runs: [1, 2, 3].map((id) => ({ id, name: "CI", conclusion: "failure" })) });
+        return Response.json({ workflow_runs: ${JSON.stringify(runs)} });
       };`,
     );
     const { stdout } = spawnSync(
@@ -155,16 +160,51 @@ test("the probe itself lists runs once, walks, and writes the merged ledger", ()
           GITHUB_REPOSITORY: "o/r",
           GITHUB_HEAD_REF: "b",
           GITHUB_WORKFLOW: "CI",
-          GITHUB_RUN_ID: "3",
+          GITHUB_RUN_ID: "99",
           LEDGER_OUT: "out.json",
+          LEDGER_QUARANTINE_FILE: "flaky.json",
         },
       },
     );
     assert.match(stdout, /any=true/, stdout);
-    assert.equal(stdout.match(/GET .*actions\/runs\?/g).length, 1);
-    assert.equal(stdout.match(/GET .*\/artifacts/g).length, 2);
-    assert.deepEqual(JSON.parse(readFileSync(join(dir, "out.json"), "utf8")), gated(2, [entry("unit", "t.test.ts")]));
+    return { stdout, written: readFileSync(join(dir, "out.json"), "utf8") };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("the probe itself lists runs once, walks, and writes the merged ledger", () => {
+  const { stdout, written } = probe(
+    { 2: gated(2), 1: ledger(1, [entry("unit", "t.test.ts")]) },
+    { present: ["t.test.ts"] },
+  );
+  assert.equal(stdout.match(/GET .*actions\/runs\?/g).length, 1);
+  assert.equal(stdout.match(/GET .*\/artifacts/g).length, 2);
+  assert.deepEqual(JSON.parse(written), gated(2, [entry("unit", "t.test.ts")]));
+});
+
+// The replay command runs what the document names. A file it cannot run is a
+// false red, and the walk would repeat that red for as long as it remembers.
+for (const [what, options] of [
+  ["deleted", { present: ["u.test.ts", "v.test.ts"] }],
+  ["quarantined", { present: ["t.test.ts", "u.test.ts", "v.test.ts"], quarantine: ["t.test.ts"] }],
+]) {
+  test(`a ${what} file is not handed to the replay, nor a lane it leaves empty`, () => {
+    const older = ledger(1, [entry("integration", "t.test.ts"), entry("unit", "u.test.ts", "t.test.ts", "v.test.ts")]);
+    const { written } = probe({ 2: gated(2), 1: older }, options);
+    assert.deepEqual(JSON.parse(written), gated(2, [entry("unit", "u.test.ts", "v.test.ts")]));
+  });
+}
+
+test("with nothing filtered and no gate, the document is the newest ledger itself", () => {
+  const newest = {
+    ...ledger(2, [entry("unit", "t.test.ts"), entry("unit", "u.test.ts")], [{ job: "Static / Lint", step: "Lint", why: "x" }]),
+    branch: "b",
+    headSha: "abc",
+  };
+  const { written } = probe(
+    { 2: newest, 1: ledger(1, [entry("unit", "v.test.ts")]) },
+    { present: ["t.test.ts", "u.test.ts", "v.test.ts"] },
+  );
+  assert.equal(written, `${JSON.stringify(newest, null, 2)}\n`);
 });

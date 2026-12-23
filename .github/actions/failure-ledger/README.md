@@ -53,7 +53,8 @@ the gate job and no test file. Read alone, that ledger would forget the failure
 at the moment the gate confirmed it. So when the newest failed run's ledger names
 the gate, the probe also reads the failed run before it, and so on, and stops
 after the first ledger that does not name the gate. The document it leaves for
-the replay is the newest one with the files of all of them, one union per lane.
+the replay is the newest one with the files of all of them, one union per lane,
+less the files this checkout no longer has and the quarantined ones.
 
 This matters most to a consumer whose plan may leave a test out of a pull
 request: there the lane behind the gate does **not** run every test again, and

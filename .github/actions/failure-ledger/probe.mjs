@@ -187,7 +187,7 @@ export function survivors(ledger, skipped = []) {
       }
       return true;
     });
-    if (files.length > 0) plan.push({ lane: entry.lane, files });
+    if (files.length > 0) plan.push({ ...entry, files });
   }
   if (plan.length === 0) return standDown("nothing the ledger names survives in this checkout");
   return plan;
@@ -210,10 +210,10 @@ async function main() {
 
   const plan = survivors(ledger, quarantined(process.env.LEDGER_QUARANTINE_FILE));
   if (!plan) return null;
-  // Written for the REPLAY command, which re-derives its own view: this probe
-  // answered "is there anything?", and the replay answers "what exactly?" with
-  // the consumer's own knowledge of what its runners can invoke.
-  writeFileSync(out, `${JSON.stringify(ledger, null, 2)}\n`);
+  // Written for the REPLAY command, which narrows further with the consumer's
+  // own knowledge of what its runners can invoke. It gets the survivors, never
+  // the raw entries: a deleted or quarantined file handed on is a false red.
+  writeFileSync(out, `${JSON.stringify({ ...ledger, replay: plan }, null, 2)}\n`);
   const count = plan.reduce((n, e) => n + e.files.length, 0);
   console.log(`[retry-gate] ${count} file(s) across ${plan.length} lane(s) may be replayable.`);
   return plan;
