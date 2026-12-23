@@ -193,11 +193,6 @@ set +a
 CI_RUNNER_CHECK_ONLY=1 "$prefix/supervisor.sh" 0 \
   || die "the credential cannot manage runners on ${CI_RUNNER_SCOPE}: a GitHub App needs Administration (repo) or Self-hosted runners (org) read/write and must be installed on it; a PAT needs the same permission"
 
-# ── image ────────────────────────────────────────────────────────────────────
-CI_RUNNER_IMAGE="${CI_RUNNER_IMAGE:-ci-runner:latest}" \
-CI_RUNNER_BASE_IMAGE="${CI_RUNNER_BASE_IMAGE:-ubuntu:24.04}" \
-  "$prefix/build-image.sh"
-
 # ── services ─────────────────────────────────────────────────────────────────
 cat > /etc/systemd/system/ci-runner@.service <<UNIT
 [Unit]
@@ -357,9 +352,16 @@ UNIT
 
 systemctl daemon-reload
 # The token an earlier kit fetched to the disk. Not before this line: until the
-# units above are loaded, the slots and the idle check still read it there, and
-# an install that stopped half-way must leave them working.
+# units above are loaded, the slots and the idle check still read it there.
 [[ ! -f /etc/ci-runner/token.env ]] || shred -u /etc/ci-runner/token.env
+
+# ── image ────────────────────────────────────────────────────────────────────
+# After the reload: it takes minutes and can fail, and until the units above are
+# loaded a live host's slots and idle check do not read the credential in /run.
+CI_RUNNER_IMAGE="${CI_RUNNER_IMAGE:-ci-runner:latest}" \
+CI_RUNNER_BASE_IMAGE="${CI_RUNNER_BASE_IMAGE:-ubuntu:24.04}" \
+  "$prefix/build-image.sh"
+
 systemctl enable ci-runner-credential.service ci-runner-prewarm.service ci-runner-logs.service
 # Restarting the shipper touches no job; it resumes from its saved cursor.
 systemctl restart ci-runner-logs.service

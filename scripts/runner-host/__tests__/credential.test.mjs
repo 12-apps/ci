@@ -226,8 +226,20 @@ test("once the new units are loaded the install overwrites the old token, and le
   const from = "systemctl daemon-reload\n";
   assert.equal(src.split(from).length - 1, 1);
   assert.equal(src.slice(0, src.indexOf(from)).includes("shred"), false, "nothing is overwritten before");
-  const done = onDisk("install.sh", from, "systemctl enable ci-runner-credential", {}, "systemctl() { :; }");
+  const done = onDisk("install.sh", from, "# ── image", {}, "systemctl() { :; }");
   assert.deepEqual(done, { fetched: false, token: "overwritten", key: "there" });
+});
+
+test("the image build, which can fail, starts only when the loaded units read the new credential", () => {
+  const src = read("install.sh");
+  const at = (text) => {
+    assert.equal(src.split(text).length - 1, 1, text);
+    return src.indexOf(text);
+  };
+  const reload = at("\nsystemctl daemon-reload\n");
+  const build = at('\n  "$prefix/build-image.sh"\n');
+  const slots = at('systemctl enable "ci-runner@${i}.service"');
+  assert.ok(reload < build && build < slots, "units, then image, then slots");
 });
 
 test("the image build overwrites both copies: deleted bytes would be in the image", () => {
