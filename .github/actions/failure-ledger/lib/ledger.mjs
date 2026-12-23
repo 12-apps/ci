@@ -51,6 +51,22 @@ export const BUILTIN_LANES = [
 ];
 
 /**
+ * The retry gate's own job, as the jobs API names it.
+ *
+ * `monorepo-static.yml` declares `Retry Gate`, and the API prefixes a reusable
+ * workflow's job with every caller's job name (`Static / Retry Gate`). It sits
+ * beside the lane table for the same reason that table is here: the name
+ * belongs to this repo's workflow. `walk.test.mjs` reads the declared name, so
+ * a rename goes red instead of silently ending the probe's walk.
+ */
+const RETRY_GATE_JOB = /(?:^|\/ )Retry Gate$/;
+
+/** Whether a job name, as the API gives it, is the retry gate's. */
+export function isRetryGate(jobName) {
+  return RETRY_GATE_JOB.test(String(jobName ?? ""));
+}
+
+/**
  * The colour a runner writes and a reader never sees.
  *
  * This is the difference between a log as the API returns it and a log as the

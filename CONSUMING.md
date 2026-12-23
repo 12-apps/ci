@@ -696,7 +696,9 @@ toolchain; everything after it — pnpm, Node, `pnpm install`, the pre-command,
 the replay — is gated on its `any` output. A push whose predecessor was green
 (the overwhelmingly common case) pays a checkout and a few API calls. Only a
 push that follows a **red** one pays for a toolchain, which is the push that has
-something to learn from one.
+something to learn from one. When the gate itself stopped the last run, the probe
+also reads the failed runs before it (ten ledgers at most), so a failure is not
+forgotten after one replay.
 
 Three properties make this safe to put in front of everything, and all three are
 load-bearing:
