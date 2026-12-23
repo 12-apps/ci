@@ -25,6 +25,8 @@
 #
 #   CI_RUNNER_SCOPE   `repos/<owner>/<repo>` or `orgs/<org>`
 #   CI_RUNNER_LABELS  comma-separated custom labels, e.g. `future-pay-ci`
+#   CI_RUNNER_SHARE_LABELS + CI_RUNNER_SHARE_SLOTS  extra labels a slot offers
+#                     while no job for its own label is queued (FUT-6459, below)
 #   CI_RUNNER_IMAGE   image to start per job (default ci-runner:latest)
 #   CI_RUNNER_GROUP_ID  runner group id (default 1, the Default group)
 #   CI_RUNNER_NAME    name prefix (default: the host name)
@@ -177,12 +179,103 @@ jit_config() {
   local body
   body=$(jq -n \
     --arg name "$runner_name" \
-    --arg labels "$CI_RUNNER_LABELS" \
+    --arg labels "$reg_labels" \
     --argjson group "$group_id" \
     '{name: $name, runner_group_id: $group, work_folder: "/home/runner/work",
-      labels: ($labels | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))}')
+      labels: ($labels | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
+        | reduce .[] as $l ([]; if any(.[]; . == $l) then . else . + [$l] end))}')
   api -X POST "${api_base}/${CI_RUNNER_SCOPE}/actions/runners/generate-jitconfig" -d "$body" \
     | jq -er '.encoded_jit_config'
+}
+
+# ── an idle main slot also takes light and medium jobs (FUT-6459) ────────────
+# A main-pool host (two 4-core slots) often works with one slot empty: 22% of
+# the main slot-hours on 2026-12-21/22, about 80 slot-hours. Light and medium
+# jobs (medians 11 s and 26 s) meanwhile boot hosts of their own. So a slot in
+# CI_RUNNER_SHARE_SLOTS (default `1`; `all`, or a comma list) registers its next
+# runner with CI_RUNNER_SHARE_LABELS too (e.g.
+# `future-pay-ci-light,future-pay-ci-medium`), but only when GitHub lists no
+# queued job for this host's own label (the first of CI_RUNNER_LABELS): a light
+# job must never take the slot a main job is waiting for. The read is the
+# scaler's (wake/github.mjs, queuedJobIds): the queued and in-progress runs,
+# then each run's latest jobs. It fails closed: an error, an answer that does
+# not parse, more than CI_RUNNER_SHARE_MAX_RUNS runs (10; a busy hour, when
+# sharing is not wanted anyway) or CI_RUNNER_SHARE_CHECK_SECONDS (5) in all
+# registers the normal labels. CI_RUNNER_SHARE_LABELS empty (the default): off.
+share_slot=0
+if [[ -n "${CI_RUNNER_SHARE_LABELS:-}" ]]; then
+  case ",${CI_RUNNER_SHARE_SLOTS-1}," in
+    ,all,) share_slot=1 ;;
+    *",${slot},"*) share_slot=1 ;;
+  esac
+fi
+share_seconds="${CI_RUNNER_SHARE_CHECK_SECONDS:-5}"
+share_max_runs="${CI_RUNNER_SHARE_MAX_RUNS:-10}"
+own_label=$(jq -rn --arg l "$CI_RUNNER_LABELS" '$l | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | .[0] // ""')
+reg_labels="$CI_RUNNER_LABELS"
+
+# A token that can read Actions: the registration token is narrowed to runner
+# administration only. A PAT is used as it is.
+share_token() { # <seconds>
+  if [[ -z "${CI_RUNNER_APP_ID:-}" ]]; then printf '%s' "$CI_RUNNER_TOKEN"; return 0; fi
+  local jwt inst body
+  jwt=$(app_jwt) || return 1
+  inst="${CI_RUNNER_APP_INSTALLATION_ID:-}"
+  if [[ -z "$inst" ]]; then
+    inst=$(curl -fsS --max-time "$1" -H "Authorization: Bearer ${jwt}" -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" "${api_base}/${CI_RUNNER_SCOPE}/installation" | jq -er '.id') || return 1
+  fi
+  body=$(jq -n --arg r "${CI_RUNNER_SCOPE##*/}" '{repositories:[$r], permissions:{actions:"read"}}')
+  curl -fsS --max-time "$1" -X POST -H "Authorization: Bearer ${jwt}" \
+    -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+    "${api_base}/app/installations/${inst}/access_tokens" -d "$body" | jq -er '.token'
+}
+share_get() { # <token> <seconds> <url>; no retry: the deadline is short
+  curl -fsS --max-time "$2" -H "Authorization: Bearer $1" \
+    -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$3"
+}
+# Prints how many jobs for <label> are queued (0, or the first run's count
+# that has any); fails when the answer cannot be trusted.
+main_queued() { # <label>
+  local label="$1" deadline left t status ids="" id n
+  [[ -n "$label" && "$CI_RUNNER_SCOPE" =~ ^repos/[^/]+/[^/]+$ ]] || return 1
+  deadline=$(( $(date +%s) + share_seconds ))
+  t=$(share_token "$share_seconds") || return 1
+  [[ -n "$t" ]] || return 1
+  # The runs first (two requests), so a busy hour, with more runs than
+  # share_max_runs, costs no job list: the App's allowance is the scalers' too.
+  for status in queued in_progress; do
+    left=$(( deadline - $(date +%s) )); (( left > 0 )) || return 1
+    ids+=" $(share_get "$t" "$left" "${api_base}/${CI_RUNNER_SCOPE}/actions/runs?status=${status}&per_page=100" \
+      | jq -er '.workflow_runs | if type == "array" then map(.id | tostring) | join(" ") else error("no runs") end')" || return 1
+  done
+  local -a runs
+  read -ra runs <<<"$ids"
+  (( ${#runs[@]} <= share_max_runs )) || return 1
+  for id in "${runs[@]}"; do
+    [[ "$id" =~ ^[0-9]+$ ]] || return 1
+    left=$(( deadline - $(date +%s) )); (( left > 0 )) || return 1
+    n=$(share_get "$t" "$left" "${api_base}/${CI_RUNNER_SCOPE}/actions/runs/${id}/jobs?filter=latest&per_page=100" \
+      | jq -er --arg l "$label" '.jobs | if type == "array" then map(select(.status == "queued" and ((.labels // []) | index([$l])))) | length else error("no jobs") end') || return 1
+    [[ "$n" =~ ^[0-9]+$ ]] || return 1
+    if (( n > 0 )); then printf '%s\n' "$n"; return 0; fi
+  done
+  printf '0\n'
+}
+# Sets reg_labels for this registration and logs the decision in one line.
+choose_labels() {
+  reg_labels="$CI_RUNNER_LABELS"
+  (( share_slot )) || return 0
+  local n
+  if ! n=$(main_queued "$own_label"); then
+    log "share: the ${own_label:-?} queue could not be read; ${runner_name} takes ${own_label:-its own} jobs only"
+  elif (( n > 0 )); then
+    log "share: ${n} ${own_label} job(s) queued; ${runner_name} takes ${own_label} jobs only"
+  else
+    reg_labels="${CI_RUNNER_LABELS},${CI_RUNNER_SHARE_LABELS}"
+    log "share: no ${own_label} job queued; ${runner_name} also takes ${CI_RUNNER_SHARE_LABELS}"
+  fi
+  return 0
 }
 
 # ── per-job disk ─────────────────────────────────────────────────────────────
@@ -714,7 +807,7 @@ while true; do
     sleep 15
     continue
   fi
-  if auth && remove_stale && jit=$(jit_config); then
+  if auth && remove_stale && choose_labels && jit=$(jit_config); then
     failures=0
     run_one "$jit" || true
     unset jit

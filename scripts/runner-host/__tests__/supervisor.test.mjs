@@ -30,7 +30,7 @@ const INSTALL_TOKEN = "ghs_INSTALLATION_TOKEN_VALUE";
  * docker: `inspect ...Running` answers true for `runPolls` calls, then false;
  * `logs` prints `logs`. That is how a job's life is simulated.
  */
-function stubs({ jitFails = false, runPolls = 0, logs = "", staleImage = false, busy = false, drain = false, state = null, daemonDownPolls = 0, diag = null, usage = null } = {}) {
+function stubs({ queue = null, jitFails = false, runPolls = 0, logs = "", staleImage = false, busy = false, drain = false, state = null, daemonDownPolls = 0, diag = null, usage = null } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "supervisor-"));
   const log = path.join(dir, "calls.jsonl");
   const record = (bin) => `#!/usr/bin/env bash
@@ -49,6 +49,14 @@ case "$url" in
   */generate-jitconfig)
     prev=""; for a in "$@"; do [[ "$prev" == -d ]] && jq -r .name <<<"$a" > "${dir}/registered"; prev="$a"; done
     ${jitFails ? "exit 22" : `echo '{"encoded_jit_config":"${JIT}"}'`} ;;
+  */actions/runs\\?status=*|*/actions/runs/*/jobs\\?*)
+    # queue (FUT-6459): runs-<status>.json and jobs-<id>.json, or a failure.
+    q="${dir}/queue"
+    [[ -f "$q/fail" ]] && { case "$(cat "$q/fail")" in timeout) exit 28 ;; garbage) echo 'not json'; exit 0 ;; *) exit 22 ;; esac; }
+    case "$url" in
+      */jobs\\?*) id="\${url%/jobs\\?*}"; id="\${id##*/}"; cat "$q/jobs-$id.json" 2>/dev/null || echo '{"jobs":[]}' ;;
+      *) st="\${url#*status=}"; st="\${st%%&*}"; cat "$q/runs-$st.json" 2>/dev/null || echo '{"workflow_runs":[]}' ;;
+    esac ;;
   */repos/acme/app/installation) echo '{"id":42}' ;;
   */app/installations/42/access_tokens) echo '{"token":"${INSTALL_TOKEN}"}' ;;
   */actions/runners\\?*) jq -n --arg mine "$(cat "${dir}/registered" 2>/dev/null)" '{runners: ([
@@ -97,6 +105,15 @@ exit 0
 `,
   );
   for (const bin of ["curl", "docker"]) chmodSync(path.join(dir, bin), 0o755);
+  if (queue) {
+    const q = path.join(dir, "queue");
+    mkdirSync(q);
+    if (queue.fail) writeFileSync(path.join(q, "fail"), queue.fail);
+    for (const [status, ids] of Object.entries(queue.runs ?? {})) {
+      writeFileSync(path.join(q, `runs-${status}.json`), JSON.stringify({ workflow_runs: ids.map((id) => ({ id })) }));
+    }
+    for (const [id, jobs] of Object.entries(queue.jobs ?? {})) writeFileSync(path.join(q, `jobs-${id}.json`), JSON.stringify({ jobs }));
+  }
   if (state) writeFileSync(path.join(dir, "slot-1.json"), JSON.stringify(state));
   if (diag) {
     const src = path.join(dir, "diag-src", "_diag");
@@ -857,4 +874,108 @@ test("a github.com address that does not answer is replaced in the job container
   assert.ok(!dockerRun(none.calls).argv.includes("--add-host"), "no fallback answers: the job runs as before");
   const off = pin("10.0.0.1", ["10.0.0.3"], { CI_RUNNER_GITHUB_PIN: "0" });
   assert.ok(!dockerRun(off.calls).argv.includes("--add-host"), "CI_RUNNER_GITHUB_PIN=0 turns it off");
+});
+
+// FUT-6459: an idle main slot also offers the light and medium labels, only
+// while no job for its own label is queued, and on the slots listed.
+const SHARE = { CI_RUNNER_SHARE_LABELS: "acme-ci-light,acme-ci-medium" };
+const registeredLabels = (calls) => {
+  const post = calls.find((c) => c.bin === "curl" && c.argv.some((x) => x.endsWith("/generate-jitconfig")));
+  return JSON.parse(argAfter(post.argv, "-d")).labels;
+};
+const queueReads = (calls) => calls.filter((c) => c.bin === "curl" && c.argv.some((x) => x.includes("/actions/runs")));
+// A light job queued in run 1 and the main job queued in run 2: the check
+// must read every run, and count only jobs for its own label.
+const busyQueue = {
+  runs: { queued: [1], in_progress: [2] },
+  jobs: {
+    1: [{ status: "queued", labels: ["acme-ci-light"] }, { status: "in_progress", labels: ["acme-ci"] }],
+    2: [{ status: "completed", labels: ["acme-ci"] }, { status: "queued", labels: ["acme-ci"] }],
+  },
+};
+const calmQueue = { runs: { queued: [1], in_progress: [2] }, jobs: { 1: [{ status: "queued", labels: ["acme-ci-light"] }], 2: [{ status: "in_progress", labels: ["acme-ci"] }] } };
+
+test("sharing is off by default: no queue read, the normal labels (FUT-6459)", () => {
+  const r = runOnce({}, { queue: calmQueue });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu"]);
+  assert.equal(queueReads(r.calls).length, 0, "the queue is read only when the arm is on");
+  assert.doesNotMatch(r.stderr, /share:/);
+});
+
+test("an arm slot with no main job queued also offers the shared labels, and logs it (FUT-6459)", () => {
+  const r = runOnce(SHARE, { queue: calmQueue });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"]);
+  assert.match(r.stderr, /share: no acme-ci job queued; host-1-\d+ also takes acme-ci-light,acme-ci-medium/);
+  const urls = queueReads(r.calls).map((c) => c.argv.find((x) => x.startsWith("https://")));
+  assert.deepEqual(urls, [
+    "https://api.test/repos/acme/app/actions/runs?status=queued&per_page=100",
+    "https://api.test/repos/acme/app/actions/runs?status=in_progress&per_page=100",
+    "https://api.test/repos/acme/app/actions/runs/1/jobs?filter=latest&per_page=100",
+    "https://api.test/repos/acme/app/actions/runs/2/jobs?filter=latest&per_page=100",
+  ]);
+  for (const c of queueReads(r.calls)) {
+    assert.ok(c.argv.includes("--max-time"), "every queue read has a deadline");
+    assert.ok(!c.argv.includes("--retry"), "a queue read is not retried past the deadline");
+  }
+  // A label in both lists is registered once.
+  const dup = runOnce({ CI_RUNNER_SHARE_LABELS: "gpu,acme-ci-light" }, { queue: calmQueue });
+  assert.deepEqual(registeredLabels(dup.calls), ["acme-ci", "gpu", "acme-ci-light"]);
+});
+
+test("a queued main job keeps the normal labels (FUT-6459)", () => {
+  const r = runOnce(SHARE, { queue: busyQueue });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu"]);
+  assert.match(r.stderr, /share: 1 acme-ci job\(s\) queued; host-1-\d+ takes acme-ci jobs only/);
+  // More runs than CI_RUNNER_SHARE_MAX_RUNS is a busy hour: no sharing.
+  const many = runOnce({ ...SHARE, CI_RUNNER_SHARE_MAX_RUNS: "1" }, { queue: calmQueue });
+  assert.deepEqual(registeredLabels(many.calls), ["acme-ci", "gpu"]);
+  assert.match(many.stderr, /share: the acme-ci queue could not be read/);
+  assert.equal(queueReads(many.calls).length, 2, "a busy hour costs the two run lists, no job list");
+});
+
+test("a queue GitHub does not answer, answers late or answers garbage keeps the normal labels (FUT-6459)", () => {
+  for (const fail of ["error", "timeout", "garbage"]) {
+    const r = runOnce(SHARE, { queue: { ...calmQueue, fail } });
+    assert.equal(r.status, 0, `${fail}: ${r.stderr}`);
+    assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu"], fail);
+    assert.match(r.stderr, /share: the acme-ci queue could not be read; host-1-\d+ takes acme-ci jobs only/, fail);
+  }
+  // No time left: the deadline is spent before the first read.
+  const late = runOnce({ ...SHARE, CI_RUNNER_SHARE_CHECK_SECONDS: "0" }, { queue: calmQueue });
+  assert.deepEqual(registeredLabels(late.calls), ["acme-ci", "gpu"]);
+  // An org scope has no repository to read the queue of.
+  const org = runOnce({ ...SHARE, CI_RUNNER_SCOPE: "orgs/acme" }, { queue: calmQueue });
+  assert.deepEqual(registeredLabels(org.calls), ["acme-ci", "gpu"]);
+  assert.equal(queueReads(org.calls).length, 0);
+});
+
+test("a slot not in CI_RUNNER_SHARE_SLOTS keeps the normal labels, a listed one shares (FUT-6459)", () => {
+  const two = runOnce({ ...SHARE, CI_RUNNER_SLOTS: "2" }, { queue: calmQueue, slot: "2" });
+  assert.equal(two.status, 0, two.stderr);
+  assert.deepEqual(registeredLabels(two.calls), ["acme-ci", "gpu"], "the default arm is slot 1 only");
+  assert.equal(queueReads(two.calls).length, 0);
+  const listed = runOnce({ ...SHARE, CI_RUNNER_SLOTS: "2", CI_RUNNER_SHARE_SLOTS: "1,2" }, { queue: calmQueue, slot: "2" });
+  assert.deepEqual(registeredLabels(listed.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"]);
+  const all = runOnce({ ...SHARE, CI_RUNNER_SLOTS: "2", CI_RUNNER_SHARE_SLOTS: "all" }, { queue: calmQueue, slot: "2" });
+  assert.deepEqual(registeredLabels(all.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"]);
+  const none = runOnce({ ...SHARE, CI_RUNNER_SHARE_SLOTS: "" }, { queue: calmQueue });
+  assert.deepEqual(registeredLabels(none.calls), ["acme-ci", "gpu"]);
+});
+
+test("a GitHub App reads the queue with its own token, narrowed to Actions: read (FUT-6459)", () => {
+  const keyDir = mkdtempSync(path.join(tmpdir(), "app-key-"));
+  const key = path.join(keyDir, "app.pem");
+  execFileSync("openssl", ["genrsa", "-out", key, "2048"], { stdio: "ignore" });
+  const r = runOnce({ ...SHARE, CI_RUNNER_TOKEN: "", CI_RUNNER_APP_ID: "123456", CI_RUNNER_APP_KEY_FILE: key }, { queue: calmQueue });
+  assert.equal(r.status, 0, r.stderr);
+  const mints = r.calls.filter((c) => c.bin === "curl" && c.argv.some((x) => x === "https://api.test/app/installations/42/access_tokens"));
+  const bodies = mints.map((c) => JSON.parse(argAfter(c.argv, "-d")));
+  assert.deepEqual(bodies, [
+    { repositories: ["app"], permissions: { administration: "write" } },
+    { repositories: ["app"], permissions: { actions: "read" } },
+  ], "registration keeps its narrowed token; the queue read gets one of its own");
+  assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"]);
 });
