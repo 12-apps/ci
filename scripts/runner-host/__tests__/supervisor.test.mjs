@@ -996,3 +996,105 @@ test("CI_RUNNER_SHARE_CHECK=0 skips the queue read and always offers the shared 
   const checked = runOnce({ ...SHARE, CI_RUNNER_SHARE_CHECK: "1" }, { queue: busyQueue });
   assert.deepEqual(registeredLabels(checked.calls), ["acme-ci", "gpu"]);
 });
+
+// FUT-6459: CI_RUNNER_SHARE_CHECK=idle shares only while the share labels'
+// pools have no idle runner, read from the scalers' SSM parameters with one
+// `aws ssm get-parameters` and no GitHub request.
+const IDLE = { ...SHARE, CI_RUNNER_SHARE_CHECK: "idle", CI_RUNNER_REGION: "us-test-1" };
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+/** An `aws` stub answering `get-parameters` with `values` (label → value), or failing as `mode` says. */
+function awsStub({ values = {}, missing = [], mode = "answer", raw = null } = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "aws-"));
+  const answer = raw ?? JSON.stringify({
+    Parameters: Object.entries(values).map(([l, v]) => ({ Name: `/ci-runner/${l}/idle`, Type: "String", Value: typeof v === "string" ? v : JSON.stringify(v) })),
+    InvalidParameters: missing.map((l) => `/ci-runner/${l}/idle`),
+  });
+  writeFileSync(path.join(dir, "answer.json"), answer);
+  writeFileSync(path.join(dir, "aws"), `#!/usr/bin/env bash
+jq -cn --arg attempts "\${AWS_MAX_ATTEMPTS:-}" '{argv:$ARGS.positional, attempts:$attempts}' --args -- "$@" >> "${dir}/calls.jsonl"
+case "${mode}" in
+  error) echo "An error occurred (AccessDeniedException)" >&2; exit 255 ;;
+  hang) sleep 20 ;;
+esac
+cat "${dir}/answer.json"
+`);
+  chmodSync(path.join(dir, "aws"), 0o755);
+  const calls = () => (existsSync(path.join(dir, "calls.jsonl")) ? readFileSync(path.join(dir, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  return { dir, calls };
+}
+const fresh = (idle, by) => ({ idle, by, at: nowSeconds() - 30 });
+const shareIdle = (env, stub, opts = {}) => runOnce({ ...IDLE, ...env }, { extraPath: stub.dir, queue: busyQueue, ...opts });
+const curlUrls = (calls) => calls.filter((c) => c.bin === "curl").map((c) => c.argv.find((x) => x.startsWith("https://")));
+
+test("CHECK=idle shares when no light or medium runner is idle, with one SSM read and no GitHub request (FUT-6459)", () => {
+  const stub = awsStub({ values: { "acme-ci-light": fresh(0, {}), "acme-ci-medium": fresh(0, {}) } });
+  const r = shareIdle({}, stub);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"], "a queued main job is not what this mode reads");
+  assert.match(r.stderr, /share: no idle acme-ci-light,acme-ci-medium runner \(seen 3\ds ago\); host-1-\d+ also takes acme-ci-light,acme-ci-medium/);
+  const [call, ...more] = stub.calls();
+  assert.equal(more.length, 0, "one AWS call per registration");
+  assert.deepEqual(call.argv.slice(0, 2), ["ssm", "get-parameters"]);
+  assert.equal(argAfter(call.argv, "--region"), "us-test-1");
+  assert.deepEqual(call.argv.slice(call.argv.indexOf("--names") + 1, call.argv.indexOf("--names") + 3), ["/ci-runner/acme-ci-light/idle", "/ci-runner/acme-ci-medium/idle"]);
+  assert.equal(call.attempts, "1", "no retry past the deadline");
+  // No GitHub request beyond what a registration without the arm makes.
+  assert.equal(queueReads(r.calls).length, 0);
+  const plain = runOnce({}, { queue: busyQueue });
+  assert.deepEqual(curlUrls(r.calls), curlUrls(plain.calls));
+});
+
+test("CHECK=idle keeps the normal labels while a light or medium runner is idle, but not for a peer's sharing runner (FUT-6459)", () => {
+  const light = shareIdle({}, awsStub({ values: { "acme-ci-light": fresh(1, { "acme-ci-light": 1 }), "acme-ci-medium": fresh(0, {}) } }));
+  assert.equal(light.status, 0, light.stderr);
+  assert.deepEqual(registeredLabels(light.calls), ["acme-ci", "gpu"]);
+  assert.match(light.stderr, /share: 1 idle acme-ci-light,acme-ci-medium runner\(s\) \(seen 3\ds ago\); host-1-\d+ takes acme-ci jobs only/);
+  const medium = shareIdle({}, awsStub({ values: { "acme-ci-light": fresh(0, {}), "acme-ci-medium": fresh(2, { "acme-ci-medium": 2 }) } }));
+  assert.deepEqual(registeredLabels(medium.calls), ["acme-ci", "gpu"]);
+  // Another main host's slot 1 sharing: it carries the light label and the main one.
+  const peers = shareIdle({}, awsStub({ values: {
+    "acme-ci-light": fresh(2, { "acme-ci,acme-ci-light,acme-ci-medium": 2 }), "acme-ci-medium": fresh(2, { "acme-ci,acme-ci-light,acme-ci-medium": 2 }),
+  } }));
+  assert.deepEqual(registeredLabels(peers.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"], "a peer's sharing runner is not a light host");
+  const mixed = shareIdle({}, awsStub({ values: {
+    "acme-ci-light": fresh(2, { "acme-ci,acme-ci-light": 1, "acme-ci-light": 1 }), "acme-ci-medium": fresh(0, {}),
+  } }));
+  assert.deepEqual(registeredLabels(mixed.calls), ["acme-ci", "gpu"]);
+  // A value written without `by` (too long for SSM) counts every idle runner.
+  const bare = shareIdle({}, awsStub({ values: { "acme-ci-light": { idle: 1, at: nowSeconds() }, "acme-ci-medium": fresh(0, {}) } }));
+  assert.deepEqual(registeredLabels(bare.calls), ["acme-ci", "gpu"]);
+});
+
+test("CHECK=idle fails closed: stale, missing, unreadable, an error or the deadline keep the normal labels (FUT-6459)", () => {
+  const both = (light) => ({ "acme-ci-light": light, "acme-ci-medium": fresh(0, {}) });
+  for (const [why, stub, env, message] of [
+    ["stale", awsStub({ values: both({ idle: 0, by: {}, at: nowSeconds() - 1000 }) }), {}, /stale \/ci-runner\/acme-ci-light\/idle 10\d\ds old/],
+    ["stale under a tighter age", awsStub({ values: both(fresh(0, {})) }), { CI_RUNNER_SHARE_IDLE_MAX_AGE: "10" }, /stale/],
+    ["missing", awsStub({ values: { "acme-ci-light": fresh(0, {}) }, missing: ["acme-ci-medium"] }), {}, /missing \/ci-runner\/acme-ci-medium\/idle/],
+    ["short answer", awsStub({ values: { "acme-ci-light": fresh(0, {}) } }), {}, /without every parameter/],
+    ["garbage value", awsStub({ values: both("not json") }), {}, /unreadable \/ci-runner\/acme-ci-light\/idle/],
+    ["no timestamp", awsStub({ values: both({ idle: 0, by: {} }) }), {}, /unreadable/],
+    ["garbage answer", awsStub({ raw: "not json" }), {}, /an answer that does not parse/],
+    ["error", awsStub({ mode: "error" }), {}, /the SSM read failed or timed out/],
+    ["deadline", awsStub({ mode: "hang", values: both(fresh(0, {})) }), { CI_RUNNER_SHARE_CHECK_SECONDS: "1" }, /the SSM read failed or timed out/],
+    ["no time at all", awsStub({ values: both(fresh(0, {})) }), { CI_RUNNER_SHARE_CHECK_SECONDS: "0" }, /no region, own label or limits/],
+    ["no region", awsStub({ values: both(fresh(0, {})) }), { CI_RUNNER_REGION: "" }, /no region, own label or limits/],
+  ]) {
+    const r = shareIdle(env, stub);
+    assert.equal(r.status, 0, `${why}: ${r.stderr}`);
+    assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu"], why);
+    assert.match(r.stderr, /share: the idle acme-ci-light,acme-ci-medium runners are not known \(.+\); host-1-\d+ takes acme-ci jobs only/, why);
+    assert.match(r.stderr, message, why);
+  }
+});
+
+test("CHECK=idle reads nothing on a slot that does not share, and CHECK=0 and 1 never call AWS (FUT-6459)", () => {
+  const stub = awsStub({ values: { "acme-ci-light": fresh(0, {}), "acme-ci-medium": fresh(0, {}) } });
+  const two = shareIdle({ CI_RUNNER_SLOTS: "2" }, stub, { slot: "2" });
+  assert.equal(two.status, 0, two.stderr);
+  assert.deepEqual(registeredLabels(two.calls), ["acme-ci", "gpu"]);
+  const off = runOnce({ CI_RUNNER_SHARE_CHECK: "idle", CI_RUNNER_REGION: "us-test-1" }, { extraPath: stub.dir });
+  assert.deepEqual(registeredLabels(off.calls), ["acme-ci", "gpu"]);
+  for (const check of ["0", "1"]) runOnce({ ...SHARE, CI_RUNNER_SHARE_CHECK: check, CI_RUNNER_REGION: "us-test-1" }, { extraPath: stub.dir, queue: calmQueue });
+  assert.equal(stub.calls().length, 0);
+});

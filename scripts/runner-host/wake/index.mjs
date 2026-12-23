@@ -9,6 +9,7 @@
 //   SETTLE_SECONDS (0: launch at once; see scale.mjs, settling)                       scale
 //   DAILY_BUDGET, DEGRADED_MAX_HOSTS, BUDGET_UTC_OFFSET, SPEND_PARAMETER, ALERT_PARAMETER   scale (budget.mjs)
 //   SPOT_STRATEGY, TYPE_PRIORITY (with capacity-optimized-prioritized only; scale.mjs, prioritized)   scale
+//   IDLE_PARAMETER (scale, optional): an SSM String this pool's idle runners are written to (idle.mjs, FUT-6459)
 import {
   CreateFleetCommand, DescribeInstanceTypeOfferingsCommand, DescribeInstancesCommand, DescribeSubnetsCommand,
   DescribeSpotPriceHistoryCommand, EC2Client, GetSpotPlacementScoresCommand, StartInstancesCommand,
@@ -18,6 +19,7 @@ import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/cl
 import { makeAppToken } from "./app-token.mjs";
 import { accrue, hostCap, reclaimLine } from "./budget.mjs";
 import { makeGithub } from "./github.mjs";
+import { makeIdlePublisher } from "./idle.mjs";
 import { makeQueue } from "./queue.mjs";
 import { fleetRequest, makeScaler, regionOrder, spotAttempts } from "./scale.mjs";
 import { makeHandler } from "./wake.mjs";
@@ -475,6 +477,11 @@ const serve = (env.MODE ?? "scale") === "wake"
       settleSeconds: Number(env.SETTLE_SECONDS ?? 0),
       allowance: () => github.allowance(),
       queue,
+      publishIdle: env.IDLE_PARAMETER
+        ? makeIdlePublisher({
+            put: async (value) => { await ssm.send(new PutParameterCommand({ Name: env.IDLE_PARAMETER, Value: value, Type: "String", Overwrite: true })); },
+          })
+        : undefined,
     });
 
 // IAM-only calls (`aws lambda invoke`; never reachable through the public URL,

@@ -125,9 +125,24 @@ export function makeGithub({ repo, label: fleetLabel, token, fetchFn = fetch }) 
       await call(`/repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`, { method: "POST" });
     },
     async idleRunners(label) {
+      return (await this.idleSets(label)).count;
+    },
+    // The same read, and what the idle runners carry: `by` counts them by
+    // their custom labels, sorted and comma-joined, so a reader can tell a
+    // light host's runner from a main host's that shares the light label
+    // (FUT-6459, idle.mjs). One request either way.
+    async idleSets(label) {
       return call(`/repos/${repo}/actions/runners?per_page=100`, {
         memo: `runners ${label}`,
-        derive: (b) => b.runners.filter((r) => r.status === "online" && !r.busy && r.labels.some((l) => l.name === label)).length,
+        derive: (b) => {
+          const idle = b.runners.filter((r) => r.status === "online" && !r.busy && r.labels.some((l) => l.name === label));
+          const by = {};
+          for (const r of idle) {
+            const key = r.labels.filter((l) => l.type !== "read-only").map((l) => l.name).sort().join(",");
+            by[key] = (by[key] ?? 0) + 1;
+          }
+          return { count: idle.length, by };
+        },
       });
     },
     // The allowance GitHub last reported, for a caller that rations it.

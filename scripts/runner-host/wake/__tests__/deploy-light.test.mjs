@@ -148,12 +148,12 @@ test("the live-settings CLI needs no secret file for a scaler whose secret is in
 });
 
 // ── the scaler's environment and role ───────────────────────────────────────
-function lambdaEnv(secretParam, { strategy = "capacity-optimized", priority = "", app = "", appKey = "" } = {}) {
+function lambdaEnv(secretParam, { strategy = "capacity-optimized", priority = "", app = "", appKey = "", idle = "" } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "deploy-env-"));
   writeFileSync(path.join(dir, "secret"), "file-secret\n");
   const r = bash(`work='${dir}' secret_file='${dir}/secret' secret_param='${secretParam}' label=l repo=o/r template=t param=/p types=m7a.large \\
 live_regions=us-east-1 slots=2 max_hosts=10 daily_budget=3 degraded_max_hosts=1 budget_utc_offset=-3 alert_param=/a spot_strategy=${strategy} settle_seconds=30 \\
-type_priority='${priority}' ${app ? `app_id='${app}' app_key_param='${appKey}'` : ""}
+type_priority='${priority}' ${app ? `app_id='${app}' app_key_param='${appKey}'` : ""} ${idle ? `idle_param='${idle}'` : ""}
 ${block('(umask 077; jq -n --rawfile s "$secret_file"', "\ncp ")}
 cat '${dir}/env.json'`);
   assert.equal(r.status, 0, r.stderr);
@@ -177,13 +177,16 @@ test("with WEBHOOK_SECRET_PARAMETER the scaler's environment names the parameter
   assert.ok(!JSON.stringify(env).includes("file-secret"));
 });
 
-function rolePolicy(secretParam, appKey = "") {
+function rolePolicy(secretParam, appKey = "", idle = "") {
+  return roleStatements(secretParam, appKey, idle).find((st) => st.Action === "ssm:GetParameter").Resource;
+}
+function roleStatements(secretParam, appKey = "", idle = "") {
   const r = bash(`template_arns=arn:lt host_role=arn:role label=l region=us-east-1 account=1 param=/p alert_param=/a \\
-fn=f queue_table=q secret_param='${secretParam}' ${appKey ? `app_key_param='${appKey}'` : ""}
+fn=f queue_table=q secret_param='${secretParam}' ${appKey ? `app_key_param='${appKey}'` : ""} ${idle ? `idle_param='${idle}'` : ""}
 ${block("policy=$(jq -n", "\naws iam put-role-policy")}
 printf '%s' "$policy"`);
   assert.equal(r.status, 0, r.stderr);
-  return JSON.parse(r.stdout).Statement.find((st) => st.Action === "ssm:GetParameter").Resource;
+  return JSON.parse(r.stdout).Statement;
 }
 
 test("the role may read the webhook secret's parameter only when there is one", () => {
@@ -263,7 +266,9 @@ for (const [env, message] of [
   [{ HOST_SHARE_SLOTS: "1" }, /HOST_SHARE_SLOTS and HOST_SHARE_CHECK need HOST_SHARE_LABELS/],
   [{ HOST_SHARE_CHECK: "0" }, /HOST_SHARE_SLOTS and HOST_SHARE_CHECK need HOST_SHARE_LABELS/],
   [{ HOST_SHARE_LABELS: "x", HOST_SHARE_SLOTS: "1;reboot" }, /HOST_SHARE_SLOTS must be all or comma-separated slot numbers/],
-  [{ HOST_SHARE_LABELS: "x", HOST_SHARE_CHECK: "no" }, /HOST_SHARE_CHECK must be 0 or 1/],
+  [{ HOST_SHARE_LABELS: "x", HOST_SHARE_CHECK: "no" }, /HOST_SHARE_CHECK must be 0, 1 or idle/],
+  [{ HOST_SHARE_LABELS: "x", HOST_SHARE_CHECK: "idle;reboot" }, /HOST_SHARE_CHECK must be 0, 1 or idle/],
+  [{ PUBLISH_IDLE: "yes" }, /PUBLISH_IDLE must be 0 or 1/],
 ]) {
   test(`${JSON.stringify(env)} stops the deploy before any AWS call`, () => {
     const r = run(env);
@@ -333,4 +338,60 @@ test("a TYPE_PRIORITY with a strategy that ignores it deploys, with a warning", 
   const r = priorityCheck("r7a.2xlarge", "capacity-optimized");
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /TYPE_PRIORITY is ignored unless SPOT_STRATEGY=capacity-optimized-prioritized/);
+});
+
+// FUT-6459: PUBLISH_IDLE makes a light or medium scaler write its idle runners
+// to /ci-runner/<label>/idle; HOST_SHARE_CHECK=idle makes the main hosts read
+// them. Neither set, the environment and the roles are what they were.
+test("PUBLISH_IDLE names the idle parameter in the scaler's environment and lets its role write that one parameter", () => {
+  const env = lambdaEnv("/s", { idle: "/ci-runner/l/idle" });
+  assert.equal(env.IDLE_PARAMETER, "/ci-runner/l/idle");
+  assert.equal(lambdaEnv("/s").IDLE_PARAMETER, undefined);
+  const put = roleStatements("", "", "/ci-runner/l/idle").filter((st) => st.Action === "ssm:PutParameter");
+  assert.deepEqual(put, [{ Effect: "Allow", Action: "ssm:PutParameter", Resource: "arn:aws:ssm:us-east-1:1:parameter/ci-runner/l/idle" }]);
+  assert.equal(roleStatements("").filter((st) => st.Action === "ssm:PutParameter").length, 0, "no statement without it");
+  const r = bash(`label=l
+${block('publish_idle="${PUBLISH_IDLE:-0}"', "\nsecret_param=")}
+echo "$idle_param"`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "\n", "PUBLISH_IDLE unset: no parameter");
+  const on = bash(`label=l PUBLISH_IDLE=1
+${block('publish_idle="${PUBLISH_IDLE:-0}"', "\nsecret_param=")}
+echo "$idle_param"`);
+  assert.equal(on.stdout, "/ci-runner/l/idle\n");
+});
+
+function hostShare(check, putFails = false) {
+  const dir = mkdtempSync(path.join(tmpdir(), "host-share-"));
+  const r = bash(`host_share_check='${check}' host_share_labels=fp-light,fp-medium host_role=arn:aws:iam::1:role/ci-runner-host region=us-east-1 account=1
+aws() { printf '%s\\n' "$@" > '${dir}/argv'; ${putFails ? "return 254" : "return 0"}; }
+${block('if [[ "$host_share_check" == idle ]]; then', "\n# ── secret, function, URL")}
+cat '${dir}/argv' 2>/dev/null || true`);
+  return r;
+}
+
+test("HOST_SHARE_CHECK=idle lets the hosts' role read the share labels' idle parameters, and a role it cannot change only warns", () => {
+  const r = hostShare("idle");
+  assert.equal(r.status, 0, r.stderr);
+  const argv = r.stdout.trimEnd().split("\n");
+  assert.deepEqual(argv.slice(0, 7), ["iam", "put-role-policy", "--role-name", "ci-runner-host", "--policy-name", "share-idle", "--policy-document"]);
+  assert.deepEqual(JSON.parse(argv.slice(7).join("\n")), { Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: "ssm:GetParameters", Resource: [
+    "arn:aws:ssm:us-east-1:1:parameter/ci-runner/fp-light/idle", "arn:aws:ssm:us-east-1:1:parameter/ci-runner/fp-medium/idle",
+  ] }] });
+  for (const check of ["", "0", "1"]) assert.equal(hostShare(check).stdout, "", `HOST_SHARE_CHECK='${check}' changes no role`);
+  const denied = hostShare("idle", true);
+  assert.equal(denied.status, 0, "the deploy goes on");
+  assert.match(denied.stderr, /WARNING: could not give ci-runner-host ssm:GetParameters/);
+});
+
+test("HOST_SHARE_CHECK=idle is written at boot and read back; PUBLISH_IDLE is read back from the scaler", () => {
+  const ud = userData({ share: { labels: "future-pay-ci-light,future-pay-ci-medium", check: "idle" } });
+  assert.equal(ud.trimEnd().split("\n").at(-1), `  - [sh, -c, "sed -i '/^CI_RUNNER_SHARE_CHECK=/d' /etc/ci-runner/env; echo CI_RUNNER_SHARE_CHECK=idle >> /etc/ci-runner/env"]`);
+  const lambda = { RUNNER_LABEL: "future-pay-ci", REPOSITORY: "o/r", REGIONS: "us-east-1", DAILY_BUDGET: "3", WEBHOOK_SECRET: "s" };
+  const template = { UserData: Buffer.from(ud).toString("base64") };
+  const main = liveSettings(lambda, template);
+  assert.equal(main.env.HOST_SHARE_CHECK, "idle");
+  assert.equal(main.env.PUBLISH_IDLE, undefined);
+  const light = liveSettings({ ...lambda, RUNNER_LABEL: "future-pay-ci-light", IDLE_PARAMETER: "/ci-runner/future-pay-ci-light/idle" }, { UserData: "" });
+  assert.equal(light.env.PUBLISH_IDLE, "1");
 });

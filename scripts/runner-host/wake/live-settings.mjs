@@ -6,8 +6,8 @@
 // fleet runs with today, or the defaults come back: DAILY_BUDGET 10 when the
 // fleet runs on 20, the pnpm store mounted again when it is off, a new webhook
 // secret. Those settings live in three places, all read here:
-//   - the scaler Lambda's environment (budget, regions, types, caps, strategy
-//     and its type priority),
+//   - the scaler Lambda's environment (budget, regions, types, caps, strategy,
+//     its type priority and PUBLISH_IDLE),
 //     including WEBHOOK_SECRET, which is written to a file and never printed,
 //     or the name of the SSM parameter that holds it (WEBHOOK_SECRET_PARAMETER,
 //     a light pool's: then there is no secret to carry);
@@ -80,8 +80,12 @@ export function liveSettings(lambdaEnv, template, poolSize = 0) {
   // And the shared labels, written only with HOST_SHARE_* (the main pool,
   // FUT-6459): a refresh without them would end the arm on every new host.
   const share = (name, value) => new RegExp(`echo CI_RUNNER_SHARE_${name}=(${value}) >> /etc/ci-runner/env`).exec(userData)?.[1];
-  const shared = { HOST_SHARE_LABELS: share("LABELS", "[A-Za-z0-9._,-]+"), HOST_SHARE_SLOTS: share("SLOTS", "all|[0-9,]+"), HOST_SHARE_CHECK: share("CHECK", "[01]") };
+  const shared = { HOST_SHARE_LABELS: share("LABELS", "[A-Za-z0-9._,-]+"), HOST_SHARE_SLOTS: share("SLOTS", "all|[0-9,]+"), HOST_SHARE_CHECK: share("CHECK", "[01]|idle") };
   for (const [k, v] of Object.entries(shared)) if (v !== undefined) env[k] = v;
+  // A light or medium scaler that writes its idle runners (deploy.sh
+  // PUBLISH_IDLE): a refresh without it would leave the main hosts' value to
+  // go stale, and they would stop sharing.
+  if (lambdaEnv.IDLE_PARAMETER) env.PUBLISH_IDLE = "1";
   const ebs = template.BlockDeviceMappings?.[0]?.Ebs ?? {};
   if (ebs.Iops) env.ROOT_IOPS = String(ebs.Iops);
   if (ebs.Throughput) env.ROOT_THROUGHPUT = String(ebs.Throughput);
