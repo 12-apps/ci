@@ -23,7 +23,10 @@ read_parameter() {
 if [[ -n "${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
   out="${CI_RUNNER_APP_KEY_FILE:-${dir}/app.pem}"
   trap 'rm -f "${out}.tmp"' EXIT
-  read_parameter "$CI_RUNNER_APP_KEY_PARAMETER" > "${out}.tmp"
+  # Through a pipe, never `aws > file`: on a clean Ubuntu aws is a snap, and a
+  # snap that writes to a file under /run writes nothing and exits 0.
+  value=$(read_parameter "$CI_RUNNER_APP_KEY_PARAMETER")
+  printf '%s\n' "$value" > "${out}.tmp"
   # openssl's own message is dropped: nothing about the value reaches a log.
   openssl pkey -in "${out}.tmp" -noout 2>/dev/null \
     || { echo "fetch-credential: ${CI_RUNNER_APP_KEY_PARAMETER} does not hold a private key" >&2; exit 1; }
