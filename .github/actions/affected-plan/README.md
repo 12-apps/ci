@@ -343,7 +343,7 @@ the barrel does.
 | `ignore` | paths that cannot change any verdict — docs, images, CI config |
 | `source` / `sourceRoots` | what the graph traces directly. Stated positively, so anything else must be ignored or routed |
 | `routes[].match` + `.entry` | a codegen INPUT, replaced by the source file carrying its whole effect, then traced normally. A Prisma schema is the motivating case: non-`.ts`, but its only runtime effect is the generated client's surface |
-| `routes[].match` + `.command` | for an input whose entry cannot be named in a regex — a catalog bump's entry is whichever source imports the packages whose pins moved. Run once with every matching path, printing one entry per line |
+| `routes[].match` + `.command` | for an input whose entry cannot be named in a regex — a catalog bump's entry is whichever source imports the packages whose pins moved. Run once with every matching path, printing one entry per line; an entry may name the bindings a file imports, `file#<spec>:a,b` |
 | `lanes.<name>.ignore` | added to the repo-wide `ignore` for this lane only — never subtracted. Prisma migrations are the case: they decide what integration runs against a real database and cannot reach a unit test, which mocks the client |
 | `lanes.<name>.roots` | directories to build the graph over |
 | `lanes.<name>.test` / `.exclude` | which files are this lane's tests |
@@ -448,6 +448,19 @@ readers; schema edits still reach the code naming changed fields) or `off`.
 Routes may now answer with an object, `{ entries }`, which is classified even
 when empty ("routed to nothing" is not "unclassified"), and an entry may name
 symbols — `file#a,b` — seeding only those.
+
+Any route, a command route included, may also name what a file IMPORTS:
+`file#<spec>:a,b` says that the bindings `a,b` which `file` takes from `<spec>`
+changed (FUT-4987). It is for a dependency bump: the importer's own exports did
+not move, and only the engine can tell which of them see the binding. `<spec>`
+is written as the import statement writes it, and the names are the package's,
+not a local alias. The seed is what an ordinary hop would carry: the exports
+that reach the binding, the re-exported name alone through `export { a } from`
+and `export * from`, and every importer when the binding is read while the
+module loads. A namespace, default or dynamic import, or a name the file does
+not bind from `<spec>`, seeds the whole file, as a plain line does. The route
+answers for the claim that nothing ELSE of the package changed for that file,
+its load-time effects included; when it cannot tell, it prints the plain line.
 
 ## Seeded data — `keys` routes
 

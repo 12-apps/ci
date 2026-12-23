@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { changedKeys, keyedUse, passesKeysThrough } from "./catalogs.mjs";
 import { boundOf, changedDeclarations, declarationsOf, exportedNames, reachableExports, spread, withinFile } from "./exports-dataflow.mjs";
 import { inertClass, inertDeclaration, isBuiltin, loadsCleanly, moduleExports, narrowModuleContext, topLevelUnits, typeOnlyEdit } from "./module-context.mjs";
-import { buildGraph, EXTENSIONS, listSourceFiles, loadPackages, scan } from "./modules.mjs";
+import { buildGraph, EXTENSIONS, listSourceFiles, loadPackages, parseImports, scan } from "./modules.mjs";
 import { affectedExports, exportedSymbols, importsChanged } from "./symbols.mjs";
 
 /** Everything selected, with the reason chain for each test. */
@@ -63,6 +63,55 @@ function taintOf(record, symbols) {
   const names = symbols === "*" ? record.names : record.names.filter((n) => symbols.has(n));
   const locals = (record.bindings ?? []).filter(([name]) => names.includes(name)).map(([, local]) => local);
   return names.length === 0 ? "*" : [...names, ...locals, ...names.map((n) => `${record.spec}#${n}`)];
+}
+
+/**
+ * A routed entry, read: `file`, `file#a,b` (the file's OWN exports) or
+ * `file#<spec>:a,b` (the bindings `a,b` the file imports from `<spec>`,
+ * FUT-4987). An export name never holds a colon, so the last one ends the
+ * specifier.
+ */
+export function parseEntry(entry) {
+  const hash = entry.indexOf("#");
+  if (hash === -1) return { file: entry, spec: null, names: null };
+  const rest = entry.slice(hash + 1);
+  const colon = rest.lastIndexOf(":");
+  const names = rest.slice(colon + 1).split(",").map((n) => n.trim()).filter(Boolean);
+  return { file: entry.slice(0, hash), spec: colon === -1 ? null : rest.slice(0, colon), names };
+}
+
+/**
+ * What a change to the bindings `names` that `source` imports from `spec`
+ * reaches: `{ exports, effectful }`, read as the walk reads one hop. The
+ * importer of a package has no edge in the graph (the package is external), so
+ * its own import statements are read here. Whatever cannot be followed by
+ * name is the whole file: a record with no name list (a namespace, a default
+ * or a dynamic import), a name no statement binds, no name at all.
+ */
+function boundEntry(source, spec, names, calls) {
+  const whole = { exports: "*", effectful: true };
+  if (source == null || names.length === 0) return whole;
+  const wanted = new Set(names);
+  const records = parseImports(source).filter((r) => r.spec === spec && !r.typeOnly);
+  if (records.some((r) => r.wildcard && !isStarReexport(r))) return whole;
+  const exports = new Set();
+  const missing = new Set(wanted);
+  for (const record of records) {
+    // The barrel forwards exactly the names that changed behind it, bound or not.
+    if (isStarReexport(record)) {
+      for (const n of wanted) exports.add(n);
+      missing.clear();
+      continue;
+    }
+    const taken = record.names.filter((n) => wanted.has(n));
+    if (taken.length === 0) continue;
+    taken.forEach((n) => missing.delete(n));
+    if (initializationMayObserve(source, taintOf(record, wanted), calls)) return whole;
+    const reached = narrowedExports(source, record, wanted, calls);
+    if (reached === "*") return { exports: "*", effectful: false };
+    for (const n of reached) exports.add(n);
+  }
+  return missing.size > 0 ? whole : { exports, effectful: false };
 }
 
 /**
@@ -434,14 +483,19 @@ export function selectAffected(options) {
   // Routed entries are seeded AFTER that pruning: the entry file's own bytes
   // did not move, so a symbol diff over it would find nothing and prune it
   // away — which would silently drop the change that routed here. A bare entry
-  // seeds every export (`*`); `file#a,b` seeds exactly those.
+  // seeds every export (`*`); `file#a,b` seeds exactly those;
+  // `file#<spec>:a,b` seeds the exports that can see those imported bindings.
   for (const [entry, sources] of routedFrom) {
-    const hash = entry.indexOf("#");
-    const file = hash === -1 ? entry : entry.slice(0, hash);
-    const names = hash === -1 ? null : entry.slice(hash + 1).split(",").filter(Boolean);
+    const { file, spec, names } = parseEntry(entry);
+    let seeded = !names || names.length === 0 ? "*" : names;
+    if (spec !== null) {
+      const bound = isTest(file) ? { exports: "*", effectful: false } : boundEntry(headSourceOf(file), spec, names, calls);
+      if (bound.effectful) moduleEffects.add(file);
+      seeded = bound.exports === "*" ? "*" : [...bound.exports];
+    }
     const previous = affected.get(file);
-    const next = !names || names.length === 0 || previous === "*" ? "*" : new Set([...(previous ?? []), ...names]);
-    affected.set(file, next);
+    const next = seeded === "*" || previous === "*" ? "*" : new Set([...(previous ?? []), ...seeded]);
+    if (next === "*" || next.size > 0) affected.set(file, next);
     if (globSources.has(file)) moduleEffects.add(file);
     symbolReport[file] = next === "*" ? ["*"] : [...next].sort();
     routeReport[file] = [...new Set([...(routeReport[file] ?? []), ...sources])];
@@ -457,7 +511,7 @@ export function selectAffected(options) {
       reasons: {},
       symbols: symbolReport,
       stats: { changed: relevant.length, affectedFiles: 0 },
-      why: "no exported symbol changed — every edit was a comment, an erased type, or left the same-file exports and module context unchanged",
+      why: "no exported symbol changed — every edit was a comment, an erased type, a routed binding no export can see, or left the same-file exports and module context unchanged",
     };
   }
 
