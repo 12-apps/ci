@@ -39,12 +39,26 @@ explicit_memory="${CI_RUNNER_MEMORY:-}"
 explicit_cpus="${CI_RUNNER_CPUS:-}"
 # What the caller passes wins; the previous install only fills the gaps. That
 # order is what makes `CI_RUNNER_TOKEN=<new> ./install.sh` a token rotation.
+# A credential is one gap, not six: when the caller passes one, the previous
+# one's lines are not read, or they would win over it in silence. The App's id
+# alone is no new credential: the key it had is kept.
+[[ -z "${CI_RUNNER_APP_KEY_FILE:-}" || -z "${CI_RUNNER_APP_KEY_PARAMETER:-}" ]] \
+  || die "pass CI_RUNNER_APP_KEY_FILE or CI_RUNNER_APP_KEY_PARAMETER, not both"
+replaced=""
+if [[ -n "${CI_RUNNER_APP_KEY_FILE:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
+  replaced=" CI_RUNNER_TOKEN CI_RUNNER_TOKEN_PARAMETER CI_RUNNER_APP_KEY_FILE CI_RUNNER_APP_KEY_PARAMETER "
+  # Another App has another installation; without one it is looked up.
+  [[ -z "${CI_RUNNER_APP_ID:-}" ]] || replaced+="CI_RUNNER_APP_INSTALLATION_ID "
+elif [[ -z "${CI_RUNNER_APP_ID:-}" && -n "${CI_RUNNER_TOKEN:-}${CI_RUNNER_TOKEN_PARAMETER:-}" ]]; then
+  replaced=" CI_RUNNER_TOKEN CI_RUNNER_TOKEN_PARAMETER CI_RUNNER_APP_ID CI_RUNNER_APP_KEY_FILE CI_RUNNER_APP_KEY_PARAMETER CI_RUNNER_APP_INSTALLATION_ID "
+fi
 if [[ -f "$envfile" ]]; then
   while IFS='=' read -r key value; do
+    [[ "$replaced" != *" $key "* ]] || continue
     [[ "$key" =~ ^CI_RUNNER_[A-Z_]+$ && -z "${!key:-}" ]] && export "$key=$value"
   done < "$envfile"
 fi
-if [[ -n "${CI_RUNNER_APP_KEY_FILE:-}" && "$CI_RUNNER_APP_KEY_FILE" != /etc/ci-runner/app.pem ]]; then
+if [[ -z "${CI_RUNNER_APP_KEY_PARAMETER:-}" && -n "${CI_RUNNER_APP_KEY_FILE:-}" && "$CI_RUNNER_APP_KEY_FILE" != /etc/ci-runner/app.pem ]]; then
   [[ -r "$CI_RUNNER_APP_KEY_FILE" ]] || die "CI_RUNNER_APP_KEY_FILE is not readable: $CI_RUNNER_APP_KEY_FILE"
   install -d -m 0700 /etc/ci-runner
   install -m 0600 "$CI_RUNNER_APP_KEY_FILE" /etc/ci-runner/app.pem
@@ -56,10 +70,13 @@ fi
 # launched from it reads the current token.
 # CI_RUNNER_APP_KEY_PARAMETER (with CI_RUNNER_APP_ID): the same for a GitHub
 # App's private key. It wins over a token, so the host never reads a person's.
-token_file=/etc/ci-runner/token.env
+# What is fetched lives in memory (/run): deleting a file leaves its bytes in
+# the disk's free blocks, which an image of the disk would carry.
+credential_dir=/run/ci-runner-credential
+token_file="$credential_dir/token.env"
 if [[ -n "${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
   [[ -n "${CI_RUNNER_APP_ID:-}" ]] || die "CI_RUNNER_APP_KEY_PARAMETER is set but no CI_RUNNER_APP_ID"
-  export CI_RUNNER_APP_KEY_PARAMETER CI_RUNNER_APP_KEY_FILE=/etc/ci-runner/app.pem
+  export CI_RUNNER_APP_KEY_PARAMETER CI_RUNNER_APP_KEY_FILE="$credential_dir/app.pem"
   CI_RUNNER_TOKEN="" CI_RUNNER_TOKEN_PARAMETER=""
 fi
 if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
@@ -165,8 +182,12 @@ umask 022
 # runners on the scope. The same code path the slots use proves it.
 if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
   "$prefix/fetch-credential.sh" || die "could not read ${CI_RUNNER_APP_KEY_PARAMETER:-$CI_RUNNER_TOKEN_PARAMETER} from SSM"
+  # A copy an earlier install kept on the disk: overwritten, not just deleted.
+  for old in /etc/ci-runner/token.env /etc/ci-runner/app.pem; do
+    [[ ! -f "$old" ]] || shred -u "$old"
+  done
 else
-  rm -f "$token_file"
+  rm -rf "$credential_dir" /etc/ci-runner/token.env
 fi
 set -a
 # shellcheck disable=SC1090  # the paths are ours, written above

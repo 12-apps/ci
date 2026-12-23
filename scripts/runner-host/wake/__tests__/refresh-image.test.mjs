@@ -171,7 +171,6 @@ test("a scaler on a GitHub App gets an image whose hosts register as that App, n
   const { sent, stderr } = runWithLambda(appEnv, {}, "--instance-ids i-fake2 --document-name");
   assert.match(sent[0], /^CI_RUNNER_APP_ID='123' CI_RUNNER_APP_KEY_PARAMETER='\/ci-runner\/app-key' \.\/scripts\/runner-host\/wake\/prepare-golden\.sh '2'/m);
   assert.doesNotMatch(sent[0], /CI_RUNNER_TOKEN_PARAMETER/);
-  assert.match(sent[0], /^rm -f \/etc\/ci-runner\/token\.env \/etc\/ci-runner\/app\.pem$/m);
   assert.match(stderr, /hosts register as GitHub App 123/);
 });
 

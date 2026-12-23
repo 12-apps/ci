@@ -40,12 +40,8 @@ printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgr
 # refresh updates them here, before the hold.
 if command -v snap >/dev/null; then snap refresh >/dev/null 2>&1 || true; snap refresh --hold >/dev/null; fi
 
-# One credential, the one asked for now. This host may be booted from the last
-# image, and install.sh fills what it is not given from that image's env file:
-# the other kind's lines go first, or they would come back.
-if [[ -f /etc/ci-runner/env ]]; then
-  sed -i -E '/^CI_RUNNER_(TOKEN|TOKEN_PARAMETER|APP_ID|APP_KEY_FILE|APP_KEY_PARAMETER|APP_INSTALLATION_ID)=/d' /etc/ci-runner/env
-fi
+# One credential, the one asked for now: install.sh then drops the one of the
+# image this host may be booted from.
 if [[ -n "${CI_RUNNER_APP_ID:-}" ]]; then
   export CI_RUNNER_APP_ID CI_RUNNER_APP_KEY_PARAMETER="${CI_RUNNER_APP_KEY_PARAMETER:-/ci-runner/github-app-private-key}"
   unset CI_RUNNER_TOKEN_PARAMETER
@@ -72,9 +68,9 @@ fi
 # host (launched from this image) re-runs install.sh, which enables it.
 systemctl disable --now ci-runner-image.timer >/dev/null
 
-# The image carries no token, no private key and no identity of this host.
+# The image carries no token, no private key (both live in /run, in memory) and
+# no identity of this host.
 sed -i 's/^CI_RUNNER_TOKEN=.*/CI_RUNNER_TOKEN=/' /etc/ci-runner/env
-rm -f /etc/ci-runner/token.env /etc/ci-runner/app.pem
 cloud-init clean --logs --seed >/dev/null 2>&1 || true
 truncate -s 0 /etc/machine-id
 # deploy.sh has no defaults for the fleet it deploys: the hint names them all.

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Write this host's GitHub credential from SSM, 0600, at every boot.
+# Write this host's GitHub credential from SSM, 0600, at every boot, to memory:
+# /run/ci-runner-credential, which no image of the disk can carry.
 #
 #   CI_RUNNER_APP_KEY_PARAMETER  the GitHub App's private key, written to
-#                                CI_RUNNER_APP_KEY_FILE (/etc/ci-runner/app.pem).
+#                                CI_RUNNER_APP_KEY_FILE (app.pem there).
 #                                It wins: the personal token is then not read.
 #   CI_RUNNER_TOKEN_PARAMETER    a personal token, written to
-#                                /etc/ci-runner/token.env for the slot units.
+#                                token.env there, for the slot units.
 #
 # A no-op when neither is configured (the credential is then on the disk).
 # Needs the instance role to allow ssm:GetParameter on that one parameter.
 set -euo pipefail
-dir="${CI_RUNNER_CONFIG_DIR:-/etc/ci-runner}" # a test seam
+dir="${CI_RUNNER_CREDENTIAL_DIR:-/run/ci-runner-credential}" # a test seam
 umask 077
+mkdir -p "$dir"
 
 read_parameter() {
   aws ssm get-parameter --region "${CI_RUNNER_REGION:?}" --with-decryption \

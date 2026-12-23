@@ -26,7 +26,7 @@ if [[ -r "$envfile" && -x "$prefix/supervisor.sh" ]]; then
   set -a
   # shellcheck disable=SC1090  # the path is ours
   . "$envfile"
-  [[ -r /etc/ci-runner/token.env ]] && . /etc/ci-runner/token.env
+  [[ -r /run/ci-runner-credential/token.env ]] && . /run/ci-runner-credential/token.env
   set +a
   if [[ -n "${CI_RUNNER_APP_ID:-}${CI_RUNNER_TOKEN:-}" ]]; then
     CI_RUNNER_DEREGISTER_ONLY=1 "$prefix/supervisor.sh" 0 \
@@ -44,7 +44,7 @@ rm -f /etc/systemd/system/ci-runner@.service /etc/systemd/system/ci-runner-image
       /etc/sysctl.d/90-ci-runner.conf /usr/local/bin/ci-runner-status
 systemctl daemon-reload
 systemctl restart systemd-journald 2>/dev/null || true
-rm -rf "$prefix" /var/lib/ci-runner /run/ci-runner /run/ci-runner-logs
+rm -rf "$prefix" /var/lib/ci-runner /run/ci-runner /run/ci-runner-logs /run/ci-runner-credential
 # The credential last: shred what can be shredded.
 [[ -d /etc/ci-runner ]] && find /etc/ci-runner -type f -exec shred -u {} + 2>/dev/null
 rm -rf /etc/ci-runner

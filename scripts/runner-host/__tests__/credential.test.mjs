@@ -20,6 +20,7 @@ const read = (p) => readFileSync(path.join(kit, p), "utf8");
 const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
 const APP_KEY = "/ci-runner/github-app-private-key";
 const PAT = "/ci-runner/github-app-key";
+const MEMORY = "/run/ci-runner-credential";
 
 function fetchCredential(env, value, { awsStatus = 0, before = {} } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "credential-"));
@@ -32,7 +33,7 @@ exit ${awsStatus}
 `, { mode: 0o755 });
   const res = spawnSync("bash", [path.join(kit, "fetch-credential.sh")], {
     encoding: "utf8",
-    env: { PATH: `${dir}:${process.env.PATH}`, CI_RUNNER_CONFIG_DIR: dir, CI_RUNNER_REGION: "us-east-1", ...env },
+    env: { PATH: `${dir}:${process.env.PATH}`, CI_RUNNER_CREDENTIAL_DIR: dir, CI_RUNNER_REGION: "us-east-1", ...env },
   });
   const file = (name) => (existsSync(path.join(dir, name)) ? readFileSync(path.join(dir, name), "utf8") : null);
   return { ...res, dir, file, calls: (file("calls") ?? "").trim().split("\n").filter(Boolean) };
@@ -89,28 +90,29 @@ function configure(env, previous) {
   // The metadata service: a file on PATH, since install.sh calls it through xargs.
   writeFileSync(path.join(dir, "curl"), "#!/usr/bin/env bash\necho us-east-1\n", { mode: 0o755 });
   const src = read("install.sh");
-  const section = src.slice(src.indexOf("# ── configuration"), src.indexOf("cpus=$(nproc)"));
+  const section = src.slice(src.indexOf("# ── configuration"), src.indexOf("cpus=$(nproc)"))
+    .replaceAll("install -d -m 0700 /etc/ci-runner", ":").replaceAll("/etc/ci-runner/", `${dir}/`);
   assert.ok(section.length > 500, "the configuration section was found");
   const script = `set -euo pipefail
 die() { echo "install: $*" >&2; exit 1; }
 envfile="${dir}/env"
 ${section}
-for v in APP_ID APP_KEY_FILE APP_KEY_PARAMETER TOKEN TOKEN_PARAMETER REGION; do n="CI_RUNNER_$v"; echo "$v=\${!n:-}"; done
+for v in APP_ID APP_KEY_FILE APP_KEY_PARAMETER APP_INSTALLATION_ID TOKEN TOKEN_PARAMETER REGION; do n="CI_RUNNER_$v"; echo "$v=\${!n:-}"; done
 bash -c 'echo "CHILD=\${CI_RUNNER_APP_KEY_PARAMETER:-}|\${CI_RUNNER_APP_KEY_FILE:-}|\${CI_RUNNER_REGION:-}"'`;
   const res = spawnSync("bash", ["-c", script], {
     encoding: "utf8",
     env: { PATH: `${dir}:${process.env.PATH}`, CI_RUNNER_SCOPE: "repos/o/r", CI_RUNNER_LABELS: "l", ...env },
   });
-  return { ...res, out: Object.fromEntries(res.stdout.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)])) };
+  return { ...res, dir, out: Object.fromEntries(res.stdout.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)])) };
 }
 
 test("install.sh takes the App by its key's parameter, with no key on the disk yet and no token", () => {
   const r = configure({ CI_RUNNER_APP_ID: "123", CI_RUNNER_APP_KEY_PARAMETER: APP_KEY }, `CI_RUNNER_TOKEN_PARAMETER=${PAT}\n`);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.out, {
-    APP_ID: "123", APP_KEY_FILE: "/etc/ci-runner/app.pem", APP_KEY_PARAMETER: APP_KEY,
+    APP_ID: "123", APP_KEY_FILE: `${MEMORY}/app.pem`, APP_KEY_PARAMETER: APP_KEY, APP_INSTALLATION_ID: "",
     TOKEN: "", TOKEN_PARAMETER: "", REGION: "us-east-1",
-    CHILD: `${APP_KEY}|/etc/ci-runner/app.pem|us-east-1`,
+    CHILD: `${APP_KEY}|${MEMORY}/app.pem|us-east-1`,
   });
 });
 
@@ -130,39 +132,119 @@ test("install.sh keeps the parameter in the env file and fetches the key before 
   assert.ok(fetch !== -1 && fetch < src.indexOf("CI_RUNNER_CHECK_ONLY=1"));
 });
 
-// prepare-golden.sh likewise: the block that picks the credential, up to the
-// install, with the install replaced by a dump of what it would receive.
-function golden(env, previous) {
-  const dir = mkdtempSync(path.join(tmpdir(), "golden-"));
-  writeFileSync(path.join(dir, "env"), previous);
+// A re-run: what the caller passes replaces the previous credential whole.
+const appHost = `CI_RUNNER_TOKEN=\nCI_RUNNER_APP_ID=123\nCI_RUNNER_APP_KEY_FILE=${MEMORY}/app.pem\nCI_RUNNER_APP_KEY_PARAMETER=${APP_KEY}\nCI_RUNNER_APP_INSTALLATION_ID=9\nCI_RUNNER_REGION=us-east-1\n`;
+const newKey = () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "new-key-")), "new.pem");
+  writeFileSync(file, pem);
+  return file;
+};
+
+test("a re-run that passes no credential keeps the one the host has", () => {
+  const r = configure({}, appHost);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.APP_ID, "123");
+  assert.equal(r.out.APP_KEY_PARAMETER, APP_KEY);
+  assert.equal(r.out.APP_KEY_FILE, `${MEMORY}/app.pem`);
+  assert.equal(r.out.APP_INSTALLATION_ID, "9");
+});
+
+test("a key file passed to a host installed by parameter is the key it uses: the parameter goes", () => {
+  const r = configure({ CI_RUNNER_APP_KEY_FILE: newKey() }, appHost);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.APP_ID, "123", "the App stays");
+  assert.equal(r.out.APP_INSTALLATION_ID, "9");
+  assert.equal(r.out.APP_KEY_PARAMETER, "");
+  assert.equal(r.out.APP_KEY_FILE, path.join(r.dir, "app.pem"));
+  assert.equal(readFileSync(path.join(r.dir, "app.pem"), "utf8"), pem);
+});
+
+test("a token, or its parameter, passed to an App host replaces the App", () => {
+  for (const [env, want] of [[{ CI_RUNNER_TOKEN: "t" }, { TOKEN: "t", TOKEN_PARAMETER: "" }], [{ CI_RUNNER_TOKEN_PARAMETER: PAT }, { TOKEN: "", TOKEN_PARAMETER: PAT }]]) {
+    const r = configure(env, appHost);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.out, { APP_ID: "", APP_KEY_FILE: "", APP_KEY_PARAMETER: "", APP_INSTALLATION_ID: "", REGION: "us-east-1", CHILD: "||us-east-1", ...want });
+  }
+});
+
+test("a new token passed to a host installed by the token's parameter is the one it uses", () => {
+  const r = configure({ CI_RUNNER_TOKEN: "new" }, `CI_RUNNER_TOKEN_PARAMETER=${PAT}\n`);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.out.TOKEN, "new");
+  assert.equal(r.out.TOKEN_PARAMETER, "");
+});
+
+test("a key file and a key parameter together are refused, in one line", () => {
+  const r = configure({ CI_RUNNER_APP_ID: "123", CI_RUNNER_APP_KEY_FILE: newKey(), CI_RUNNER_APP_KEY_PARAMETER: APP_KEY });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /^install: pass CI_RUNNER_APP_KEY_FILE or CI_RUNNER_APP_KEY_PARAMETER, not both\n$/);
+});
+
+// The install's fetch step, run alone: whether it fetches, and what it leaves
+// on the disk, for each kind of credential.
+function fetchStep(vars) {
+  const dir = mkdtempSync(path.join(tmpdir(), "install-fetch-"));
+  for (const old of ["token.env", "app.pem"]) writeFileSync(path.join(dir, old), "old\n");
+  writeFileSync(path.join(dir, "fetch-credential.sh"), `#!/usr/bin/env bash\ntouch "${dir}/fetched"\n`, { mode: 0o755 });
+  const src = read("install.sh");
+  const start = src.indexOf("# Fail here, not in a restart loop");
+  const end = src.indexOf("set -a\n", start);
+  assert.ok(start !== -1 && end > start, "the fetch step was found");
+  const step = src.slice(start, end).replaceAll("/etc/ci-runner/", `${dir}/`);
+  const res = spawnSync("bash", ["-c", `set -euo pipefail\ndie() { exit 1; }\nprefix="${dir}"\ncredential_dir="${dir}/memory"\n${step}`], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+  assert.equal(res.status, 0, res.stderr);
+  const has = (name) => existsSync(path.join(dir, name));
+  return { fetched: has("fetched"), token: has("token.env"), key: has("app.pem") };
+}
+
+test("the install fetches for either parameter, and leaves no copy of a fetched credential on the disk", () => {
+  assert.deepEqual(fetchStep({ CI_RUNNER_APP_KEY_PARAMETER: APP_KEY }), { fetched: true, token: false, key: false });
+  assert.deepEqual(fetchStep({ CI_RUNNER_TOKEN_PARAMETER: PAT }), { fetched: true, token: false, key: false });
+  assert.deepEqual(fetchStep({}), { fetched: false, token: false, key: true }, "a key installed from a file stays");
+});
+
+test("what is fetched is written in memory only, and the slots read it there", () => {
+  assert.match(read("fetch-credential.sh"), /^dir="\$\{CI_RUNNER_CREDENTIAL_DIR:-\/run\/ci-runner-credential\}"/m);
+  const src = read("install.sh");
+  assert.match(src, /^credential_dir=\/run\/ci-runner-credential$/m);
+  assert.match(src, /^token_file="\$credential_dir\/token\.env"$/m);
+  assert.equal(src.split("EnvironmentFile=-${token_file}").length - 1, 2, "the slots and the idle check");
+  assert.match(read("uninstall.sh"), /\. \/run\/ci-runner-credential\/token\.env$/m);
+});
+
+// prepare-golden.sh picks the credential; install.sh then runs on what it gets
+// and on the env file of the image the golden host was booted from.
+function golden(vars, previous) {
   const src = read("wake/prepare-golden.sh");
-  const start = src.indexOf("if [[ -f /etc/ci-runner/env ]]; then");
+  const start = src.indexOf('if [[ -n "${CI_RUNNER_APP_ID:-}" ]]; then');
   const end = src.indexOf('  "$here/../install.sh" "$slots"');
   assert.ok(start !== -1 && end > start, "the credential block was found");
-  const block = src.slice(start, end).replaceAll("/etc/ci-runner/env", `${dir}/env`);
-  const res = spawnSync("bash", ["-c", `set -euo pipefail\n${block}  env`], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  const names = 'bash -c \'for n in "${!CI_RUNNER_@}"; do echo "$n=${!n}"; done\'';
+  const res = spawnSync("bash", ["-c", `set -euo pipefail\n${src.slice(start, end)}  ${names}`], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
   assert.equal(res.status, 0, res.stderr);
-  const given = Object.fromEntries(res.stdout.split("\n").filter((l) => /^CI_RUNNER_/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
-  return { given, left: readFileSync(path.join(dir, "env"), "utf8") };
+  const given = Object.fromEntries(res.stdout.trim().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const r = configure(given, previous);
+  assert.equal(r.status, 0, r.stderr);
+  return r.out;
 }
-const APP_ENV = `CI_RUNNER_TOKEN=\nCI_RUNNER_APP_ID=123\nCI_RUNNER_APP_KEY_FILE=/etc/ci-runner/app.pem\nCI_RUNNER_APP_KEY_PARAMETER=${APP_KEY}\nCI_RUNNER_APP_INSTALLATION_ID=\nCI_RUNNER_SCOPE=repos/o/r\n`;
 
-test("an App image built from a token image passes the App and drops the token's parameter", () => {
-  const { given, left } = golden({ CI_RUNNER_APP_ID: "123", CI_RUNNER_TOKEN_PARAMETER: PAT }, `CI_RUNNER_TOKEN_PARAMETER=${PAT}\nCI_RUNNER_SCOPE=repos/o/r\n`);
-  assert.equal(given.CI_RUNNER_APP_ID, "123");
-  assert.equal(given.CI_RUNNER_APP_KEY_PARAMETER, APP_KEY, "the default parameter");
-  assert.equal(given.CI_RUNNER_TOKEN_PARAMETER, undefined);
-  assert.equal(left, "CI_RUNNER_SCOPE=repos/o/r\n", "everything but the credential stays");
+test("an App image built from a token image has the App and drops the token's parameter", () => {
+  const out = golden({ CI_RUNNER_APP_ID: "123", CI_RUNNER_TOKEN_PARAMETER: PAT }, `CI_RUNNER_TOKEN_PARAMETER=${PAT}\n`);
+  assert.equal(out.APP_ID, "123");
+  assert.equal(out.APP_KEY_PARAMETER, APP_KEY, "the default parameter");
+  assert.equal(out.TOKEN_PARAMETER, "");
+});
+
+test("an image for another App does not keep the previous App's installation", () => {
+  const out = golden({ CI_RUNNER_APP_ID: "456" }, appHost);
+  assert.equal(out.APP_ID, "456");
+  assert.equal(out.APP_INSTALLATION_ID, "");
 });
 
 test("a token image built from an App image goes back to the token: that is the rollback", () => {
-  const { given, left } = golden({}, APP_ENV);
-  assert.equal(given.CI_RUNNER_TOKEN_PARAMETER, PAT);
-  assert.equal(given.CI_RUNNER_APP_ID, undefined);
-  assert.equal(given.CI_RUNNER_APP_KEY_PARAMETER, undefined);
-  assert.equal(left, "CI_RUNNER_SCOPE=repos/o/r\n");
-});
-
-test("the image carries neither the token nor the key", () => {
-  assert.match(read("wake/prepare-golden.sh"), /^rm -f \/etc\/ci-runner\/token\.env \/etc\/ci-runner\/app\.pem$/m);
+  const out = golden({}, appHost);
+  assert.equal(out.TOKEN_PARAMETER, PAT);
+  assert.equal(out.APP_ID, "");
+  assert.equal(out.APP_KEY_PARAMETER, "");
+  assert.equal(out.APP_KEY_FILE, "");
 });

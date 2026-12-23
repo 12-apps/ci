@@ -356,7 +356,6 @@ ${credential} ./scripts/runner-host/wake/prepare-golden.sh '${SLOTS_PER_HOST:-2}
 grep -E 'ready to image' /root/golden.log
 systemctl stop ci-runner-idle.timer ci-runner-idle.service 2>/dev/null || true
 for s in 1 2 3; do systemctl stop "ci-runner@\$s" 2>/dev/null || true; done
-rm -f /etc/ci-runner/token.env /etc/ci-runner/app.pem
 EOF
 ssm "$golden" "$work/golden.sh" 3600
 name="ci-runner-${label}-$(date -u +%Y%m%d-%H%M)"
