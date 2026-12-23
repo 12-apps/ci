@@ -535,7 +535,8 @@ on:
           A pull request label that lets the unit and integration plans list a
           lane's whole inventory, which is otherwise refused on a pull request
           (the `whole-suite-label` input of `affected-plan`, future-pay
-          FUT-6250). Empty (default) refuses every whole plan, as before.
+          FUT-6250). Empty (default) refuses every whole plan, as before. The
+          label also turns a lane's distance cut off, on a plan of any size.
         type: string
         required: false
         default: ''
@@ -1002,6 +1003,9 @@ jobs:
           LANE_VARS: ${{ toJSON(vars) }}
           LANE_PRE: ${{ inputs.pre-test-command }}
           LANE_CMD: ${{ inputs.unit-test-command }}
+          # A labelled pull request's plan is never cut by distance, so a cut
+          # run's green must not answer for it. Absent, the key is unchanged.
+          WHOLE_SUITE_ID: ${{ inputs.affected-plan-whole-suite-label != '' && contains(github.event.pull_request.labels.*.name, inputs.affected-plan-whole-suite-label) && inputs.affected-plan-whole-suite-label || '' }}
         run: |
           set -o pipefail
           # NOT `set -e`: every failure here must fall through to an empty
@@ -1034,6 +1038,7 @@ jobs:
           lane="$(printf '%s\0' ci-lane-v2 \
             "$EXECUTION_ID" "$LANE_VARS" "$LANE_NODE" "$LANE_PRE" "$LANE_CMD" "$FP_CMD" \
             "$BASE_SHA" "$MERGE_BASE" "$STACK_BASE_SHA" "$PLAN_CMD" "$PLAN_CONFIG" "$config_hash" \
+            ${WHOLE_SUITE_ID:+"whole-suite-v1" "$WHOLE_SUITE_ID"} \
             | sha256sum | cut -c1-16)"
           echo "value=${lane}-${fp}" >> "$GITHUB_OUTPUT"
           echo "unit lane verdict key: ${lane}-${fp}"
@@ -2286,6 +2291,9 @@ jobs:
           LANE_VARS: ${{ toJSON(vars) }}
           LANE_PRE: ${{ inputs.pre-integration-command }}
           LANE_CMD: ${{ inputs.integration-command }}
+          # A labelled pull request's plan is never cut by distance, so a cut
+          # run's green must not answer for it. Absent, the key is unchanged.
+          WHOLE_SUITE_ID: ${{ inputs.affected-plan-whole-suite-label != '' && contains(github.event.pull_request.labels.*.name, inputs.affected-plan-whole-suite-label) && inputs.affected-plan-whole-suite-label || '' }}
           # The real-PostgreSQL job is part of what a lane verdict proves; its
           # configuration joins the key only when it is on, so a caller that
           # never set it keeps every recorded verdict.
@@ -2323,6 +2331,7 @@ jobs:
             "$EXECUTION_ID" "$LANE_VARS" "$LANE_NODE" "$LANE_PRE" "$LANE_CMD" "$FP_CMD" \
             "$BASE_SHA" "$MERGE_BASE" "$STACK_BASE_SHA" "$PLAN_CMD" "$PLAN_CONFIG" "$config_hash" \
             ${POSTGRES_ID:+"real-postgres-v1" "$POSTGRES_ID"} \
+            ${WHOLE_SUITE_ID:+"whole-suite-v1" "$WHOLE_SUITE_ID"} \
             | sha256sum | cut -c1-16)"
           echo "value=${lane}-${fp}" >> "$GITHUB_OUTPUT"
           echo "integration lane verdict key: ${lane}-${fp}"

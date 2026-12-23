@@ -1139,6 +1139,11 @@ Have the plan job publish the artifact and the lane run `.tests` from it. A plan
 that reports only a shard count while the lane re-derives its own selection is
 two implementations of one decision, and they drift.
 
+A lane may also drop the selected tests far from the change, by import steps:
+`lanes.<lane>.distance`
+([README](./.github/actions/affected-plan/README.md#distance-cut-distance)).
+Those tests then run only in the full run.
+
 Config reference, the plan document's shape, and the full rationale:
 [`.github/actions/affected-plan/README.md`](.github/actions/affected-plan/README.md).
 

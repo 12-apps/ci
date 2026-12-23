@@ -213,3 +213,16 @@ test("a long decision list reaches a piped stdout whole", () => {
   assert.equal(out.status, 0, out.stderr);
   assert.equal(out.stdout.split("\n").filter((l) => l.includes("would skip:")).length, n);
 });
+
+test("CLI enforce: the rewritten plan keeps its distance cut", () => {
+  const dir = join(TMP, "cli-distance");
+  mkdirSync(dir, { recursive: true });
+  const distance = { maxSteps: 3, applied: true, why: "far", dropped: { "src/z.test.ts": 4 } };
+  writeFileSync(join(dir, "plan.json"), JSON.stringify({ ...PLAN, counts: { ...PLAN.counts, dropped: 1 }, distance }));
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest({ "src/a.test.ts": { hash: H(1), sha: SHA, run: "1" } })));
+  cli(dir, ["--lane", "unit", "--plan", "plan.json", "--manifest", "manifest.json", "--policy", "enforce"]);
+  const plan = JSON.parse(readFileSync(join(dir, "plan.json"), "utf8"));
+  assert.equal(plan.counts.skipped, 1, "the filter did rewrite it");
+  assert.equal(plan.counts.dropped, 1);
+  assert.deepEqual(plan.distance, distance);
+});

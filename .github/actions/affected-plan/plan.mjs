@@ -23,6 +23,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import { dirname, join, resolve } from "node:path";
 
 import { databaseInputRoutes, databaseRoutes } from "./lib/database.mjs";
+import { cutByDistance, distanceLine, distanceSetting, uncut } from "./lib/distance.mjs";
 import { explainByChange, explainByTest } from "./lib/explain.mjs";
 import { gherkinFeatures } from "./lib/gherkin.mjs";
 import { globalInputs, INPUTS_VERSION, testInputs, treeIndex } from "./lib/inputs.mjs";
@@ -66,6 +67,9 @@ const inputsRef = arg("inputs-ref", "") || "";
 const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 const git = (args) => execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER }).trim();
 
+// Declared before the first emit(), which reads it.
+let distance = null;
+
 let config;
 try {
   config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -81,6 +85,13 @@ if (!laneConfig) {
   console.error(`[affected-plan] no lane "${lane}" in ${configPath} — running the FULL suite (refused on a pull request).`);
   emit({ mode: "full", tests: [], why: `lane "${lane}" is not configured`, stats: {}, symbols: {}, reasons: {} });
   process.exit(0);
+}
+
+try {
+  distance = distanceSetting(laneConfig);
+} catch (error) {
+  console.error(`::error title=affected-plan refused an invalid setting::${lane}: ${error.message}`);
+  process.exit(1);
 }
 
 /** Expand `apps/*` style workspace globs to the directories that exist. */
@@ -615,6 +626,27 @@ if (globalChanges.size > 0 && result.mode === "narrowed") {
   }));
 }
 
+// The cut comes before the input hashes, which only the kept tests need, and
+// hands emit() the size of the whole selection, which the refusal judges.
+if (distance && result.mode === "narrowed") {
+  const cut = cutByDistance({
+    setting: distance,
+    tests: result.tests,
+    steps: result.steps,
+    paths: [...changed, ...deleted],
+    label: wholeSuiteApproval(),
+  });
+  result.selectedBeforeCut = result.tests.length;
+  result.distance = cut.distance;
+  result.tests = cut.tests;
+  result.reasons = Object.fromEntries(cut.tests.map((test) => [test, result.reasons[test]]));
+  if (cut.tests.length === 0) {
+    result.mode = "none";
+    result.whyBeforeCut = result.why;
+    result.why = cut.distance.why;
+  }
+}
+
 // Gherkin: the features the reached step DEFINITIONS are spoken in
 // (lib/gherkin.mjs). The step files stay in `tests` for a caller that reads
 // only that list; a caller selecting features reads this instead.
@@ -693,12 +725,16 @@ function emit(plan) {
   // A narrowed plan that lists the lane's whole inventory (more than one test)
   // is the same whole suite under another name, and is refused the same way.
   const tests = plan.tests ?? [];
-  const whole = plan.mode === "full" || (plan.mode === "narrowed" && plan.inventory > 1 && tests.length >= plan.inventory);
+  // Judged on the selection BEFORE the distance cut: a cut must not turn a
+  // refused plan into an accepted one.
+  const selected = plan.selectedBeforeCut ?? tests.length;
+  const narrowed = plan.mode === "narrowed" || plan.selectedBeforeCut > 0;
+  const whole = plan.mode === "full" || (narrowed && plan.inventory > 1 && selected >= plan.inventory);
   const approvedBy = whole ? wholeSuiteApproval() : null;
   if (approvedBy) {
     console.error(`::warning title=affected-plan runs a whole-suite plan::${lane}: the pull request carries \`${approvedBy}\`, so its whole plan runs (lib/whole-suite-label.mjs).`);
   } else if (whole && process.env.GITHUB_EVENT_NAME === "pull_request") {
-    const why = plan.mode === "full" ? plan.why : `every one of the ${plan.inventory} test file(s) selected (${plan.why})`;
+    const why = plan.mode === "full" ? plan.why : `every one of the ${plan.inventory} test file(s) selected (${plan.whyBeforeCut ?? plan.why})`;
     console.error(`::error title=affected-plan refused a whole-suite plan::${lane}: ${why} — map the path instead; the whole suite runs only on the default branch.`);
     process.exit(1);
   }
@@ -715,6 +751,7 @@ function emit(plan) {
       : tests.length === 0
         ? 0
         : Math.max(1, Math.min(maxShards, Math.ceil(tests.length / perShard)));
+  const cut = distance && (plan.distance ?? uncut(distance, `the plan is \`${plan.mode}\`; only a narrowed plan is cut`));
   const document = {
     lane: plan.lane ?? lane,
     base: plan.base ?? null,
@@ -724,7 +761,8 @@ function emit(plan) {
     ...(plan.enumerated ? { enumerated: true } : {}),
     why: plan.why,
     generatedFrom: "12-apps/ci .github/actions/affected-plan",
-    counts: { ...(plan.stats ?? {}), selected: tests.length, shardTotal },
+    counts: { ...(plan.stats ?? {}), selected: tests.length, shardTotal, ...(cut ? { dropped: Object.keys(cut.dropped).length } : {}) },
+    ...(cut ? { distance: cut } : {}),
     changed: plan.changed ?? [],
     // Present only on the failing mode, and complete: the log message truncates
     // at six, the artifact does not.
@@ -769,6 +807,7 @@ function emit(plan) {
   }
   console.error(`[affected-plan] ${plan.lane ?? lane}: ${plan.mode} — ${plan.why}`);
   console.error(`[affected-plan] ${tests.length} test file(s), ${shards.length} shard(s) → ${outPath}`);
+  if (cut) console.error(`[affected-plan] ${plan.lane ?? lane}: ${distanceLine(cut, tests.length)}`);
   if (plan.gherkin) {
     console.error(`[gherkin] ${plan.gherkin.features.length} feature(s) speak a reached step definition`);
     for (const [file, s] of Object.entries(plan.gherkin.steps))
