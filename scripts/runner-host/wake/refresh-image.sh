@@ -46,8 +46,16 @@
 # size). ROOT_GB is refused with `fleet`: a volume cannot be smaller than the
 # snapshot it is made from.
 #
-# Neither host registers a runner. The smoke host's user data blanks the token
-# parameter before any slot starts. The golden host needs the real parameter in
+# BUILD_ONLY=1 stops after step 2: the image is made and checked, its id is
+# printed, and no template, scaler or setting is touched. For a change that
+# must be proven on one pool before the others get it (FUT-8091).
+#
+# When the scaler reads GitHub as an App (its GITHUB_APP_ID), the image's hosts
+# register as that App too, and the hosts' instance role must be allowed
+# ssm:GetParameter on the App's key (README, "The hosts' credential").
+#
+# Neither host registers a runner. The smoke host's user data blanks the
+# credential before any slot starts. The golden host needs the real one in
 # its env file (the image carries it), so its slots and idle timer are held by
 # a runtime drop-in under /run, which the image does not capture.
 #
@@ -67,6 +75,8 @@ types=(m7a.2xlarge m6a.2xlarge m7i.2xlarge m6i.2xlarge)
 golden_base="${GOLDEN_BASE:-fleet}"
 root_gb="${ROOT_GB:-}"
 ci_source="${CI_SOURCE:-https://github.com/12-apps/ci.git}"
+build_only="${BUILD_ONLY:-0}"
+[[ "$build_only" == 0 || "$build_only" == 1 ]] || { echo "refresh: BUILD_ONLY must be 0 or 1, not ${build_only}" >&2; exit 1; }
 case "$golden_base" in
   fleet) [[ -z "$root_gb" ]] || { echo "refresh: ROOT_GB needs GOLDEN_BASE=ubuntu; a volume cannot shrink below its snapshot" >&2; exit 1; } ;;
   ubuntu) [[ "$root_gb" =~ ^[1-9][0-9]*$ ]] || { echo "refresh: GOLDEN_BASE=ubuntu needs ROOT_GB, the root volume in GiB" >&2; exit 1; } ;;
@@ -101,6 +111,7 @@ cat > "$work/user-data.yaml" <<'UD'
 #cloud-config
 bootcmd:
   - [sh, -c, "[ ! -f /etc/ci-runner/env ] || sed -i 's|^CI_RUNNER_TOKEN_PARAMETER=.*|CI_RUNNER_TOKEN_PARAMETER=|' /etc/ci-runner/env"]
+  - [sh, -c, "[ ! -f /etc/ci-runner/env ] || sed -i -e 's|^CI_RUNNER_APP_ID=.*|CI_RUNNER_APP_ID=|' -e 's|^CI_RUNNER_APP_KEY_PARAMETER=.*|CI_RUNNER_APP_KEY_PARAMETER=|' /etc/ci-runner/env"]
 UD
 
 # launch <ami> <name> [gb] → sets $launched, on-demand, the fleet's disk
@@ -314,6 +325,15 @@ if [[ -n "${PNPM_STORE_LOCKFILE:-}" ]]; then
 base64 -d /root/pnpm-packages.b64 | gunzip > /root/pnpm-packages.txt
 export PNPM_STORE_PACKAGES=/root/pnpm-packages.txt"
 fi
+# What the image's hosts register with: the App the scaler reads GitHub as,
+# else the personal token (prepare-golden.sh).
+if [[ -n "${APP_ID:-}" ]]; then
+  credential="CI_RUNNER_APP_ID='${APP_ID}' CI_RUNNER_APP_KEY_PARAMETER='${APP_KEY_PARAMETER:-/ci-runner/github-app-private-key}'"
+  log "the image's hosts register as GitHub App ${APP_ID}"
+else
+  credential="CI_RUNNER_TOKEN_PARAMETER='${TOKEN_PARAMETER:-/ci-runner/github-app-key}'"
+  log "the image's hosts register with the personal token in ${TOKEN_PARAMETER:-/ci-runner/github-app-key}"
+fi
 cat > "$work/golden.sh" <<EOF
 set -e
 # install.sh starts the slots with the real token parameter and restarts the
@@ -332,11 +352,10 @@ git fetch -q origin "${ref}"
 git checkout -q --detach FETCH_HEAD
 git log --oneline -1
 ${store_cmd}
-CI_RUNNER_TOKEN_PARAMETER='${TOKEN_PARAMETER:-/ci-runner/github-app-key}' ./scripts/runner-host/wake/prepare-golden.sh '${SLOTS_PER_HOST:-2}' > /root/golden.log 2>&1 || { tail -40 /root/golden.log; exit 1; }
+${credential} ./scripts/runner-host/wake/prepare-golden.sh '${SLOTS_PER_HOST:-2}' > /root/golden.log 2>&1 || { tail -40 /root/golden.log; exit 1; }
 grep -E 'ready to image' /root/golden.log
 systemctl stop ci-runner-idle.timer ci-runner-idle.service 2>/dev/null || true
 for s in 1 2 3; do systemctl stop "ci-runner@\$s" 2>/dev/null || true; done
-rm -f /etc/ci-runner/token.env
 EOF
 ssm "$golden" "$work/golden.sh" 3600
 name="ci-runner-${label}-$(date -u +%Y%m%d-%H%M)"
@@ -364,6 +383,11 @@ docker run --rm --entrypoint bash ci-runner:latest -c '
 echo SMOKE-OK
 EOF
 ssm "$fresh" "$work/smoke.sh" 900 || { log "the fresh host failed its checks — nothing deployed; ${ami} stays for inspection"; exit 1; }
+
+if [[ "$build_only" == 1 ]]; then
+  log "BUILD_ONLY: ${ami} (${name}) passed its checks in ${region}; no template and no scaler was touched"
+  exit 0
+fi
 
 # ── 3. deploy with the live settings ────────────────────────────────────────
 log "deploying ${ami} with the live settings: regions ${REGIONS}, budget ${DAILY_BUDGET}, idle ${IDLE_MINUTES:-default}, pnpm store ${PNPM_STORE}, spot ${SPOT_STRATEGY:-default}${TYPE_PRIORITY:+ (first: ${TYPE_PRIORITY})}, settle ${SETTLE_SECONDS:-default}"

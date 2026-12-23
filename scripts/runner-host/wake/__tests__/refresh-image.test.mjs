@@ -164,6 +164,43 @@ test("the golden host holds its slots and idle timer, and images the live token 
   assert.match(golden, /CI_RUNNER_TOKEN_PARAMETER='\/ci-runner\/live-key' \.\/scripts\/runner-host\/wake\/prepare-golden\.sh '2'/);
 });
 
+// FUT-8091: the hosts register as the App the scaler reads GitHub as.
+const appEnv = { ...lambdaEnv, GITHUB_APP_ID: "123", GITHUB_APP_KEY_PARAMETER: "/ci-runner/app-key" };
+
+test("a scaler on a GitHub App gets an image whose hosts register as that App, not with the token", () => {
+  const { sent, stderr } = runWithLambda(appEnv, {}, "--instance-ids i-fake2 --document-name");
+  assert.match(sent[0], /^CI_RUNNER_APP_ID='123' CI_RUNNER_APP_KEY_PARAMETER='\/ci-runner\/app-key' \.\/scripts\/runner-host\/wake\/prepare-golden\.sh '2'/m);
+  assert.doesNotMatch(sent[0], /CI_RUNNER_TOKEN_PARAMETER/);
+  assert.match(stderr, /hosts register as GitHub App 123/);
+});
+
+test("the smoke host's user data blanks the App too, so it registers no runner", () => {
+  const source = readFileSync(script, "utf8");
+  const line = /^ {2}- \[sh, -c, "(.*CI_RUNNER_APP_ID.*)"\]$/m.exec(source)[1];
+  const dir = mkdtempSync(path.join(tmpdir(), "refresh-ud-"));
+  const file = path.join(dir, "env");
+  writeFileSync(file, "CI_RUNNER_APP_ID=123\nCI_RUNNER_APP_KEY_PARAMETER=/k\nCI_RUNNER_SCOPE=repos/o/r\n");
+  const res = spawnSync("sh", ["-c", line.replaceAll("/etc/ci-runner/env", file)], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(readFileSync(file, "utf8"), "CI_RUNNER_APP_ID=\nCI_RUNNER_APP_KEY_PARAMETER=\nCI_RUNNER_SCOPE=repos/o/r\n");
+});
+
+test("BUILD_ONLY=1 makes and checks the image and changes nothing the fleet runs on", () => {
+  const { status, stderr, log, terminated } = runWithLambda(appEnv, { BUILD_ONLY: "1", LIGHT_FUNCTION_NAME: undefined });
+  assert.equal(status, 0, stderr);
+  assert.match(stderr, /BUILD_ONLY: ami-new \(ci-runner-future-pay-ci-\d{8}-\d{4}\) passed its checks/);
+  assert.equal(log.filter((l) => l.includes("run-instances")).length, 2, "the fresh host was still checked");
+  assert.ok(!log.some((l) => /launch-template-version |modify-launch-template|update-function|put-role-policy|deregister-image|copy-image/.test(l)));
+  assert.match(terminated[0], /--instance-ids i-fake1 i-fake2$/);
+});
+
+test("BUILD_ONLY takes 0 or 1, and anything else is refused before any AWS call", () => {
+  const { status, stderr, log } = runWith({ BUILD_ONLY: "yes" });
+  assert.notEqual(status, 0);
+  assert.match(stderr, /BUILD_ONLY must be 0 or 1/);
+  assert.deepEqual(log, [""]);
+});
+
 for (const name of ["AWS_REGION", "RUNNER_LABEL", "FUNCTION_NAME"]) {
   test(`without ${name} nothing is read or launched: no default names a fleet`, () => {
     const { status, stderr, log } = runWith({ [name]: undefined });

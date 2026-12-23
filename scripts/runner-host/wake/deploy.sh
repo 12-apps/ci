@@ -79,7 +79,8 @@
 # AWS_REGION) and renewed before its hour is up (app-token.mjs), instead of the
 # personal token in TOKEN_PARAMETER: its own allowance, not a person's. The App
 # needs Actions: Read and write and Administration: Read (the runners).
-# TOKEN_PARAMETER still creates the webhook and is what the hosts read. Unset,
+# TOKEN_PARAMETER still creates the webhook. The hosts' credential is the
+# image's, not this script's (refresh-image.sh: the same App, when set). Unset,
 # the scaler's environment holds neither and reads the personal token as before.
 # PRUNE_IMAGES (1): after a deploy, delete each region's older fleet images and
 # their snapshots, keeping the image in use, the one before it and any a live

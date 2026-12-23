@@ -468,7 +468,8 @@ per delivery that evaluates, and one reconcile every 10 minutes. To keep the
 main scaler's allowance whole, store a second token (same permissions:
 *Administration* and *Actions* read and write) as another SecureString and
 deploy the light scaler with `TOKEN_PARAMETER=<its name>`. The hosts still
-mint their runners with the image's credential.
+mint their runners with the image's credential (`wake/README.md`, "The hosts'
+credential").
 
 **Reading it back.** `fleet-cost.mjs`, `usage-report.mjs` and
 `daily-report.mjs` take `--label future-pay-ci-light` (and `--slots 2`) for
@@ -746,6 +747,10 @@ so a release never races an assignment.
 - **Rotate an App key:** generate a new private key in the App's settings, run
   `CI_RUNNER_APP_KEY_FILE=/root/new.pem ./install.sh`, then delete the old
   key in the App's settings.
+- **Rotate a fleet's App key:** put the new key in the SSM parameter the hosts
+  read (`CI_RUNNER_APP_KEY_PARAMETER`); every host booted after that uses it.
+  Delete the old key in the App's settings once the older hosts are gone and
+  the scalers are redeployed (a running scaler keeps the key it read).
 - **Rotate a PAT:** `CI_RUNNER_TOKEN=<new> ./install.sh`, then revoke the old one.
 - **Revoke:** uninstall first (it deregisters the runners with the credential
   it still has), then delete the App installation or the PAT.
@@ -853,7 +858,10 @@ image refresh carries the unit to every host it launches.
   (the default for private repositories). Never point a public repository, or
   one that runs fork PRs, at this machine.
 - **The machine is dedicated.** Nothing else runs on it, and it holds no
-  secret except the runner credential (root-only, 0600).
+  secret except the runner credential (root-only, 0600). A privileged job that
+  sets out to can still read it, from the host or through the instance role:
+  a GitHub App's key gives only the App's permissions where it is installed,
+  but it does not expire, so replace it if a job is ever suspected.
 - **Least privilege:** the App's installation token is scoped to runner
   administration on one repository and lives one hour.
 - **Limitation:** jobs share the host kernel. This is container isolation, not

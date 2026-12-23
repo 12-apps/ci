@@ -39,12 +39,26 @@ explicit_memory="${CI_RUNNER_MEMORY:-}"
 explicit_cpus="${CI_RUNNER_CPUS:-}"
 # What the caller passes wins; the previous install only fills the gaps. That
 # order is what makes `CI_RUNNER_TOKEN=<new> ./install.sh` a token rotation.
+# A credential is one gap, not six: when the caller passes one, the previous
+# one's lines are not read, or they would win over it in silence. The App's id
+# alone is no new credential: the key it had is kept.
+[[ -z "${CI_RUNNER_APP_KEY_FILE:-}" || -z "${CI_RUNNER_APP_KEY_PARAMETER:-}" ]] \
+  || die "pass CI_RUNNER_APP_KEY_FILE or CI_RUNNER_APP_KEY_PARAMETER, not both"
+replaced=""
+if [[ -n "${CI_RUNNER_APP_KEY_FILE:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
+  replaced=" CI_RUNNER_TOKEN CI_RUNNER_TOKEN_PARAMETER CI_RUNNER_APP_KEY_FILE CI_RUNNER_APP_KEY_PARAMETER "
+  # Another App has another installation; without one it is looked up.
+  [[ -z "${CI_RUNNER_APP_ID:-}" ]] || replaced+="CI_RUNNER_APP_INSTALLATION_ID "
+elif [[ -z "${CI_RUNNER_APP_ID:-}" && -n "${CI_RUNNER_TOKEN:-}${CI_RUNNER_TOKEN_PARAMETER:-}" ]]; then
+  replaced=" CI_RUNNER_TOKEN CI_RUNNER_TOKEN_PARAMETER CI_RUNNER_APP_ID CI_RUNNER_APP_KEY_FILE CI_RUNNER_APP_KEY_PARAMETER CI_RUNNER_APP_INSTALLATION_ID "
+fi
 if [[ -f "$envfile" ]]; then
   while IFS='=' read -r key value; do
+    [[ "$replaced" != *" $key "* ]] || continue
     [[ "$key" =~ ^CI_RUNNER_[A-Z_]+$ && -z "${!key:-}" ]] && export "$key=$value"
   done < "$envfile"
 fi
-if [[ -n "${CI_RUNNER_APP_KEY_FILE:-}" && "$CI_RUNNER_APP_KEY_FILE" != /etc/ci-runner/app.pem ]]; then
+if [[ -z "${CI_RUNNER_APP_KEY_PARAMETER:-}" && -n "${CI_RUNNER_APP_KEY_FILE:-}" && "$CI_RUNNER_APP_KEY_FILE" != /etc/ci-runner/app.pem ]]; then
   [[ -r "$CI_RUNNER_APP_KEY_FILE" ]] || die "CI_RUNNER_APP_KEY_FILE is not readable: $CI_RUNNER_APP_KEY_FILE"
   install -d -m 0700 /etc/ci-runner
   install -m 0600 "$CI_RUNNER_APP_KEY_FILE" /etc/ci-runner/app.pem
@@ -54,8 +68,18 @@ fi
 # every boot by ci-runner-credential.service instead of stored in the env
 # file. A host baked into an AMI then carries no secret, and every host
 # launched from it reads the current token.
-token_file=/etc/ci-runner/token.env
-if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}" ]]; then
+# CI_RUNNER_APP_KEY_PARAMETER (with CI_RUNNER_APP_ID): the same for a GitHub
+# App's private key. It wins over a token, so the host never reads a person's.
+# What is fetched lives in memory (/run): deleting a file leaves its bytes in
+# the disk's free blocks, which an image of the disk would carry.
+credential_dir=/run/ci-runner-credential
+token_file="$credential_dir/token.env"
+if [[ -n "${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
+  [[ -n "${CI_RUNNER_APP_ID:-}" ]] || die "CI_RUNNER_APP_KEY_PARAMETER is set but no CI_RUNNER_APP_ID"
+  export CI_RUNNER_APP_KEY_PARAMETER CI_RUNNER_APP_KEY_FILE="$credential_dir/app.pem"
+  CI_RUNNER_TOKEN="" CI_RUNNER_TOKEN_PARAMETER=""
+fi
+if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
   : "${CI_RUNNER_REGION:=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
     | xargs -I{} curl -fsS -H 'X-aws-ec2-metadata-token: {}' http://169.254.169.254/latest/meta-data/placement/region)}"
   export CI_RUNNER_REGION
@@ -63,8 +87,8 @@ if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}" ]]; then
 fi
 [[ -n "${CI_RUNNER_APP_ID:-}" || -n "${CI_RUNNER_TOKEN:-}" || -n "${CI_RUNNER_TOKEN_PARAMETER:-}" ]] \
   || die "a credential is required on the first install: CI_RUNNER_APP_ID + CI_RUNNER_APP_KEY_FILE, CI_RUNNER_TOKEN, or CI_RUNNER_TOKEN_PARAMETER"
-[[ -z "${CI_RUNNER_APP_ID:-}" || -r "${CI_RUNNER_APP_KEY_FILE:-}" ]] \
-  || die "CI_RUNNER_APP_ID is set but no private key: pass CI_RUNNER_APP_KEY_FILE"
+[[ -z "${CI_RUNNER_APP_ID:-}" || -n "${CI_RUNNER_APP_KEY_PARAMETER:-}" || -r "${CI_RUNNER_APP_KEY_FILE:-}" ]] \
+  || die "CI_RUNNER_APP_ID is set but no private key: pass CI_RUNNER_APP_KEY_FILE or CI_RUNNER_APP_KEY_PARAMETER"
 : "${CI_RUNNER_SCOPE:?CI_RUNNER_SCOPE is required (repos/<owner>/<repo> or orgs/<org>)}"
 : "${CI_RUNNER_LABELS:?CI_RUNNER_LABELS is required (the value the repo sets as CI_RUNNER)}"
 [[ "$CI_RUNNER_SCOPE" =~ ^(repos/[^/]+/[^/]+|orgs/[^/]+)$ ]] \
@@ -134,6 +158,7 @@ cat > "$envfile" <<ENV
 CI_RUNNER_TOKEN=${CI_RUNNER_TOKEN:-}
 CI_RUNNER_APP_ID=${CI_RUNNER_APP_ID:-}
 CI_RUNNER_APP_KEY_FILE=${CI_RUNNER_APP_KEY_FILE:-}
+CI_RUNNER_APP_KEY_PARAMETER=${CI_RUNNER_APP_KEY_PARAMETER:-}
 CI_RUNNER_APP_INSTALLATION_ID=${CI_RUNNER_APP_INSTALLATION_ID:-}
 CI_RUNNER_SCOPE=${CI_RUNNER_SCOPE}
 CI_RUNNER_LABELS=${CI_RUNNER_LABELS}
@@ -155,10 +180,10 @@ umask 022
 
 # Fail here, not in a restart loop: the credential must be able to manage
 # runners on the scope. The same code path the slots use proves it.
-if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}" ]]; then
-  "$prefix/fetch-credential.sh" || die "could not read ${CI_RUNNER_TOKEN_PARAMETER} from SSM"
+if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
+  "$prefix/fetch-credential.sh" || die "could not read ${CI_RUNNER_APP_KEY_PARAMETER:-$CI_RUNNER_TOKEN_PARAMETER} from SSM"
 else
-  rm -f "$token_file"
+  rm -f "$token_file" /etc/ci-runner/token.env
 fi
 set -a
 # shellcheck disable=SC1090  # the paths are ours, written above
@@ -167,11 +192,6 @@ set -a
 set +a
 CI_RUNNER_CHECK_ONLY=1 "$prefix/supervisor.sh" 0 \
   || die "the credential cannot manage runners on ${CI_RUNNER_SCOPE}: a GitHub App needs Administration (repo) or Self-hosted runners (org) read/write and must be installed on it; a PAT needs the same permission"
-
-# ── image ────────────────────────────────────────────────────────────────────
-CI_RUNNER_IMAGE="${CI_RUNNER_IMAGE:-ci-runner:latest}" \
-CI_RUNNER_BASE_IMAGE="${CI_RUNNER_BASE_IMAGE:-ubuntu:24.04}" \
-  "$prefix/build-image.sh"
 
 # ── services ─────────────────────────────────────────────────────────────────
 cat > /etc/systemd/system/ci-runner@.service <<UNIT
@@ -265,7 +285,7 @@ UNIT
 
 cat > /etc/systemd/system/ci-runner-credential.service <<UNIT
 [Unit]
-Description=Fetch the runner credential from SSM (CI_RUNNER_TOKEN_PARAMETER)
+Description=Fetch the runner credential from SSM (CI_RUNNER_APP_KEY_PARAMETER or CI_RUNNER_TOKEN_PARAMETER)
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=${envfile}
@@ -331,6 +351,17 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
+# The token an earlier kit fetched to the disk. Not before this line: until the
+# units above are loaded, the slots and the idle check still read it there.
+[[ ! -f /etc/ci-runner/token.env ]] || shred -u /etc/ci-runner/token.env
+
+# ── image ────────────────────────────────────────────────────────────────────
+# After the reload: it takes minutes and can fail, and until the units above are
+# loaded a live host's slots and idle check do not read the credential in /run.
+CI_RUNNER_IMAGE="${CI_RUNNER_IMAGE:-ci-runner:latest}" \
+CI_RUNNER_BASE_IMAGE="${CI_RUNNER_BASE_IMAGE:-ubuntu:24.04}" \
+  "$prefix/build-image.sh"
+
 systemctl enable ci-runner-credential.service ci-runner-prewarm.service ci-runner-logs.service
 # Restarting the shipper touches no job; it resumes from its saved cursor.
 systemctl restart ci-runner-logs.service
