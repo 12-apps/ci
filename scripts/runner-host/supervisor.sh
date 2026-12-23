@@ -207,6 +207,18 @@ jit_config() {
 # 2026-12-23 16:44 UTC), so the checked arm would almost never share. Unchecked,
 # a main job may wait for a short light job, or the main scaler launches as
 # usual, since a busy shared runner is not idle capacity.
+# CI_RUNNER_SHARE_CHECK=idle makes the slot the light and medium jobs' last
+# resort instead: it shares only while those pools have no idle runner. With a
+# light host idle, a light job that took the main slot would leave it to idle
+# out, and a main job arriving then would boot a 2xlarge. It asks GitHub
+# nothing: the light and medium scalers write what they saw at their last
+# evaluation to /ci-runner/<label>/idle (wake/idle.mjs), and one
+# `aws ssm get-parameters` reads them all. It shares only when every share
+# label has its parameter, each is at most CI_RUNNER_SHARE_IDLE_MAX_AGE (420 s:
+# the sweep writes every 5 minutes) old, and none counts an idle runner without
+# this host's own label (the other main hosts' sharing runners carry the light
+# label too). Anything else, or CI_RUNNER_SHARE_CHECK_SECONDS spent, registers
+# the normal labels.
 share_slot=0
 if [[ -n "${CI_RUNNER_SHARE_LABELS:-}" ]]; then
   case ",${CI_RUNNER_SHARE_SLOTS-1}," in
@@ -217,6 +229,7 @@ fi
 share_check="${CI_RUNNER_SHARE_CHECK:-1}"
 share_seconds="${CI_RUNNER_SHARE_CHECK_SECONDS:-5}"
 share_max_runs="${CI_RUNNER_SHARE_MAX_RUNS:-10}"
+share_max_age="${CI_RUNNER_SHARE_IDLE_MAX_AGE:-420}"
 own_label=$(jq -rn --arg l "$CI_RUNNER_LABELS" '$l | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | .[0] // ""')
 reg_labels="$CI_RUNNER_LABELS"
 
@@ -268,6 +281,42 @@ main_queued() { # <label>
   done
   printf '0\n'
 }
+# Prints how many idle runners of the share labels' pools lack <own label>,
+# from the scalers' parameters; prints why and fails when that is not known.
+share_idle() { # <own label>
+  local own="$1" l out
+  local -a names=()
+  [[ -n "$own" && -n "${CI_RUNNER_REGION:-}" && "$share_max_age" =~ ^[0-9]+$ && "$share_seconds" =~ ^[0-9]+$ && "$share_seconds" != 0 ]] \
+    || { echo "no region, own label or limits"; return 1; }
+  for l in ${CI_RUNNER_SHARE_LABELS//,/ }; do
+    [[ "$l" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "'${l}' is not a label"; return 1; }
+    names+=("/ci-runner/${l}/idle")
+  done
+  (( ${#names[@]} )) || { echo "no share label"; return 1; }
+  # One attempt, inside the deadline: a slot waits for this before it registers.
+  out=$(AWS_MAX_ATTEMPTS=1 timeout "$share_seconds" aws ssm get-parameters --region "$CI_RUNNER_REGION" \
+    --names "${names[@]}" --output json --cli-connect-timeout "$share_seconds" --cli-read-timeout "$share_seconds" 2>/dev/null) \
+    || { echo "the SSM read failed or timed out"; return 1; }
+  out=$(jq -r --argjson now "$(date +%s)" --argjson max "$share_max_age" --arg own "$own" --argjson n "${#names[@]}" '
+    def count: if (.by | type) == "object"
+      then [.by | to_entries[] | select((.key | split(",") | index([$own])) | not) | .value] | add // 0
+      else .idle end;
+    if ((.InvalidParameters // []) | length) > 0 then "!missing \(.InvalidParameters | join(" "))"
+    elif ((.Parameters // []) | length) != $n then "!an answer without every parameter"
+    else [.Parameters[] | {name: .Name, v: (try (.Value | fromjson) catch null)}] as $ps
+      | ($ps | map(select((.v | type) != "object" or (.v.at | type) != "number" or (.v.idle | type) != "number")) | map(.name)) as $bad
+      | if ($bad | length) > 0 then "!unreadable \($bad | join(" "))"
+        else ($ps | map(select($now - .v.at > $max)) | map("\(.name) \($now - .v.at)s old")) as $stale
+        | if ($stale | length) > 0 then "!stale \($stale | join(", "))"
+          else [$ps[] | .v | count] as $c
+          | if ($c | all(type == "number" and . >= 0)) then "\($c | add) \([$ps[] | $now - .v.at] | max)"
+            else "!unreadable counts" end
+          end
+        end
+    end' <<<"$out" 2>/dev/null) || { echo "an answer that does not parse"; return 1; }
+  [[ "$out" =~ ^[0-9]+\ -?[0-9]+$ ]] || { echo "${out#!}"; return 1; }
+  printf '%s\n' "$out"
+}
 # Sets reg_labels for this registration and logs the decision in one line.
 choose_labels() {
   reg_labels="$CI_RUNNER_LABELS"
@@ -276,6 +325,15 @@ choose_labels() {
   if [[ "$share_check" == 0 ]]; then
     reg_labels="${CI_RUNNER_LABELS},${CI_RUNNER_SHARE_LABELS}"
     log "share: unchecked (CI_RUNNER_SHARE_CHECK=0); ${runner_name} also takes ${CI_RUNNER_SHARE_LABELS}"
+  elif [[ "$share_check" == idle ]]; then
+    if ! n=$(share_idle "$own_label"); then
+      log "share: the idle ${CI_RUNNER_SHARE_LABELS} runners are not known (${n}); ${runner_name} takes ${own_label:-its own} jobs only"
+    elif (( ${n%% *} > 0 )); then
+      log "share: ${n%% *} idle ${CI_RUNNER_SHARE_LABELS} runner(s) (seen ${n##* }s ago); ${runner_name} takes ${own_label} jobs only"
+    else
+      reg_labels="${CI_RUNNER_LABELS},${CI_RUNNER_SHARE_LABELS}"
+      log "share: no idle ${CI_RUNNER_SHARE_LABELS} runner (seen ${n##* }s ago); ${runner_name} also takes ${CI_RUNNER_SHARE_LABELS}"
+    fi
   elif ! n=$(main_queued "$own_label"); then
     log "share: the ${own_label:-?} queue could not be read; ${runner_name} takes ${own_label:-its own} jobs only"
   elif (( n > 0 )); then

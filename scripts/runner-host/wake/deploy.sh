@@ -69,11 +69,19 @@
 # medium pool (README "A medium pool") sets it when its slots per host differ
 # from the image's; unset, the user data is what it was before this setting.
 # HOST_SHARE_LABELS (unset: off), HOST_SHARE_SLOTS (unset: supervisor.sh's
-# default, slot 1) and HOST_SHARE_CHECK (unset: 1, the queue is read): an idle
-# slot of this fleet's hosts also takes the jobs of these labels (FUT-6459,
-# README "An idle main slot takes light and medium jobs"). Each one set writes
-# its CI_RUNNER_SHARE_* line into /etc/ci-runner/env at boot; unset, the user
-# data is what it was before these settings. Only the main pool sets them.
+# default, slot 1) and HOST_SHARE_CHECK (unset: 1, the queue is read; 0, not
+# checked; idle, only while the share labels' pools have no idle runner): an
+# idle slot of this fleet's hosts also takes the jobs of these labels
+# (FUT-6459, README "An idle main slot takes light and medium jobs"). Each one
+# set writes its CI_RUNNER_SHARE_* line into /etc/ci-runner/env at boot; unset,
+# the user data is what it was before these settings. Only the main pool sets
+# them. With HOST_SHARE_CHECK=idle the deploy also gives the hosts' role
+# ssm:GetParameters on /ci-runner/<share label>/idle (an inline policy,
+# share-idle; a failure warns and the deploy goes on, the hosts then do not share).
+# PUBLISH_IDLE (0): 1 makes the scaler write its pool's idle runners to
+# /ci-runner/<RUNNER_LABEL>/idle (idle.mjs), what a main host with
+# HOST_SHARE_CHECK=idle reads; its role gets ssm:PutParameter on that one
+# parameter. The light and medium pools set it.
 # WEBHOOK_SECRET_PARAMETER (unset): an SSM SecureString in AWS_REGION that holds
 # the webhook's secret, created by hand with the webhook itself. The scaler
 # reads it at run time and the function's configuration never holds it; the
@@ -146,7 +154,11 @@ elif [[ -n "$host_share_slots$host_share_check" ]]; then
   echo "deploy: HOST_SHARE_SLOTS and HOST_SHARE_CHECK need HOST_SHARE_LABELS, the labels to share" >&2; exit 1
 fi
 [[ -z "$host_share_slots" || "$host_share_slots" =~ ^(all|[1-9][0-9]?(,[1-9][0-9]?)*)$ ]] || { echo "deploy: HOST_SHARE_SLOTS must be all or comma-separated slot numbers, got '${host_share_slots}'" >&2; exit 1; }
-[[ -z "$host_share_check" || "$host_share_check" =~ ^[01]$ ]] || { echo "deploy: HOST_SHARE_CHECK must be 0 or 1, got '${host_share_check}'" >&2; exit 1; }
+[[ -z "$host_share_check" || "$host_share_check" =~ ^(0|1|idle)$ ]] || { echo "deploy: HOST_SHARE_CHECK must be 0, 1 or idle, got '${host_share_check}'" >&2; exit 1; }
+publish_idle="${PUBLISH_IDLE:-0}"
+[[ "$publish_idle" =~ ^[01]$ ]] || { echo "deploy: PUBLISH_IDLE must be 0 or 1, got '${publish_idle}'" >&2; exit 1; }
+idle_param=""
+(( publish_idle )) && idle_param="/ci-runner/${label}/idle"
 secret_param="${WEBHOOK_SECRET_PARAMETER:-}"
 app_id="${APP_ID:-}"
 app_key_param=""
@@ -407,6 +419,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
   --arg alert "arn:aws:ssm:${region}:${account}:parameter${alert_param}" \
   --arg hooksecret "${secret_param:+arn:aws:ssm:${region}:${account}:parameter${secret_param}}" \
   --arg appkey "${app_key_param:+arn:aws:ssm:${region}:${account}:parameter${app_key_param}}" \
+  --arg idle "${idle_param:+arn:aws:ssm:${region}:${account}:parameter${idle_param}}" \
   --arg queue "arn:aws:dynamodb:${region}:${account}:table/${queue_table}" \
   --arg logs "arn:aws:logs:${region}:${account}:log-group:/aws/lambda/${fn}" '{
   Version: "2012-10-17",
@@ -421,6 +434,7 @@ policy=$(jq -n --arg lts "$template_arns" --arg hostrole "$host_role" --arg labe
     {Effect: "Allow", Action: "ec2:DescribeInstances", Resource: "*"},
     {Effect: "Allow", Action: "ssm:GetParameter", Resource: ([$param, $alert] + (if $hooksecret == "" then [] else [$hooksecret] end) + (if $appkey == "" then [] else [$appkey] end))},
     {Effect: "Allow", Action: ["ssm:GetParameter", "ssm:PutParameter"], Resource: $spend},
+    (if $idle == "" then empty else {Effect: "Allow", Action: "ssm:PutParameter", Resource: $idle} end),
     {Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:UpdateItem"], Resource: $queue},
     {Effect: "Allow", Action: "kms:Decrypt", Resource: "*", Condition: {StringEquals: {"kms:ViaService": "ssm.\($param | split(":")[3]).amazonaws.com"}}},
     {Effect: "Allow", Action: "logs:CreateLogGroup", Resource: $logs},
@@ -430,6 +444,17 @@ aws iam put-role-policy --role-name "$role" --policy-name fleet --policy-documen
 # An EC2 Fleet request needs the account's fleet service-linked role once.
 aws iam create-service-linked-role --aws-service-name ec2fleet.amazonaws.com >/dev/null 2>&1 || true
 (( new_role )) && sleep 15
+# The hosts' role is not this script's (README, "The hosts' credential"), so
+# what a main host with HOST_SHARE_CHECK=idle reads is added to it as an
+# inline policy of its own. A role this deploy cannot change (a refresh's)
+# warns: the hosts then read nothing and register their normal labels.
+if [[ "$host_share_check" == idle ]]; then
+  share_policy=$(jq -n --arg labels "$host_share_labels" --arg base "arn:aws:ssm:${region}:${account}:parameter/ci-runner/" \
+    '{Version: "2012-10-17", Statement: [{Effect: "Allow", Action: "ssm:GetParameters",
+      Resource: ($labels | split(",") | map($base + . + "/idle"))}]}')
+  aws iam put-role-policy --role-name "${host_role##*/}" --policy-name share-idle --policy-document "$share_policy" \
+    || echo "deploy: WARNING: could not give ${host_role##*/} ssm:GetParameters on the share labels' idle parameters; the hosts will not share" >&2
+fi
 
 # ── secret, function, URL ────────────────────────────────────────────────────
 work=$(mktemp -d)
@@ -446,14 +471,15 @@ fi
 (umask 077; jq -n --rawfile s "$secret_file" --arg sp "$secret_param" --arg l "$label" --arg r "$repo" --arg t "$template" \
   --arg p "$param" --arg types "$types" --arg regions "$live_regions" --arg slots "$slots" --arg max "$max_hosts" \
   --arg budget "$daily_budget" --arg degraded "$degraded_max_hosts" --arg offset "$budget_utc_offset" --arg alert "$alert_param" --arg strategy "$spot_strategy" \
-  --arg settle "$settle_seconds" --arg priority "$type_priority" --arg app "${app_id:-}" --arg appkey "${app_key_param:-}" \
+  --arg settle "$settle_seconds" --arg priority "$type_priority" --arg app "${app_id:-}" --arg appkey "${app_key_param:-}" --arg idle "${idle_param:-}" \
   '{Variables: ({MODE: "scale"} + (if $sp == "" then {WEBHOOK_SECRET: ($s | rtrimstr("\n"))} else {WEBHOOK_SECRET_PARAMETER: $sp} end) + {RUNNER_LABEL: $l, REPOSITORY: $r,
     LAUNCH_TEMPLATE: $t, TOKEN_PARAMETER: $p, INSTANCE_TYPES: $types, REGIONS: $regions, SLOTS_PER_HOST: $slots, MAX_HOSTS: $max,
     DAILY_BUDGET: $budget, DEGRADED_MAX_HOSTS: $degraded, BUDGET_UTC_OFFSET: $offset, ALERT_PARAMETER: $alert, SPOT_STRATEGY: $strategy,
     SETTLE_SECONDS: $settle} + (if $priority == "" then {} else {TYPE_PRIORITY: $priority} end)
-    + (if $app == "" then {} else {GITHUB_APP_ID: $app, GITHUB_APP_KEY_PARAMETER: $appkey} end))}' > "$work/env.json")
-cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/app-token.mjs" "$here/queue.mjs" "$here/index.mjs" "$work/"
-(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs app-token.mjs queue.mjs index.mjs)
+    + (if $app == "" then {} else {GITHUB_APP_ID: $app, GITHUB_APP_KEY_PARAMETER: $appkey} end)
+    + (if $idle == "" then {} else {IDLE_PARAMETER: $idle} end))}' > "$work/env.json")
+cp "$here/wake.mjs" "$here/scale.mjs" "$here/budget.mjs" "$here/github.mjs" "$here/app-token.mjs" "$here/queue.mjs" "$here/idle.mjs" "$here/index.mjs" "$work/"
+(cd "$work" && python3 -m zipfile -c fn.zip wake.mjs scale.mjs budget.mjs github.mjs app-token.mjs queue.mjs idle.mjs index.mjs)
 if aws lambda get-function --function-name "$fn" >/dev/null 2>&1; then
   aws lambda update-function-code --function-name "$fn" --zip-file "fileb://$work/fn.zip" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$fn"

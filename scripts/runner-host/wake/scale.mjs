@@ -47,8 +47,9 @@ const reply = (statusCode, message, extra = {}) => ({ statusCode, body: JSON.str
 /**
  * @param {object} cfg
  * @param {string | (() => string | Promise<string>)} cfg.secret the webhook secret, or a function that reads it
- * @param {{ queuedJobs(label: string): Promise<number>, idleRunners(label: string): Promise<number>, lostJobs(runId: number, attempt: number): Promise<number>, rerunFailed(runId: number): Promise<void> }} cfg.github
+ * @param {{ queuedJobs(label: string): Promise<number>, idleRunners(label: string): Promise<number>, idleSets?(label: string): Promise<{ count: number, by: Record<string, number> }>, lostJobs(runId: number, attempt: number): Promise<number>, rerunFailed(runId: number): Promise<void> }} cfg.github
  * @param {number | (() => number | Promise<number>)} [cfg.maxHosts] the fleet's ceiling, or a function of the moment
+ * @param {(seen: { count: number, by?: Record<string, number> }) => Promise<boolean>} [cfg.publishIdle] idle.mjs; needs github.idleSets
  * @param {{ hosts(): Promise<{ id: string, state: string, launchedAt: number, pool?: boolean }[]>, launch(tokens: string[]): Promise<string[]>, start(ids: string[]): Promise<string[]> }} cfg.ec2
  */
 export const MAX_ATTEMPTS = 3;
@@ -180,7 +181,7 @@ export function regionOrder(regions, scores) {
 export function makeScaler({
   secret, label, repo, github, ec2, slotsPerHost = 3, maxHosts = 30, bootSeconds = 180, now = () => Date.now(),
   refreshSeconds = 15, reserve = 0.2, allowance = () => undefined, queue,
-  settleSeconds = 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  settleSeconds = 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), publishIdle,
 }) {
   let evaluatedAt = -Infinity;
   // The queue kept from the webhooks (queue.mjs). A failed call returns
@@ -204,6 +205,29 @@ export function makeScaler({
       return ids.length;
     }
     return (await kept("count", () => queue.count())) ?? github.queuedJobs(label);
+  }
+  // The idle runners, and with `publishIdle` (idle.mjs, IDLE_PARAMETER) what
+  // they carry, from the same one read: the main pool's hosts share their
+  // slot 1 only while this pool has none idle (FUT-6459).
+  async function idleSeen() {
+    return publishIdle ? github.idleSets(label) : { count: await github.idleRunners(label) };
+  }
+  // The sweep on an empty queue evaluates nothing, so with `publishIdle` it
+  // reads the runners alone, or the value would go stale in a quiet hour,
+  // when main slots sit idle. The read carries its ETag, and a 304 is free
+  // (github.mjs): at most one billed request a sweep, 12 an hour.
+  async function sweepIdle() {
+    if (!publishIdle) return {};
+    const left = allowance();
+    if (left && left.limit > 0 && left.remaining < left.limit * reserve) return {};
+    try {
+      const seen = await github.idleSets(label);
+      await publishIdle(seen);
+      return { idle: seen.count };
+    } catch (e) {
+      console.log(`idle: cannot read the runners (${e.message}); the hosts stop sharing once the value is stale`);
+      return {};
+    }
   }
   function refreshSkipped() {
     if (now() - evaluatedAt < refreshSeconds * 1000) return `queue read ${Math.round((now() - evaluatedAt) / 1000)}s ago`;
@@ -317,8 +341,10 @@ export function makeScaler({
   async function evaluate(delivered, settled = false) {
     // A function when the cap moves (the daily budget, budget.mjs).
     const cap = typeof maxHosts === "function" ? await maxHosts() : maxHosts;
-    const [listed, idle, hosts] = await Promise.all([waiting(), github.idleRunners(label), ec2.hosts()]);
+    const [listed, seen, hosts] = await Promise.all([waiting(), idleSeen(), ec2.hosts()]);
     evaluatedAt = now();
+    const idle = seen.count;
+    if (publishIdle) await publishIdle(seen);
     const queued = Math.max(listed, delivered);
     const live = hosts.filter((h) => h.state === "pending" || h.state === "running");
     // A host that has not registered its runners yet is capacity on the way.
@@ -409,7 +435,7 @@ export function makeScaler({
     let failure;
     try {
       swept = (await kept("count", () => queue.count())) === 0
-        ? { swept: false, reason: "queue empty" }
+        ? { swept: false, reason: "queue empty", ...(await sweepIdle()) }
         : { swept: true, ...(await evaluate(0)) };
     } catch (e) {
       failure = e;

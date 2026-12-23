@@ -572,6 +572,49 @@ is queued for, or the main scaler boots a 2xlarge for it.
   runs on 2026-12-23 at 16:44 UTC. Unchecked, a main job may wait for a short
   light job on the slot, or the main scaler launches as usual, since a busy
   shared runner is not idle capacity. The default stays `1`.
+- `CI_RUNNER_SHARE_CHECK=idle` makes the main slot the light and medium jobs'
+  last resort (below).
+
+**Only when no light or medium runner is idle (`idle`).** Unchecked, a light
+job may land on a main host's slot 1 while a light host sits idle. A main job
+arriving then finds that slot busy and the main scaler boots a 2xlarge for it,
+while the cheap light host idles out: the job cost the dearest host instead of
+the free one. With `idle`, a slot shares only while the share labels' pools
+have no idle runner, and it asks GitHub nothing for it:
+
+- Each light and medium scaler deployed with `PUBLISH_IDLE=1` writes the idle
+  runners it saw to the SSM String `/ci-runner/<its label>/idle`
+  (`wake/idle.mjs`): `{"idle": N, "by": {"<custom labels>": n}, "at": <epoch s>}`.
+  It comes from the runners read every evaluation already makes
+  (`github.mjs`, `idleSets`); the parameter is written when the value changes,
+  or once it is 120 s old, at most once per evaluation. The 5-minute sweep,
+  which on an empty queue evaluates nothing, then reads the runners for it
+  alone: that read carries its ETag, and a 304 does not count against the
+  App's rate limit, so it costs at most 12 billed requests an hour per pool,
+  and none while the runners list does not change.
+- Before each registration the arm slot reads every share label's parameter
+  with one `aws ssm get-parameters` (one attempt, within
+  `CI_RUNNER_SHARE_CHECK_SECONDS`, in `CI_RUNNER_REGION`). It shares only when
+  each parameter exists, is at most `CI_RUNNER_SHARE_IDLE_MAX_AGE` (420 s: a
+  sweep and its margin) old, and counts no idle runner without this host's own
+  label. `by` is what tells a light host's runner from another main host's
+  sharing one, which carries the light label too and is not a reason to hold
+  back. A value written without `by` (too long for SSM) counts every idle
+  runner: the slot shares less, never more.
+- Missing, stale, unreadable, an error or the deadline: the normal labels. One
+  `share:` line says which (`share: 1 idle future-pay-ci-light,future-pay-ci-medium
+  runner(s) (seen 40s ago); ... takes future-pay-ci jobs only`).
+- What a slot sees is up to a sweep old, and the decision lasts until the
+  runner it registers takes a job. So a light host that came up after the
+  last evaluation can still be missed; the value only errs that way for the
+  minutes until the next one.
+- Permissions: the scaler's role gets `ssm:PutParameter` on its one parameter
+  (deploy.sh, with `PUBLISH_IDLE=1`); the hosts' role gets `ssm:GetParameters`
+  on the share labels' parameters as the inline policy `share-idle` (deploy.sh,
+  with `HOST_SHARE_CHECK=idle`; a role the deploy cannot change only warns,
+  and the hosts then register their normal labels).
+- `live-settings.mjs` carries `HOST_SHARE_CHECK=idle` (from the user data) and
+  `PUBLISH_IDLE` (from the scaler's `IDLE_PARAMETER`), so a refresh keeps both.
 
 The light and medium scalers count an online, not-busy runner with their label
 as idle capacity (`idleRunners`), so a sharing main runner is idle light and
@@ -584,7 +627,8 @@ next evaluation (a `completed` delivery or the sweep) to launch.
 **Setting it on the main pool only.** The hosts read `/etc/ci-runner/env`, and
 the image is shared with the light and medium pools, so the switch is a deploy
 setting of the main pool, not of the image: `wake/deploy.sh` with
-`HOST_SHARE_LABELS` (and optionally `HOST_SHARE_SLOTS`, `HOST_SHARE_CHECK`)
+`HOST_SHARE_LABELS` (and optionally `HOST_SHARE_SLOTS`, `HOST_SHARE_CHECK`:
+`0`, `1` or `idle`)
 writes one bootcmd line per setting into the launch template's user data,
 which drops and appends the matching `CI_RUNNER_SHARE_*` line at boot. Unset,
 the user data is byte for byte what it was. `live-settings.mjs` reads them
