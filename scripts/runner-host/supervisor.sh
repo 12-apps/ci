@@ -202,6 +202,11 @@ jit_config() {
 # not parse, more than CI_RUNNER_SHARE_MAX_RUNS runs (10; a busy hour, when
 # sharing is not wanted anyway) or CI_RUNNER_SHARE_CHECK_SECONDS (5) in all
 # registers the normal labels. CI_RUNNER_SHARE_LABELS empty (the default): off.
+# CI_RUNNER_SHARE_CHECK=0 skips the read and always offers the shared labels: an
+# ordinary hour lists more runs than the cap (15 queued and 13 in progress on
+# 2026-12-23 16:44 UTC), so the checked arm would almost never share. Unchecked,
+# a main job may wait for a short light job, or the main scaler launches as
+# usual, since a busy shared runner is not idle capacity.
 share_slot=0
 if [[ -n "${CI_RUNNER_SHARE_LABELS:-}" ]]; then
   case ",${CI_RUNNER_SHARE_SLOTS-1}," in
@@ -209,6 +214,7 @@ if [[ -n "${CI_RUNNER_SHARE_LABELS:-}" ]]; then
     *",${slot},"*) share_slot=1 ;;
   esac
 fi
+share_check="${CI_RUNNER_SHARE_CHECK:-1}"
 share_seconds="${CI_RUNNER_SHARE_CHECK_SECONDS:-5}"
 share_max_runs="${CI_RUNNER_SHARE_MAX_RUNS:-10}"
 own_label=$(jq -rn --arg l "$CI_RUNNER_LABELS" '$l | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | .[0] // ""')
@@ -267,7 +273,10 @@ choose_labels() {
   reg_labels="$CI_RUNNER_LABELS"
   (( share_slot )) || return 0
   local n
-  if ! n=$(main_queued "$own_label"); then
+  if [[ "$share_check" == 0 ]]; then
+    reg_labels="${CI_RUNNER_LABELS},${CI_RUNNER_SHARE_LABELS}"
+    log "share: unchecked (CI_RUNNER_SHARE_CHECK=0); ${runner_name} also takes ${CI_RUNNER_SHARE_LABELS}"
+  elif ! n=$(main_queued "$own_label"); then
     log "share: the ${own_label:-?} queue could not be read; ${runner_name} takes ${own_label:-its own} jobs only"
   elif (( n > 0 )); then
     log "share: ${n} ${own_label} job(s) queued; ${runner_name} takes ${own_label} jobs only"

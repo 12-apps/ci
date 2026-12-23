@@ -28,8 +28,8 @@ function block(from, to) {
 const bash = (script) => spawnSync("bash", ["-c", `set -euo pipefail\n${script}`], { encoding: "utf8" });
 
 // ── user data ─────────────────────────────────────────────────────────────
-function userData({ store = "off", labels = "" } = {}) {
-  const r = bash(`idle_minutes=2 pnpm_store=${store} host_labels='${labels}'
+function userData({ store = "off", labels = "", share = {} } = {}) {
+  const r = bash(`idle_minutes=2 pnpm_store=${store} host_labels='${labels}' host_share_labels='${share.labels ?? ""}' host_share_slots='${share.slots ?? ""}' host_share_check='${share.check ?? ""}'
 ${block('store_cmd=""', "\n# gp3's baseline")}
 printf '%s' "$user_data" | base64 -d`);
   assert.equal(r.status, 0, r.stderr);
@@ -88,6 +88,53 @@ test("live-settings reads HOST_LABELS back from the user data, and nothing when 
   assert.equal(plain.env.HOST_LABELS, undefined);
   assert.equal(plain.env.WEBHOOK_SECRET_PARAMETER, undefined);
   assert.equal(plain.secret, "s");
+});
+
+// FUT-6459: the main pool's hosts also offer the light and medium labels on
+// an idle slot. Unset, nothing is written; set, each is one bootcmd line.
+test("without HOST_SHARE_* the user data is what it was: no share line", () => {
+  for (const store of ["off", "on"]) {
+    for (const labels of ["", "future-pay-ci-light"]) {
+      const ud = userData({ store, labels });
+      assert.equal(ud, userData({ store, labels, share: {} }));
+      assert.doesNotMatch(ud, /CI_RUNNER_SHARE/);
+    }
+  }
+});
+
+test("HOST_SHARE_* write their CI_RUNNER_SHARE_* lines at boot, last, as valid bootcmd items", () => {
+  const ud = userData({ share: { labels: "future-pay-ci-light,future-pay-ci-medium", slots: "1", check: "0" } });
+  const lines = ud.trimEnd().split("\n");
+  assert.equal(lines.at(-3), `  - [sh, -c, "sed -i '/^CI_RUNNER_SHARE_LABELS=/d' /etc/ci-runner/env; echo CI_RUNNER_SHARE_LABELS=future-pay-ci-light,future-pay-ci-medium >> /etc/ci-runner/env"]`);
+  assert.equal(lines.at(-2), `  - [sh, -c, "sed -i '/^CI_RUNNER_SHARE_SLOTS=/d' /etc/ci-runner/env; echo CI_RUNNER_SHARE_SLOTS=1 >> /etc/ci-runner/env"]`);
+  assert.equal(lines.at(-1), `  - [sh, -c, "sed -i '/^CI_RUNNER_SHARE_CHECK=/d' /etc/ci-runner/env; echo CI_RUNNER_SHARE_CHECK=0 >> /etc/ci-runner/env"]`);
+  assert.match(lines.at(-4), /CI_RUNNER_PNPM_STORE=\//, "after the store line");
+  // Labels alone: one line, the slots and the check stay supervisor.sh's defaults.
+  const only = userData({ store: "on", share: { labels: "future-pay-ci-light" } });
+  assert.equal(only.match(/CI_RUNNER_SHARE_/g).length, 2, "one line, the variable named twice");
+  for (const line of only.trimEnd().split("\n").slice(2)) assert.match(line, /^ {2}- \[sh, -c, ".*"\]$/);
+  // The line does what it says on a copy of the env file, and twice is once.
+  const dir = mkdtempSync(path.join(tmpdir(), "share-env-"));
+  const env = path.join(dir, "env");
+  writeFileSync(env, "CI_RUNNER_LABELS=future-pay-ci\nCI_RUNNER_SHARE_CHECK=1\n");
+  const cmds = ud.trimEnd().split("\n").slice(-3).map((l) => /^ {2}- \[sh, -c, "(.*)"\]$/.exec(l)[1].replaceAll("/etc/ci-runner/env", env));
+  for (const c of [...cmds, ...cmds]) assert.equal(spawnSync("sh", ["-c", c]).status, 0);
+  assert.equal(readFileSync(env, "utf8"), "CI_RUNNER_LABELS=future-pay-ci\nCI_RUNNER_SHARE_LABELS=future-pay-ci-light,future-pay-ci-medium\nCI_RUNNER_SHARE_SLOTS=1\nCI_RUNNER_SHARE_CHECK=0\n");
+});
+
+test("live-settings reads HOST_SHARE_* back, so a refresh keeps the main pool's arm", () => {
+  const lambda = { RUNNER_LABEL: "future-pay-ci", REPOSITORY: "o/r", REGIONS: "us-east-1", DAILY_BUDGET: "3", WEBHOOK_SECRET: "s" };
+  const template = (ud) => ({ UserData: Buffer.from(ud).toString("base64") });
+  const all = liveSettings(lambda, template(userData({ share: { labels: "future-pay-ci-light,future-pay-ci-medium", slots: "1,2", check: "0" } })));
+  assert.equal(all.env.HOST_SHARE_LABELS, "future-pay-ci-light,future-pay-ci-medium");
+  assert.equal(all.env.HOST_SHARE_SLOTS, "1,2");
+  assert.equal(all.env.HOST_SHARE_CHECK, "0");
+  const only = liveSettings(lambda, template(userData({ store: "on", share: { labels: "future-pay-ci-light", slots: "all" } })));
+  assert.equal(only.env.HOST_SHARE_LABELS, "future-pay-ci-light");
+  assert.equal(only.env.HOST_SHARE_SLOTS, "all");
+  assert.equal(only.env.HOST_SHARE_CHECK, undefined);
+  const none = liveSettings(lambda, template(userData({ labels: "future-pay-ci-light" })));
+  for (const k of ["HOST_SHARE_LABELS", "HOST_SHARE_SLOTS", "HOST_SHARE_CHECK"]) assert.equal(none.env[k], undefined, k);
 });
 
 test("the live-settings CLI needs no secret file for a scaler whose secret is in SSM", () => {
@@ -210,6 +257,13 @@ for (const [env, message] of [
   [{ HOST_LABELS: "a b" }, /HOST_LABELS must be comma-separated runner labels/],
   [{ HOST_LABELS: "x/' /etc/passwd #" }, /HOST_LABELS must be comma-separated runner labels/],
   [{ WEBHOOK_SECRET_PARAMETER: "no-slash" }, /WEBHOOK_SECRET_PARAMETER must be an SSM parameter name/],
+  [{ HOST_SHARE_LABELS: "a b" }, /HOST_SHARE_LABELS must be comma-separated runner labels/],
+  [{ HOST_SHARE_LABELS: "x; reboot" }, /HOST_SHARE_LABELS must be comma-separated runner labels/],
+  [{ HOST_SHARE_LABELS: "future-pay-ci-light" }, /HOST_SHARE_LABELS 'future-pay-ci-light' must not include RUNNER_LABEL/],
+  [{ HOST_SHARE_SLOTS: "1" }, /HOST_SHARE_SLOTS and HOST_SHARE_CHECK need HOST_SHARE_LABELS/],
+  [{ HOST_SHARE_CHECK: "0" }, /HOST_SHARE_SLOTS and HOST_SHARE_CHECK need HOST_SHARE_LABELS/],
+  [{ HOST_SHARE_LABELS: "x", HOST_SHARE_SLOTS: "1;reboot" }, /HOST_SHARE_SLOTS must be all or comma-separated slot numbers/],
+  [{ HOST_SHARE_LABELS: "x", HOST_SHARE_CHECK: "no" }, /HOST_SHARE_CHECK must be 0 or 1/],
 ]) {
   test(`${JSON.stringify(env)} stops the deploy before any AWS call`, () => {
     const r = run(env);

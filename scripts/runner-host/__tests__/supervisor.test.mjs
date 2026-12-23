@@ -979,3 +979,20 @@ test("a GitHub App reads the queue with its own token, narrowed to Actions: read
   ], "registration keeps its narrowed token; the queue read gets one of its own");
   assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"]);
 });
+
+test("CI_RUNNER_SHARE_CHECK=0 skips the queue read and always offers the shared labels (FUT-6459)", () => {
+  const r = runOnce({ ...SHARE, CI_RUNNER_SHARE_CHECK: "0" }, { queue: busyQueue });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(registeredLabels(r.calls), ["acme-ci", "gpu", "acme-ci-light", "acme-ci-medium"], "a queued main job does not matter unchecked");
+  assert.equal(queueReads(r.calls).length, 0, "no queue read");
+  assert.match(r.stderr, /share: unchecked \(CI_RUNNER_SHARE_CHECK=0\); host-1-\d+ also takes acme-ci-light,acme-ci-medium/);
+  // Still only on the listed slots, and still off without the labels.
+  const two = runOnce({ ...SHARE, CI_RUNNER_SHARE_CHECK: "0", CI_RUNNER_SLOTS: "2" }, { queue: busyQueue, slot: "2" });
+  assert.deepEqual(registeredLabels(two.calls), ["acme-ci", "gpu"]);
+  const off = runOnce({ CI_RUNNER_SHARE_CHECK: "0" }, { queue: busyQueue });
+  assert.deepEqual(registeredLabels(off.calls), ["acme-ci", "gpu"]);
+  assert.doesNotMatch(off.stderr, /share:/);
+  // The checked variant stays the default.
+  const checked = runOnce({ ...SHARE, CI_RUNNER_SHARE_CHECK: "1" }, { queue: busyQueue });
+  assert.deepEqual(registeredLabels(checked.calls), ["acme-ci", "gpu"]);
+});

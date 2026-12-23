@@ -566,6 +566,12 @@ is queued for, or the main scaler boots a 2xlarge for it.
   labels. Each registration logs its decision in one `share:` line.
 - The runner keeps its own label, so a main job queued after it registered
   still lands on it.
+- `CI_RUNNER_SHARE_CHECK=0` skips the read and always offers the shared labels
+  (the log line says `unchecked`). The run cap makes the checked variant a
+  no-op in an ordinary hour: future-pay listed 15 queued and 13 in-progress
+  runs on 2026-12-23 at 16:44 UTC. Unchecked, a main job may wait for a short
+  light job on the slot, or the main scaler launches as usual, since a busy
+  shared runner is not idle capacity. The default stays `1`.
 
 The light and medium scalers count an online, not-busy runner with their label
 as idle capacity (`idleRunners`), so a sharing main runner is idle light and
@@ -576,13 +582,19 @@ job queue together, one of them waits for that runner's next job, or for the
 next evaluation (a `completed` delivery or the sweep) to launch.
 
 **Setting it on the main pool only.** The hosts read `/etc/ci-runner/env`, and
-the image is shared with the light and medium pools, so the switch goes in the
-main pool's launch-template user data (`wake/deploy.sh`, `user_data`), not in
-the image: e.g. `echo CI_RUNNER_SHARE_LABELS=future-pay-ci-light,future-pay-ci-medium
->> /etc/ci-runner/env`. Off again: remove the line; a host that boots without it
-registers as before.
+the image is shared with the light and medium pools, so the switch is a deploy
+setting of the main pool, not of the image: `wake/deploy.sh` with
+`HOST_SHARE_LABELS` (and optionally `HOST_SHARE_SLOTS`, `HOST_SHARE_CHECK`)
+writes one bootcmd line per setting into the launch template's user data,
+which drops and appends the matching `CI_RUNNER_SHARE_*` line at boot. Unset,
+the user data is byte for byte what it was. `live-settings.mjs` reads them
+back, so an image refresh keeps them on the main pool and never passes them to
+another pool. Off again: redeploy without them; a host that boots without the
+lines registers as before.
 
-**The arm.** One day on the main pool, slot 1 against slot 2 on the same hosts.
+**The arm.** One day on the main pool, slot 1 against slot 2 on the same hosts:
+`HOST_SHARE_LABELS=future-pay-ci-light,future-pay-ci-medium HOST_SHARE_CHECK=0`
+(`HOST_SHARE_SLOTS` unset: slot 1).
 It is reverted if the main pool's queue p90 (against the days before) or main
 job time on slot 1 (against slot 2, same job names) is worse by more than two
 standard errors.

@@ -11,8 +11,8 @@
 //     including WEBHOOK_SECRET, which is written to a file and never printed,
 //     or the name of the SSM parameter that holds it (WEBHOOK_SECRET_PARAMETER,
 //     a light pool's: then there is no secret to carry);
-//   - the launch template (idle minutes, the pnpm store switch, HOST_LABELS and
-//     HOST_SLOTS in its user data, the root volume's IOPS and throughput in its block devices);
+//   - the launch template (idle minutes, the pnpm store switch, HOST_LABELS,
+//     HOST_SLOTS and HOST_SHARE_* in its user data, the root volume's IOPS and throughput in its block devices);
 //   - the warm pool, which only exists as hosts: the caller counts them.
 //
 // REGIONS is the list the last deploy left LIVE, so a region that dropped out
@@ -77,6 +77,11 @@ export function liveSettings(lambdaEnv, template, poolSize = 0) {
   // refresh without it would put two half-size slots on each of its hosts.
   const hostSlots = /s\/\^CI_RUNNER_SLOTS=\.\*\/CI_RUNNER_SLOTS=(\d+)\//.exec(userData);
   if (hostSlots) env.HOST_SLOTS = hostSlots[1];
+  // And the shared labels, written only with HOST_SHARE_* (the main pool,
+  // FUT-6459): a refresh without them would end the arm on every new host.
+  const share = (name, value) => new RegExp(`echo CI_RUNNER_SHARE_${name}=(${value}) >> /etc/ci-runner/env`).exec(userData)?.[1];
+  const shared = { HOST_SHARE_LABELS: share("LABELS", "[A-Za-z0-9._,-]+"), HOST_SHARE_SLOTS: share("SLOTS", "all|[0-9,]+"), HOST_SHARE_CHECK: share("CHECK", "[01]") };
+  for (const [k, v] of Object.entries(shared)) if (v !== undefined) env[k] = v;
   const ebs = template.BlockDeviceMappings?.[0]?.Ebs ?? {};
   if (ebs.Iops) env.ROOT_IOPS = String(ebs.Iops);
   if (ebs.Throughput) env.ROOT_THROUGHPUT = String(ebs.Throughput);
