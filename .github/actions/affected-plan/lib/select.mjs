@@ -89,13 +89,16 @@ export function parseEntry(entry) {
  * or a dynamic import), a name no statement binds, no name at all.
  */
 function boundEntry(source, spec, names, calls) {
-  const whole = { exports: "*", effectful: true };
-  if (source == null || names.length === 0) return whole;
+  // The walk's own hop for a use it cannot name: every export, and every
+  // importer only when code that runs at load may observe it.
+  const whole = () => ({ exports: "*", effectful: initializationMayObserve(source, "*", calls) });
   const wanted = new Set(names);
+  if (source == null || wanted.size === 0 || wanted.has("*")) return whole();
   const records = parseImports(source).filter((r) => r.spec === spec && !r.typeOnly);
-  if (records.some((r) => r.wildcard && !isStarReexport(r))) return whole;
+  if (records.some((r) => r.wildcard && !isStarReexport(r))) return whole();
   const exports = new Set();
   const missing = new Set(wanted);
+  let every = false;
   for (const record of records) {
     // The barrel forwards exactly the names that changed behind it, bound or not.
     if (isStarReexport(record)) {
@@ -106,12 +109,14 @@ function boundEntry(source, spec, names, calls) {
     const taken = record.names.filter((n) => wanted.has(n));
     if (taken.length === 0) continue;
     taken.forEach((n) => missing.delete(n));
-    if (initializationMayObserve(source, taintOf(record, wanted), calls)) return whole;
+    // No early exit on `"*"`: a later statement may still be read at load.
+    if (initializationMayObserve(source, taintOf(record, wanted), calls)) return { exports: "*", effectful: true };
     const reached = narrowedExports(source, record, wanted, calls);
-    if (reached === "*") return { exports: "*", effectful: false };
-    for (const n of reached) exports.add(n);
+    if (reached === "*") every = true;
+    else for (const n of reached) exports.add(n);
   }
-  return missing.size > 0 ? whole : { exports, effectful: false };
+  if (missing.size > 0) return whole();
+  return { exports: every ? "*" : exports, effectful: false };
 }
 
 /**
@@ -485,10 +490,12 @@ export function selectAffected(options) {
   // away — which would silently drop the change that routed here. A bare entry
   // seeds every export (`*`); `file#a,b` seeds exactly those;
   // `file#<spec>:a,b` seeds the exports that can see those imported bindings.
+  let externalMoved = false;
   for (const [entry, sources] of routedFrom) {
     const { file, spec, names } = parseEntry(entry);
     let seeded = !names || names.length === 0 ? "*" : names;
     if (spec !== null) {
+      externalMoved = true;
       const bound = isTest(file) ? { exports: "*", effectful: false } : boundEntry(headSourceOf(file), spec, names, calls);
       if (bound.effectful) moduleEffects.add(file);
       seeded = bound.exports === "*" ? "*" : [...bound.exports];
@@ -501,7 +508,9 @@ export function selectAffected(options) {
     routeReport[file] = [...new Set([...(routeReport[file] ?? []), ...sources])];
   }
 
-  if (affected.size === 0 && catalogKeys.size === 0) {
+  // A package that moved is a real change even when no export here sees it: a
+  // file whose imports cannot be read may load it, and is seeded below.
+  if (affected.size === 0 && catalogKeys.size === 0 && !(externalMoved && unresolved.length > 0)) {
     return {
       ...(unobservable.length ? { unobservable } : {}),
       ...(typeOnly.length ? { typeOnly } : {}),

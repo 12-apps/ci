@@ -39,10 +39,25 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** A top-level declaration: name, exported-ness, and the identifiers it uses. */
 const DECL =
-  /^(export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(function|const|let|var|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)/;
+  /^(export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(function\s*\*|const\s+enum(?=\s)|(?:function|const|let|var|class|type|interface|enum|namespace|module)(?=\s))\s*([A-Za-z_$][\w$]*)/;
 const REEXPORT = /^export\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']/;
 const EXPORT_STAR = /^export\s+(?:type\s+)?\*\s+from\s*["']([^"']+)["']/;
 const IMPORT_LINE = /^(?:import|export)\b.*\bfrom\s*["'][^"']+["']|^import\s*["'][^"']+["']/;
+/**
+ * One whole import or export-from statement, ending at its specifier. Any other
+ * statement opening with `import` or `export` is a form this bracketing does
+ * not know, or two statements on one line: dropped in silence, its exports
+ * would read as "cannot see the change" (FUT-4987).
+ */
+const FROM_STATEMENT =
+  /^(?:import\b(?:[^"']*\bfrom)?|export\s+(?:type\s+)?(?:\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?)\s*from)\s*["'][^"']+["']\s*(?:(?:with|assert)\s*\{[^}]*\})?\s*;*\s*$/;
+/** An import that ends at its `;` with another import after it on the line. */
+const LEADING_IMPORT = /^import\b(?:[^"']*\bfrom)?\s*["'][^"']+["']\s*;+\s*(?=import\b)/;
+const isFromStatement = (statement) => {
+  let rest = statement;
+  while (LEADING_IMPORT.test(rest)) rest = rest.replace(LEADING_IMPORT, "");
+  return FROM_STATEMENT.test(rest);
+};
 /** `const { a, b: c } = …` / `const [a, b] = …` — a declaration binding several names. */
 const DESTRUCTURE = /^(export\s+)?(?:const|let|var)\s*([{[])/;
 
@@ -98,6 +113,8 @@ const EXPORT_DEFAULT = /^export\s+default\b/;
 
 /** A local `export { a, b }` with no `from` — names already declared above. */
 const LOCAL_EXPORT_LIST = /^export\s*\{([^}]*)\}\s*;?$/;
+/** `export type { T };` — erased, so it exports nothing a test can observe. */
+const LOCAL_TYPE_LIST = /^export\s+type\s*\{[^}]*\}\s*;?$/;
 
 /**
  * Bracket a file into top-level declarations, or null when it cannot be
@@ -130,6 +147,15 @@ export function declarationsOf(source, { calls = [] } = {}) {
       exportList.push([orig, alias]);
     }
   };
+  // `export { a as b } from "./y"`: one declaration per name it hands on.
+  const listReexport = (statement) => {
+    const re = REEXPORT.exec(statement);
+    for (const spec of (re?.[1] ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+      const [orig, alias] = spec.split(/\s+as\s+/).map((x) => x.trim());
+      decls.push({ name: alias ?? orig, exported: true, refs: new Set([`${re[2]}#${orig}`]), text: statement });
+    }
+    return re !== null;
+  };
   let pendingText = "";
   let current = null;
   let depth = 0;
@@ -152,6 +178,8 @@ export function declarationsOf(source, { calls = [] } = {}) {
         // A multi-line local `export {\n a as b,\n};` is an export list, not an import.
         const list = LOCAL_EXPORT_LIST.exec(pendingText.trim());
         if (list) listExport(list[1]);
+        else if (!isFromStatement(pendingText.trim()) && !LOCAL_TYPE_LIST.test(pendingText.trim())) return null;
+        else listReexport(pendingText.trim());
       }
       depth = Math.max(0, depth + opens - closes);
       continue;
@@ -176,6 +204,9 @@ export function declarationsOf(source, { calls = [] } = {}) {
         !destructure &&
         /^(import|export)\b/.test(line) &&
         !/\bfrom\s*["'][^"']+["']/.test(line) &&
+        // `import "./x";` is whole: read as a clause, it swallowed the next line.
+        !isFromStatement(line) &&
+        !LOCAL_TYPE_LIST.test(line) &&
         !DECL.test(line) &&
         !EXPORT_DEFAULT.test(line) &&
         !LOCAL_EXPORT_LIST.test(line);
@@ -189,14 +220,9 @@ export function declarationsOf(source, { calls = [] } = {}) {
       // would otherwise swallow them: `export … from "…"` satisfies it too. An
       // `export * from` consumed as an import is the dangerous direction — the
       // file then looks bracketable and its forwarded names silently vanish.
-      const re = REEXPORT.exec(line);
-      if (re) {
-        for (const spec of re[1].split(",").map((x) => x.trim()).filter(Boolean)) {
-          const [orig, alias] = spec.split(/\s+as\s+/).map((x) => x.trim());
-          decls.push({ name: alias ?? orig, exported: true, refs: new Set([`${re[2]}#${orig}`]), text: line });
-        }
-        continue;
-      }
+      const fromLine = !destructure && !DECL.test(line) && !EXPORT_DEFAULT.test(line) && IMPORT_LINE.test(line);
+      if (fromLine && !isFromStatement(line)) return null;
+      if (fromLine && listReexport(line)) continue;
       // `export * from` binds no local name and runs no code here, so it is no
       // declaration (FUT-5471). The names it forwards are not in this file;
       // the selector carries a change through a star line by the TARGET's
@@ -209,11 +235,12 @@ export function declarationsOf(source, { calls = [] } = {}) {
         continue;
       }
 
-      if (IMPORT_LINE.test(line)) {
+      if (fromLine) {
         depth = Math.max(0, depth + opens - closes);
         continue;
       }
 
+      if (LOCAL_TYPE_LIST.test(line)) continue;
       const local = LOCAL_EXPORT_LIST.exec(line);
       if (local) {
         listExport(local[1]);
@@ -250,6 +277,14 @@ export function declarationsOf(source, { calls = [] } = {}) {
     // A call statement also ends at its closing parenthesis.
     if (current && depth === 0 && (line.endsWith(";") || line.endsWith("}") || (current.call && line.endsWith(")"))))
       current = null;
+  }
+
+  // A clause that never closed swallowed the rest of the file, unless it is an
+  // `export { a }` list written without its `;`.
+  if (pendingImport) {
+    const list = LOCAL_EXPORT_LIST.exec(pendingText.trim());
+    if (!list) return null;
+    listExport(list[1]);
   }
 
   const listed = new Set(exportList.map(([orig]) => orig));
