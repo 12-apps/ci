@@ -13,7 +13,7 @@ computed that answer in full and then threw it away.
 | mode | runs in | does |
 |---|---|---|
 | `record` | your final aggregate job, on a red run | reads the run's failed jobs, scrapes their logs for test files, writes + publishes the `ci-failure-ledger` artifact |
-| `probe` | `monorepo-static.yml`'s retry gate, before any toolchain | finds the previous failed run's ledger, drops what this checkout no longer has, reports `any` |
+| `probe` | `monorepo-static.yml`'s retry gate, before any toolchain | finds the previous failed run's ledger (and older ones, when the gate stopped that run), drops what this checkout no longer has, reports `any` |
 
 The gate itself is `monorepo-static.yml` — see **Replaying last run's failures
 first** in `CONSUMING.md`. This action is the two ends it plugs into.
@@ -45,6 +45,23 @@ Two consequences worth knowing before editing:
   onto the workspace the runner last announced (`workspace-marker`). Getting it
   wrong is safe — the probe's existence check drops the path — but it is what
   makes those lanes replayable at all.
+
+## A failure the gate itself replayed
+
+A run stopped by its own retry gate never reaches the lanes, so its ledger names
+the gate job and no test file. Read alone, that ledger would forget the failure
+at the moment the gate confirmed it. So when the newest failed run's ledger names
+the gate, the probe also reads the failed run before it, and so on, and stops
+after the first ledger that does not name the gate. The document it leaves for
+the replay is the newest one with the files of all of them, one union per lane,
+less the files this checkout no longer has and the quarantined ones.
+
+This matters most to a consumer whose plan may leave a test out of a pull
+request: there the lane behind the gate does **not** run every test again, and
+the ledger is what remembers one that failed. The walk reads at most
+`MAX_LEDGERS` ledgers, within the one page of runs already listed, and an older
+ledger that is missing, expired, unreadable or of another schema ends it with
+what was collected.
 
 ## Why the job-name table is here and not in the consumer
 
@@ -98,4 +115,6 @@ by staging a deliberate one-file failure in a consumer and reading what the
 ledger recorded (12-apps/future-pay run 33019734835).
 
 `__tests__/probe.test.mjs` pins the other direction: every way of being unsure
-stands down. Both run in `self-test.yml`.
+stands down. `__tests__/walk.test.mjs` pins the walk past runs the gate stopped,
+and that the gate's job name is still the one `monorepo-static.yml` declares. All
+three run in `self-test.yml`.

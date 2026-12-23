@@ -12,7 +12,8 @@ description: >-
   job's name, and the name of the step whose conclusion is `failure`), scrapes
   each one's log for the test files it named, and publishes the result as the
   `ci-failure-ledger` artifact. `probe` is the other end: on the next push to
-  the same branch it finds that artifact, drops anything the checkout no longer
+  the same branch it finds that artifact (and older ones, when the retry gate
+  itself is what stopped that run), drops anything the checkout no longer
   has, and reports whether a replay is worth a toolchain.
 
   The two inputs are deliberately asymmetric. WHICH LANE failed is structured

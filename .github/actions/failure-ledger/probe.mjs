@@ -26,9 +26,15 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
-import { SCHEMA, api } from "./lib/ledger.mjs";
+import { SCHEMA, api, isRetryGate } from "./lib/ledger.mjs";
 
 const LEDGER_ARTIFACT = "ci-failure-ledger";
+
+/**
+ * The most ledgers one probe reads, the newest included. Each costs two API
+ * calls, and only a streak of failed gates reads more than one.
+ */
+export const MAX_LEDGERS = 10;
 
 function setOutput(key, value) {
   console.log(`[retry-gate] ${key}=${value}`);
@@ -42,23 +48,21 @@ function standDown(why) {
 }
 
 /**
- * The most recent FAILED run of this workflow on this branch, before this one.
+ * The FAILED runs of this workflow on this branch before this one, newest first.
  *
  * Run ids are monotonic, so "before this one" is simply a smaller id. Scoping
  * by workflow NAME as well as branch matters because a branch collects runs
  * from several workflows, and another workflow's failure is not this
  * pipeline's to replay.
  */
-async function previousFailedRun(repo, branch, token) {
+async function previousFailedRuns(repo, branch, token) {
   const runId = Number(process.env.GITHUB_RUN_ID);
   const workflow = process.env.GITHUB_WORKFLOW;
   const query = `branch=${encodeURIComponent(branch)}&event=pull_request&status=completed&per_page=30`;
   const { workflow_runs: runs = [] } = await api(`/repos/${repo}/actions/runs?${query}`, token);
-  return (
-    runs
-      .filter((r) => r.name === workflow && Number(r.id) < runId && r.conclusion === "failure")
-      .sort((a, b) => Number(b.id) - Number(a.id))[0] ?? null
-  );
+  return runs
+    .filter((r) => r.name === workflow && Number(r.id) < runId && r.conclusion === "failure")
+    .sort((a, b) => Number(b.id) - Number(a.id));
 }
 
 /** The ledger JSON out of a run's artifacts, or null if it has none. */
@@ -79,6 +83,66 @@ async function fetchLedger(repo, runId, token, out) {
   const { status, stdout } = spawnSync("unzip", ["-p", zip, "*.json"], { encoding: "utf8" });
   if (status !== 0) throw new Error("could not read the ledger artifact");
   return JSON.parse(stdout);
+}
+
+const listOf = (value) => (Array.isArray(value) ? value : []);
+
+/** Whether the run this ledger describes was stopped by the retry gate itself. */
+function stoppedByGate(ledger) {
+  return [...listOf(ledger?.unreplayable), ...listOf(ledger?.replay)].some((e) => isRetryGate(e?.job));
+}
+
+/** `newer` plus the files only `older` names, one union per lane. */
+function mergeLedgers(newer, older) {
+  const replay = listOf(newer.replay).map((e) => ({ ...e, files: [...listOf(e?.files)] }));
+  for (const entry of listOf(older.replay)) {
+    const sameLane = replay.filter((e) => e.lane === entry?.lane);
+    const known = new Set(sameLane.flatMap((e) => e.files));
+    const files = listOf(entry?.files).filter((f) => typeof f === "string" && !known.has(f));
+    if (files.length === 0) continue;
+    if (sameLane.length > 0) sameLane[0].files.push(...files);
+    else replay.push({ ...entry, files });
+  }
+  return { ...newer, replay };
+}
+
+/**
+ * The newest failed run's ledger, plus what the gate was replaying if the gate
+ * is what stopped that run.
+ *
+ * A run its own gate stops never reaches the lanes, so its ledger names the
+ * gate job and no file: the failure it reproduced is written only in an older
+ * ledger. Reading the newest alone would forget a failure at the moment it was
+ * confirmed. So the walk goes back while each ledger names the gate, and ends
+ * with the first that does not, which is the run whose lanes did the finding.
+ *
+ * `runs` is newest first; `fetchOne(run)` resolves to a ledger or null, and is
+ * injected so the walk is testable without a network. An older ledger that
+ * cannot be read ends the walk with what was collected. The newest one is the
+ * caller's to judge: its null, error or unknown schema is passed through.
+ */
+export async function collectLedger(runs, fetchOne) {
+  const [newest, ...older] = runs;
+  let merged = await fetchOne(newest);
+  if (merged?.schema !== SCHEMA || !stoppedByGate(merged)) return merged;
+
+  for (const run of older.slice(0, MAX_LEDGERS - 1)) {
+    console.log(`[retry-gate] the gate itself failed there; also reading run ${run.id}.`);
+    let ledger;
+    try {
+      ledger = await fetchOne(run);
+    } catch (error) {
+      console.log(`[retry-gate] run ${run.id}: ${error.message}; stopping at what was collected.`);
+      return merged;
+    }
+    if (ledger?.schema !== SCHEMA) {
+      console.log(`[retry-gate] run ${run.id}: no usable ledger; stopping at what was collected.`);
+      return merged;
+    }
+    merged = mergeLedgers(merged, ledger);
+    if (!stoppedByGate(ledger)) return merged;
+  }
+  return merged;
 }
 
 /** Paths a quarantine file already excuses; never replay one. */
@@ -123,7 +187,7 @@ export function survivors(ledger, skipped = []) {
       }
       return true;
     });
-    if (files.length > 0) plan.push({ lane: entry.lane, files });
+    if (files.length > 0) plan.push({ ...entry, files });
   }
   if (plan.length === 0) return standDown("nothing the ledger names survives in this checkout");
   return plan;
@@ -136,25 +200,26 @@ async function main() {
   const branch = process.env.GITHUB_HEAD_REF;
   if (!token || !repo || !branch) return standDown("no token/repo/branch in the environment");
 
-  const run = await previousFailedRun(repo, branch, token);
+  const runs = await previousFailedRuns(repo, branch, token);
+  const [run] = runs;
   if (!run) return standDown(`no earlier failed run of "${process.env.GITHUB_WORKFLOW}" on ${branch}`);
   console.log(`[retry-gate] last failure on this branch: run ${run.id} (${run.head_sha?.slice(0, 8)}).`);
 
-  const ledger = await fetchLedger(repo, run.id, token, out);
+  const ledger = await collectLedger(runs, ({ id }) => fetchLedger(repo, id, token, out));
   if (!ledger) return standDown(`run ${run.id} published no ${LEDGER_ARTIFACT} artifact`);
 
   const plan = survivors(ledger, quarantined(process.env.LEDGER_QUARANTINE_FILE));
   if (!plan) return null;
-  // Written for the REPLAY command, which re-derives its own view: this probe
-  // answered "is there anything?", and the replay answers "what exactly?" with
-  // the consumer's own knowledge of what its runners can invoke.
-  writeFileSync(out, `${JSON.stringify(ledger, null, 2)}\n`);
+  // Written for the REPLAY command, which narrows further with the consumer's
+  // own knowledge of what its runners can invoke. It gets the survivors, never
+  // the raw entries: a deleted or quarantined file handed on is a false red.
+  writeFileSync(out, `${JSON.stringify({ ...ledger, replay: plan }, null, 2)}\n`);
   const count = plan.reduce((n, e) => n + e.files.length, 0);
   console.log(`[retry-gate] ${count} file(s) across ${plan.length} lane(s) may be replayable.`);
   return plan;
 }
 
-// Only when RUN, never when imported: `survivors` is exported for the tests,
+// Only when RUN, never when imported: the tests import this module's exports,
 // and a module that probes GitHub on import would run it for them too.
 if (process.argv[1]?.endsWith("probe.mjs")) {
   main()
