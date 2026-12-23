@@ -468,7 +468,8 @@ per delivery that evaluates, and one reconcile every 10 minutes. To keep the
 main scaler's allowance whole, store a second token (same permissions:
 *Administration* and *Actions* read and write) as another SecureString and
 deploy the light scaler with `TOKEN_PARAMETER=<its name>`. The hosts still
-mint their runners with the image's credential.
+mint their runners with the image's credential (`wake/README.md`, "The hosts'
+credential").
 
 **Reading it back.** `fleet-cost.mjs`, `usage-report.mjs` and
 `daily-report.mjs` take `--label future-pay-ci-light` (and `--slots 2`) for
@@ -746,6 +747,9 @@ so a release never races an assignment.
 - **Rotate an App key:** generate a new private key in the App's settings, run
   `CI_RUNNER_APP_KEY_FILE=/root/new.pem ./install.sh`, then delete the old
   key in the App's settings.
+- **Rotate a fleet's App key:** put the new key in the SSM parameter the hosts
+  read (`CI_RUNNER_APP_KEY_PARAMETER`); every host booted after that uses it.
+  Delete the old key in the App's settings once the older hosts are gone.
 - **Rotate a PAT:** `CI_RUNNER_TOKEN=<new> ./install.sh`, then revoke the old one.
 - **Revoke:** uninstall first (it deregisters the runners with the credential
   it still has), then delete the App installation or the PAT.
