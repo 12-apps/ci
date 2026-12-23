@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,6 +47,16 @@ test("the App's key is written 0600 to the file the supervisor signs with", () =
   assert.equal(r.file("app.pem.tmp"), null);
   assert.equal(r.calls.length, 1);
   assert.match(r.calls[0], /--region us-east-1 .*--name \/ci-runner\/github-app-private-key /);
+});
+
+test("on a fresh boot, with nothing in /run yet, both kinds make their own private directory", () => {
+  for (const [env, value, name] of [[{ CI_RUNNER_APP_KEY_PARAMETER: APP_KEY }, pem, "app.pem"], [{ CI_RUNNER_TOKEN_PARAMETER: PAT }, "a-value\n", "token.env"]]) {
+    const memory = path.join(mkdtempSync(path.join(tmpdir(), "run-")), "ci-runner-credential");
+    const res = fetchCredential({ ...env, CI_RUNNER_CREDENTIAL_DIR: memory }, value);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(statSync(memory).mode & 0o777, 0o700);
+    assert.equal(statSync(path.join(memory, name)).mode & 0o777, 0o600);
+  }
 });
 
 test("with the App's key, the personal token is not read, and one left behind is removed", () => {
@@ -180,27 +190,49 @@ test("a key file and a key parameter together are refused, in one line", () => {
   assert.match(r.stderr, /^install: pass CI_RUNNER_APP_KEY_FILE or CI_RUNNER_APP_KEY_PARAMETER, not both\n$/);
 });
 
-// The install's fetch step, run alone: whether it fetches, and what it leaves
-// on the disk, for each kind of credential.
-function fetchStep(vars) {
-  const dir = mkdtempSync(path.join(tmpdir(), "install-fetch-"));
-  for (const old of ["token.env", "app.pem"]) writeFileSync(path.join(dir, old), "old\n");
+// A part of a script, run alone on a throwaway /etc/ci-runner that holds a copy
+// of each credential. A hard link beside each copy shows what became of its
+// bytes on the disk once the name is gone.
+function onDisk(file, from, to, vars = {}, before = "") {
+  const dir = mkdtempSync(path.join(tmpdir(), "on-disk-"));
+  for (const name of ["token.env", "app.pem"]) {
+    writeFileSync(path.join(dir, name), "old-secret\n");
+    linkSync(path.join(dir, name), path.join(dir, `${name}.bytes`));
+  }
   writeFileSync(path.join(dir, "fetch-credential.sh"), `#!/usr/bin/env bash\ntouch "${dir}/fetched"\n`, { mode: 0o755 });
-  const src = read("install.sh");
-  const start = src.indexOf("# Fail here, not in a restart loop");
-  const end = src.indexOf("set -a\n", start);
-  assert.ok(start !== -1 && end > start, "the fetch step was found");
-  const step = src.slice(start, end).replaceAll("/etc/ci-runner/", `${dir}/`);
-  const res = spawnSync("bash", ["-c", `set -euo pipefail\ndie() { exit 1; }\nprefix="${dir}"\ncredential_dir="${dir}/memory"\n${step}`], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
+  const src = read(file);
+  const start = src.indexOf(from);
+  const end = src.indexOf(to, start);
+  assert.ok(start !== -1 && end > start, `the part of ${file} was found`);
+  const part = src.slice(start, end).replaceAll("/etc/ci-runner/", `${dir}/`);
+  const res = spawnSync("bash", ["-c", `set -euo pipefail\ndie() { exit 1; }\nprefix="${dir}"\ntoken_file="${dir}/memory/token.env"\n${before}\n${part}`], { encoding: "utf8", env: { PATH: process.env.PATH, ...vars } });
   assert.equal(res.status, 0, res.stderr);
-  const has = (name) => existsSync(path.join(dir, name));
-  return { fetched: has("fetched"), token: has("token.env"), key: has("app.pem") };
+  const state = (name) => {
+    if (existsSync(path.join(dir, name))) return "there";
+    return readFileSync(path.join(dir, `${name}.bytes`), "utf8").includes("old-secret") ? "deleted" : "overwritten";
+  };
+  return { fetched: existsSync(path.join(dir, "fetched")), token: state("token.env"), key: state("app.pem") };
 }
 
-test("the install fetches for either parameter, and leaves no copy of a fetched credential on the disk", () => {
-  assert.deepEqual(fetchStep({ CI_RUNNER_APP_KEY_PARAMETER: APP_KEY }), { fetched: true, token: false, key: false });
-  assert.deepEqual(fetchStep({ CI_RUNNER_TOKEN_PARAMETER: PAT }), { fetched: true, token: false, key: false });
-  assert.deepEqual(fetchStep({}), { fetched: false, token: false, key: true }, "a key installed from a file stays");
+test("the install fetches for either parameter, and leaves the copies on the disk to the units still loaded", () => {
+  const step = (vars) => onDisk("install.sh", "# Fail here, not in a restart loop", "set -a\n", vars);
+  assert.deepEqual(step({ CI_RUNNER_APP_KEY_PARAMETER: APP_KEY }), { fetched: true, token: "there", key: "there" });
+  assert.deepEqual(step({ CI_RUNNER_TOKEN_PARAMETER: PAT }), { fetched: true, token: "there", key: "there" });
+  assert.deepEqual(step({}), { fetched: false, token: "deleted", key: "there" }, "a passed credential must not be overridden by the old token");
+});
+
+test("once the new units are loaded the install overwrites the old token, and leaves the key a draining slot signs with", () => {
+  const src = read("install.sh");
+  const from = "systemctl daemon-reload\n";
+  assert.equal(src.split(from).length - 1, 1);
+  assert.equal(src.slice(0, src.indexOf(from)).includes("shred"), false, "nothing is overwritten before");
+  const done = onDisk("install.sh", from, "systemctl enable ci-runner-credential", {}, "systemctl() { :; }");
+  assert.deepEqual(done, { fetched: false, token: "overwritten", key: "there" });
+});
+
+test("the image build overwrites both copies: deleted bytes would be in the image", () => {
+  const done = onDisk("wake/prepare-golden.sh", "for old in ", "sed -i ");
+  assert.deepEqual(done, { fetched: false, token: "overwritten", key: "overwritten" });
 });
 
 test("what is fetched is written in memory only, and the slots read it there", () => {

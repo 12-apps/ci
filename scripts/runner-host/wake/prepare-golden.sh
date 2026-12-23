@@ -69,7 +69,11 @@ fi
 systemctl disable --now ci-runner-image.timer >/dev/null
 
 # The image carries no token, no private key (both live in /run, in memory) and
-# no identity of this host.
+# no identity of this host. A copy on the disk is overwritten, not just deleted:
+# the image would carry its bytes in the free blocks.
+for old in /etc/ci-runner/token.env /etc/ci-runner/app.pem; do
+  [[ ! -f "$old" ]] || shred -u "$old"
+done
 sed -i 's/^CI_RUNNER_TOKEN=.*/CI_RUNNER_TOKEN=/' /etc/ci-runner/env
 cloud-init clean --logs --seed >/dev/null 2>&1 || true
 truncate -s 0 /etc/machine-id

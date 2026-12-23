@@ -182,12 +182,8 @@ umask 022
 # runners on the scope. The same code path the slots use proves it.
 if [[ -n "${CI_RUNNER_TOKEN_PARAMETER:-}${CI_RUNNER_APP_KEY_PARAMETER:-}" ]]; then
   "$prefix/fetch-credential.sh" || die "could not read ${CI_RUNNER_APP_KEY_PARAMETER:-$CI_RUNNER_TOKEN_PARAMETER} from SSM"
-  # A copy an earlier install kept on the disk: overwritten, not just deleted.
-  for old in /etc/ci-runner/token.env /etc/ci-runner/app.pem; do
-    [[ ! -f "$old" ]] || shred -u "$old"
-  done
 else
-  rm -rf "$credential_dir" /etc/ci-runner/token.env
+  rm -f "$token_file" /etc/ci-runner/token.env
 fi
 set -a
 # shellcheck disable=SC1090  # the paths are ours, written above
@@ -360,6 +356,10 @@ WantedBy=multi-user.target
 UNIT
 
 systemctl daemon-reload
+# The token an earlier kit fetched to the disk. Not before this line: until the
+# units above are loaded, the slots and the idle check still read it there, and
+# an install that stopped half-way must leave them working.
+[[ ! -f /etc/ci-runner/token.env ]] || shred -u /etc/ci-runner/token.env
 systemctl enable ci-runner-credential.service ci-runner-prewarm.service ci-runner-logs.service
 # Restarting the shipper touches no job; it resumes from its saved cursor.
 systemctl restart ci-runner-logs.service
