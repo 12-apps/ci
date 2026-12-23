@@ -252,3 +252,18 @@ for (const lane of LANES) {
     assert.notEqual(keyOf("whole"), keyOf(""));
   });
 }
+
+test("the whole-suite label reaches the planner in both lanes", () => {
+  // Unwired, a labelled pull request is refused or cut as if it carried no label.
+  for (const lane of LANES) {
+    const steps = jobs[`${lane}-plan`].split(/\n(?= {6}- )/).filter((step) => /uses: \S*actions\/affected-plan@/.test(step))
+      // The full run's inventory listing never runs on a pull request.
+      .filter((step) => !/^ {10}inventory: 'true'$/m.test(step));
+    assert.equal(steps.length, 1, `${lane}-plan has one affected-plan step for pull requests`);
+    assert.match(steps[0], /^ {10}whole-suite-label: \$\{\{ inputs\.affected-plan-whole-suite-label \}\}$/m, lane);
+  }
+  const action = readFileSync(new URL("../../actions/affected-plan/action.yml", import.meta.url), "utf8");
+  const planner = action.split(/\n(?= {4}- )/).filter((step) => step.includes("/plan.mjs"));
+  assert.equal(planner.length, 1);
+  assert.match(planner[0], /^ {8}WHOLE_SUITE_LABEL: \$\{\{ inputs\.whole-suite-label \}\}$/m);
+});

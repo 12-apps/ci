@@ -116,21 +116,32 @@ test("the shortest of two paths decides", () => {
   assert.deepEqual(run({ files, distance: { maxSteps: 1 } }).plan.distance.dropped, { "src/wide.test.ts": 2 });
 });
 
+/** `two.ts` reaches `hub` late, after `b` already did: that edge brings the walk nothing new. */
+const lateEdge = (hub, hubTest) => ({
+  ...chain(0),
+  "src/g.ts": 'import { f0 } from "./c0";\nexport function g() {\n  return f0();\n}\n',
+  "src/h.ts": 'import { g } from "./g";\nexport function h() {\n  return g();\n}\n',
+  "src/two.ts": 'import { f0 } from "./c0";\nimport { h } from "./h";\nexport function p() {\n  return f0();\n}\nexport function q() {\n  return h();\n}\n',
+  "src/a.ts": 'import { f0 } from "./c0";\nexport function a() {\n  return f0();\n}\n',
+  "src/b.ts": 'import { a } from "./a";\nexport function b() {\n  return a();\n}\n',
+  "src/hub.ts": `import { b } from "./b";\nimport { q } from "./two";\n${hub}`,
+  "src/hub.test.ts": `import { hub } from "./hub";\n${hubTest}`,
+  "src/other.test.ts": "export {};\n",
+});
+
+test("an edge that brings no new names counts", () => {
+  const files = lateEdge("export function hub() {\n  return [b(), q()];\n}\n", "hub();\n");
+  const { plan } = run({ files, distance: { maxSteps: 3 } });
+  assert.deepEqual(plan.tests, ["src/hub.test.ts"]);
+  assert.deepEqual(plan.distance.dropped, {});
+  assert.deepEqual(run({ files, distance: { maxSteps: 2 } }).plan.distance.dropped, { "src/hub.test.ts": 3 });
+});
+
 test("an edge the walk skips, into a file already wholly affected, counts", () => {
   // `two.ts` is one step away, but its `q` is affected only through g → h, so
   // the walk follows two → hub after b has already made hub `*`. Counting only
   // the edges that added something would put hub at 3 (a → b → hub), not 2.
-  const files = {
-    ...chain(0),
-    "src/g.ts": 'import { f0 } from "./c0";\nexport function g() {\n  return f0();\n}\n',
-    "src/h.ts": 'import { g } from "./g";\nexport function h() {\n  return g();\n}\n',
-    "src/two.ts": 'import { f0 } from "./c0";\nimport { h } from "./h";\nexport function p() {\n  return f0();\n}\nexport function q() {\n  return h();\n}\n',
-    "src/a.ts": 'import { f0 } from "./c0";\nexport function a() {\n  return f0();\n}\n',
-    "src/b.ts": 'import { a } from "./a";\nexport function b() {\n  return a();\n}\n',
-    "src/hub.ts": 'import { b } from "./b";\nimport { q } from "./two";\nexport const hub = [b(), q()];\n',
-    "src/hub.test.ts": 'import { hub } from "./hub";\nhub;\n',
-    "src/other.test.ts": "export {};\n",
-  };
+  const files = lateEdge("export const hub = [b(), q()];\n", "hub;\n");
   assert.deepEqual(run({ files, distance: { maxSteps: 0 } }).plan.distance.dropped, { "src/hub.test.ts": 3 });
 });
 
@@ -214,7 +225,8 @@ test("the whole-suite refusal judges the selection before the cut", () => {
   for (const maxSteps of [1, 0]) {
     const { code, err, out } = run({ files, distance: { maxSteps }, event: "pull_request" });
     assert.equal(code, 1, `maxSteps ${maxSteps}`);
-    assert.match(err, /refused a whole-suite plan::unit: every one of the 5 test file\(s\) selected/);
+    // The selection's own reason, also when the cut dropped every test.
+    assert.match(err, /refused a whole-suite plan::unit: every one of the 5 test file\(s\) selected \(5 test file\(s\) reach a changed symbol/);
     assert.equal(out, "");
   }
 });

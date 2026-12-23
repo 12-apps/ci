@@ -128,9 +128,12 @@ test("the distance cut's dropped list stays in the lane's own plan", () => {
   const distance = { maxSteps: 3, applied: true, why: "far", dropped: { "tests/integration/far.integration.test.ts": 4 } };
   const dir = mkdtempSync(join(tmpdir(), "real-postgres-distance-"));
   const [plan, out] = [join(dir, "plan.json"), join(dir, "postgres.json")];
-  writeFileSync(plan, JSON.stringify(planOf([RACE, OTHER], { distance })));
+  writeFileSync(plan, JSON.stringify({ ...planOf([RACE, OTHER]), counts: { selected: 2, shardTotal: 2, dropped: 1 }, distance }));
   const run = spawnSync("node", [cli, "--plan", plan, "--suffixes", SUFFIX, "--out", out], { encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "" } });
   assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(readFileSync(plan, "utf8")).distance, distance);
-  assert.ok(!("distance" in JSON.parse(readFileSync(out, "utf8"))));
+  const [rest, postgres] = [plan, out].map((file) => JSON.parse(readFileSync(file, "utf8")));
+  assert.deepEqual(rest.distance, distance);
+  assert.equal(rest.counts.dropped, 1);
+  assert.ok(!("distance" in postgres));
+  assert.deepEqual(postgres.counts, { selected: 1, shardTotal: 1 });
 });

@@ -676,9 +676,10 @@ trades coverage for time: a dropped test can go red only in the full run on the
 default branch, so set it only on a lane that has one.
 
 **The distance** is the shortest number of import steps from any starting point,
-along the edges the selection really followed. A changed file is at 0, and so
-are an entry a route names, a file whose imports cannot be resolved, a changed
-catalog and a changed test. A test importing a changed file directly is at 1. A
+along the edges the selection really followed. A changed file whose edit
+has an effect is at 0 (a comment-only edit starts nothing), and so are an entry
+a route names, a file whose imports cannot be resolved, a changed catalog and a
+changed test. A test importing a changed file directly is at 1. A
 deferred import is one step, then the importer's own edges, whether or not the
 test names the page. It is not the length of the test's `reasons` chain, which
 records the first way the test was found.

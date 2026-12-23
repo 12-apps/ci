@@ -535,7 +535,8 @@ on:
           A pull request label that lets the unit and integration plans list a
           lane's whole inventory, which is otherwise refused on a pull request
           (the `whole-suite-label` input of `affected-plan`, future-pay
-          FUT-6250). Empty (default) refuses every whole plan, as before.
+          FUT-6250). Empty (default) refuses every whole plan, as before. The
+          label also turns a lane's distance cut off, on a plan of any size.
         type: string
         required: false
         default: ''

@@ -642,6 +642,7 @@ if (distance && result.mode === "narrowed") {
   result.reasons = Object.fromEntries(cut.tests.map((test) => [test, result.reasons[test]]));
   if (cut.tests.length === 0) {
     result.mode = "none";
+    result.whyBeforeCut = result.why;
     result.why = cut.distance.why;
   }
 }
@@ -733,7 +734,7 @@ function emit(plan) {
   if (approvedBy) {
     console.error(`::warning title=affected-plan runs a whole-suite plan::${lane}: the pull request carries \`${approvedBy}\`, so its whole plan runs (lib/whole-suite-label.mjs).`);
   } else if (whole && process.env.GITHUB_EVENT_NAME === "pull_request") {
-    const why = plan.mode === "full" ? plan.why : `every one of the ${plan.inventory} test file(s) selected (${plan.why})`;
+    const why = plan.mode === "full" ? plan.why : `every one of the ${plan.inventory} test file(s) selected (${plan.whyBeforeCut ?? plan.why})`;
     console.error(`::error title=affected-plan refused a whole-suite plan::${lane}: ${why} — map the path instead; the whole suite runs only on the default branch.`);
     process.exit(1);
   }
