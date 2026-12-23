@@ -183,6 +183,7 @@ for (const [what, code, tests] of [
   ["an export under a bare import", 'import { a } from "SPEC";\nimport "side-effect";\nexport const f = () => a();\n', ["src/f.test.ts"]],
   ["an export under two imports on one line", 'import { a } from "SPEC"; import { z } from "z";\nexport const f = () => a();\n', ["src/f.test.ts"]],
   ["an erased type list", 'import { a } from "SPEC";\ntype T = string;\nexport type { T };\nexport type {\n  T as U,\n};\nexport const f = () => a();\n', ["src/f.test.ts"]],
+  ["an `export` alone on its line, with no semicolon after it", 'import { a } from "SPEC"\nG\nexport\nfunction f() {\n  return a()\n}\n', ["src/f.test.ts", "src/g.test.ts"]],
   ["an export list with no semicolon at the end", 'import { a } from "SPEC";\nG\nexport {\n  a as f\n}', ["src/f.test.ts"]],
 ])
   test(`${what} beside another export keeps the tests of what it exports`, () => {
@@ -225,7 +226,8 @@ test("a load-time read is found whichever import statement comes first", () => {
   const lines = ['import { a } from "@pkg/x";', 'import { b } from "@pkg/x";'];
   for (const imports of [lines, [...lines].reverse()]) {
     const files = twoHops(`${imports.join("\n")}\nfunction later() {\n  return a();\n}\nconst table = b();\n`);
-    files["src/mid.ts"] = files["src/mid.ts"].replace('import { f } from "./m"', 'import "./m"').replace("f()", "1");
+    // `mid` binds a name neither export reads: a bare import would reach both tests by itself.
+    files["src/mid.ts"] = files["src/mid.ts"].replace("f()", "1") + "export const unread = () => f;\n";
     assert.deepEqual(bump(files, ["src/m.ts#@pkg/x:a,b"]).tests, ["src/other.test.ts", "src/uses.test.ts"]);
   }
 });
