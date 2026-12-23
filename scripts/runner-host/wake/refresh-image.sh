@@ -401,7 +401,7 @@ for pool in "${pools[@]}"; do
     # Nothing of the first fleet's may leak in: every setting the pool's scaler
     # does not state falls back to deploy.sh's default, as a hand deploy would.
     while read -r name; do unset "$name"; done < <(printf '%s\n' "$settings" | sed -n 's/^export \([A-Z_]*\)=.*/\1/p')
-    unset SETTLE_SECONDS HOST_LABELS HOST_SLOTS WEBHOOK_SECRET_PARAMETER
+    unset SETTLE_SECONDS HOST_LABELS HOST_SLOTS HOST_SHARE_LABELS HOST_SHARE_SLOTS HOST_SHARE_CHECK WEBHOOK_SECRET_PARAMETER
     eval "${pool_settings[$kind]}"
     # The pool's webhook is the one its owner made by hand: never touched here.
     AMI_ID="$ami" WAKE_SECRET_FILE="$work/${kind}-secret" AWS_REGION="$region" FUNCTION_NAME="$pool_fn" CREATE_WEBHOOK=0 \

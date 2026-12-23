@@ -68,6 +68,12 @@
 # start (supervisor.sh). It must equal SLOTS_PER_HOST, the scaler's count. A
 # medium pool (README "A medium pool") sets it when its slots per host differ
 # from the image's; unset, the user data is what it was before this setting.
+# HOST_SHARE_LABELS (unset: off), HOST_SHARE_SLOTS (unset: supervisor.sh's
+# default, slot 1) and HOST_SHARE_CHECK (unset: 1, the queue is read): an idle
+# slot of this fleet's hosts also takes the jobs of these labels (FUT-6459,
+# README "An idle main slot takes light and medium jobs"). Each one set writes
+# its CI_RUNNER_SHARE_* line into /etc/ci-runner/env at boot; unset, the user
+# data is what it was before these settings. Only the main pool sets them.
 # WEBHOOK_SECRET_PARAMETER (unset): an SSM SecureString in AWS_REGION that holds
 # the webhook's secret, created by hand with the webhook itself. The scaler
 # reads it at run time and the function's configuration never holds it; the
@@ -132,6 +138,15 @@ if [[ -n "$host_labels" ]]; then
   [[ "$host_labels" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || { echo "deploy: HOST_LABELS must be comma-separated runner labels, got '${host_labels}'" >&2; exit 1; }
   [[ ",${host_labels}," == *",${label},"* ]] || { echo "deploy: HOST_LABELS '${host_labels}' must include RUNNER_LABEL '${label}', or no host would take this fleet's jobs" >&2; exit 1; }
 fi
+host_share_labels="${HOST_SHARE_LABELS:-}" host_share_slots="${HOST_SHARE_SLOTS:-}" host_share_check="${HOST_SHARE_CHECK:-}"
+if [[ -n "$host_share_labels" ]]; then
+  [[ "$host_share_labels" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || { echo "deploy: HOST_SHARE_LABELS must be comma-separated runner labels, got '${host_share_labels}'" >&2; exit 1; }
+  [[ ",${host_share_labels}," != *",${label},"* ]] || { echo "deploy: HOST_SHARE_LABELS '${host_share_labels}' must not include RUNNER_LABEL '${label}': the hosts register with it already" >&2; exit 1; }
+elif [[ -n "$host_share_slots$host_share_check" ]]; then
+  echo "deploy: HOST_SHARE_SLOTS and HOST_SHARE_CHECK need HOST_SHARE_LABELS, the labels to share" >&2; exit 1
+fi
+[[ -z "$host_share_slots" || "$host_share_slots" =~ ^(all|[1-9][0-9]?(,[1-9][0-9]?)*)$ ]] || { echo "deploy: HOST_SHARE_SLOTS must be all or comma-separated slot numbers, got '${host_share_slots}'" >&2; exit 1; }
+[[ -z "$host_share_check" || "$host_share_check" =~ ^[01]$ ]] || { echo "deploy: HOST_SHARE_CHECK must be 0 or 1, got '${host_share_check}'" >&2; exit 1; }
 secret_param="${WEBHOOK_SECRET_PARAMETER:-}"
 app_id="${APP_ID:-}"
 app_key_param=""
@@ -176,11 +191,21 @@ labels_cmd=""
 #    count than the image was built with. Without it the image's count stands.
 slots_cmd=""
 [[ -n "${host_slots:-}" ]] && slots_cmd="  - [sh, -c, \"sed -i 's/^CI_RUNNER_SLOTS=.*/CI_RUNNER_SLOTS=${host_slots}/' /etc/ci-runner/env\"]"
-# On the store's line, so the user data of a fleet without HOST_LABELS or
-# HOST_SLOTS is byte for byte what it was.
+#  - the shared labels, only with HOST_SHARE_*: the image has no such lines,
+#    so each is dropped and appended (FUT-6459). Without them nothing is written.
+share_cmd=""
+share_line() { # <variable> <value>
+  printf "  - [sh, -c, \"sed -i '/^%s=/d' /etc/ci-runner/env; echo %s=%s >> /etc/ci-runner/env\"]" "$1" "$1" "$2"
+}
 nl=$'\n'
+[[ -n "${host_share_labels:-}" ]] && share_cmd="$(share_line CI_RUNNER_SHARE_LABELS "$host_share_labels")"
+[[ -n "${host_share_slots:-}" ]] && share_cmd+="${nl}$(share_line CI_RUNNER_SHARE_SLOTS "$host_share_slots")"
+[[ -n "${host_share_check:-}" ]] && share_cmd+="${nl}$(share_line CI_RUNNER_SHARE_CHECK "$host_share_check")"
+# On the store's line, so the user data of a fleet without HOST_LABELS,
+# HOST_SLOTS or HOST_SHARE_* is byte for byte what it was.
 [[ -z "$labels_cmd" ]] || store_cmd+="${store_cmd:+$nl}${labels_cmd}"
 [[ -z "$slots_cmd" ]] || store_cmd+="${store_cmd:+$nl}${slots_cmd}"
+[[ -z "$share_cmd" ]] || store_cmd+="${store_cmd:+$nl}${share_cmd}"
 user_data=$(base64 -w0 <<UD
 #cloud-config
 bootcmd:
