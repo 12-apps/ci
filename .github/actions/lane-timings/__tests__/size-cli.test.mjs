@@ -117,3 +117,11 @@ test("a leg priced past the target is named, whatever set the count", () => {
   const { log } = run({ mode: "full", enumerated: true, tests: ["huge", "x"] }, { concurrency: 1, files: { huge: 900, x: 10 } }, ["--max-shards", "8"]);
   assert.match(log, /::warning title=legs past the target \(t\)::leg \d ~15m00s priced past 10m00s; largest item huge/);
 });
+
+test("sizing keeps the plan's distance cut", () => {
+  const distance = { maxSteps: 3, applied: true, why: "far", dropped: { z: 4 } };
+  const { plan, outputs } = run({ mode: "narrowed", tests: ["a"], counts: { selected: 1, dropped: 1, shardTotal: 1 }, distance }, { files: { a: 5 } });
+  assert.equal(outputs.sized, "true");
+  assert.deepEqual(plan.distance, distance);
+  assert.equal(plan.counts.dropped, 1);
+});

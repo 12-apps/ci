@@ -347,6 +347,7 @@ the barrel does.
 | `lanes.<name>.ignore` | added to the repo-wide `ignore` for this lane only — never subtracted. Prisma migrations are the case: they decide what integration runs against a real database and cannot reach a unit test, which mocks the client |
 | `lanes.<name>.roots` | directories to build the graph over |
 | `lanes.<name>.test` / `.exclude` | which files are this lane's tests |
+| `lanes.<name>.distance` | drop the selected tests more than `maxSteps` import steps from the change ([below](#distance-cut-distance)). Absent: no cut |
 
 A route whose command fails, or prints nothing, leaves its paths **unclassified**
 rather than routed-to-nothing. A silent empty there would skip exactly the tests
@@ -661,6 +662,59 @@ edges, so an edit to them selects as before.
 An import passed straight to a call (`lazyRoute(import("./x"))`) loads eagerly
 and is never deferred, and neither is a wrapper the lane does not name. The
 plan's reasons mark each deferred hop: `(deferred — the test names …)`.
+
+### Distance cut (`distance`)
+
+```json
+"integration": {
+  "distance": { "maxSteps": 3, "fullReach": ["^packages/[^/]+/prisma/migrations/"] }
+}
+```
+
+Drops every selected test more than `maxSteps` import steps from the change. It
+trades coverage for time: a dropped test can go red only in the full run on the
+default branch, so set it only on a lane that has one.
+
+**The distance** is the shortest number of import steps from any starting point,
+along the edges the selection really followed. A changed file is at 0, and so
+are an entry a route names, a file whose imports cannot be resolved, a changed
+catalog and a changed test. A test importing a changed file directly is at 1. A
+deferred import is one step, then the importer's own edges, whether or not the
+test names the page. It is not the length of the test's `reasons` chain, which
+records the first way the test was found.
+
+**Never cut:**
+
+- a plan where any changed path matches a `fullReach` pattern. The patterns read
+  the raw diff: ignored and deleted paths, and both sides of a rename;
+- a pull request carrying the `whole-suite-label`, whatever its plan's size;
+- a test whose distance is not known;
+- a plan that is not `narrowed`.
+
+The whole-suite refusal judges the selection before the cut, so a plan refused
+without the setting is refused with it. When every test is dropped the plan is
+`none`, with no shard.
+
+A bad setting fails the plan and exits 1: `maxSteps` missing or not a whole
+number >= 0, `fullReach` not an array of strings, a pattern that does not
+compile, an unknown key, or a `gherkin` block on the same lane (its caller runs
+`gherkin.features`, which the cut does not reach).
+
+The plan document records the cut, and the log and the job summary print it in
+one line:
+
+```jsonc
+"counts": { "selected": 37, "dropped": 2 },
+"distance": {
+  "maxSteps": 3,
+  "applied": true,            // false when nothing may be cut; `why` says what kept it
+  "why": "2 of 39 selected test(s) are more than 3 import step(s) from the change",
+  "dropped": { "tests/integration/far.test.ts": 4, "tests/integration/farther.test.ts": 6 }
+}
+```
+
+`tests`, `reasons` and `inputs` hold the kept tests only; `counts.tests` and
+`affectedSymbols` still describe the whole selection.
 
 ### Declared computed imports (`declaredImports`)
 

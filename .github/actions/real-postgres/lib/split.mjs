@@ -68,6 +68,7 @@ export function splitPlan(plan, isPostgres) {
   const postgres = {
     ...plan,
     lane: `${plan.lane ?? "integration"}-postgres`,
+    distance: undefined, // the lane's dropped list stays in the lane's own plan
     counts: { ...(plan.counts ?? {}), selected: moved.length, shardTotal: moved.length === 0 ? 0 : 1 },
     tests: moved,
     reasons: pick(plan.reasons, (key) => movedSet.has(key)),

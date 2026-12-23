@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { changedKeys, keyedUse, passesKeysThrough } from "./catalogs.mjs";
+import { importSteps } from "./distance.mjs";
 import { boundOf, changedDeclarations, declarationsOf, exportedNames, reachableExports, spread, withinFile } from "./exports-dataflow.mjs";
 import { inertClass, inertDeclaration, isBuiltin, loadsCleanly, moduleExports, narrowModuleContext, topLevelUnits, typeOnlyEdit } from "./module-context.mjs";
 import { buildGraph, EXTENSIONS, listSourceFiles, loadPackages, parseImports, scan } from "./modules.mjs";
@@ -568,6 +569,14 @@ export function selectAffected(options) {
     deferredCalls.length > 0 && record.dynamic && !record.glob && Boolean(record.wrapper) &&
     deferredCalls.includes(record.wrapper);
   const deferredHits = [];
+  // Every edge followed, for the import-step distance (distance.mjs). `via`
+  // cannot answer that: it keeps the FIRST way a file was found, not the
+  // shortest, and knows nothing of an edge into a file already wholly affected.
+  const hops = new Map(); // file -> Set<importer>
+  const follow = (from, to) => {
+    if (!hops.has(from)) hops.set(from, new Set());
+    hops.get(from).add(to);
+  };
   // Catalog keys (catalogs.mjs) travel beside the ordinary taint, never inside
   // it: `keyed` maps a file to the keys it carries and the exports that carry
   // them (`"*"` for a declared catalog that hands its pack on, the re-exported
@@ -588,6 +597,9 @@ export function selectAffected(options) {
       if (!newEffect) {
         // Nothing here can observe it: the chain genuinely ends at this file.
         if (next !== "*" && next.size === 0) return;
+      }
+      follow(current, file);
+      if (!newEffect) {
         // Already knew everything this hop carries — re-queueing would not add.
         if (previous === "*" || (next !== "*" && previous && [...next].every((n) => previous.has(n)))) return;
       }
@@ -595,6 +607,7 @@ export function selectAffected(options) {
       requeue(file, current, record);
     };
     const carry = (file, keys, names, current, record) => {
+      follow(current, file);
       const held = keyed.get(file);
       const grows = !held || [...keys].some((k) => !held.keys.has(k)) ||
         (held.names !== "*" && (names === "*" || [...names].some((n) => !held.names.has(n))));
@@ -625,10 +638,14 @@ export function selectAffected(options) {
         }
         if (ordinary === null && keyedBound.length === 0) continue;
         if (isDeferred(record)) {
+          follow(current, file);
           deferredHits.push({ page: current, importer: file, record });
           continue;
         }
-        if (aff.get(file) === "*" && (!evaluationEffect || effects.has(file))) continue;
+        if (aff.get(file) === "*" && (!evaluationEffect || effects.has(file))) {
+          follow(current, file);
+          continue;
+        }
         const source = headSourceOf(file);
 
         // Keys first: a declared catalog that hands the pack on carries them;
@@ -725,6 +742,8 @@ export function selectAffected(options) {
     if (!evaluationEffect && ordinary !== "*" && record.reads && !record.reads.some((n) => ordinary.has(n))) return "none";
     return deferredScope(file, source, record.line);
   };
+  // A changed test is 0 steps away even when its own edit seeded nothing.
+  const seeds = new Set([...affected.keys(), ...catalogKeys.keys(), ...changed.filter(isTest)]);
   walk(affected, moduleEffects, via, [...affected.keys(), ...catalogKeys.keys()], keyed); // includes the blind files seeded above
 
   // ── deferred edges, resolved per test ────────────────────────────────────
@@ -789,6 +808,8 @@ export function selectAffected(options) {
     reasons,
     symbols: symbolReport,
     affected,
+    // file -> import steps from the nearest seed; not part of the plan document.
+    steps: importSteps(seeds, hops),
     // entry -> the changed non-source paths that routed to it, so a reviewer
     // can see WHY a file nobody edited is seeded as fully changed.
     routes: routeReport,

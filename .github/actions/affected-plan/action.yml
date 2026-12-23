@@ -167,6 +167,10 @@ runs:
           echo "**$(jq -r .mode "$PLAN")** — $(jq -r .why "$PLAN")"
           echo
           echo "\`$(jq -r '.tests | length' "$PLAN")\` test file(s) · \`$(jq -r .counts.shardTotal "$PLAN")\` shard(s)"
+          # The text of lib/distance.mjs distanceLine; a test compares the two.
+          jq -r --arg lane "$LANE" 'if .distance == null then empty
+            elif .distance.applied then "\n\($lane): distance cut at \(.distance.maxSteps) step(s) — \(.counts.selected) of \(.counts.selected + .counts.dropped) test(s) kept, \(.counts.dropped) dropped (list in the plan artifact)"
+            else "\n\($lane): distance cut not applied — \(.distance.why)" end' "$PLAN"
           if [ "$(jq -r '.tests | length' "$PLAN")" -gt 0 ]; then
             echo
             echo "<details><summary>Selected tests</summary>"

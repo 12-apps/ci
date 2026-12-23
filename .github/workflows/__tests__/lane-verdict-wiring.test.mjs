@@ -238,4 +238,17 @@ for (const lane of LANES) {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test(`${lane}: the whole-suite label's approval joins the key, and its absence leaves the key alone`, () => {
+    // A labelled plan is never cut by distance: a cut run's green must not answer for it.
+    const step = fingerprintStep(lane);
+    assert.match(step, /WHOLE_SUITE_ID: \$\{\{ inputs\.affected-plan-whole-suite-label != '' && contains\(github\.event\.pull_request\.labels\.\*\.name, inputs\.affected-plan-whole-suite-label\)/);
+    const at = step.indexOf("lane=\"$(printf '");
+    const script = `${step.slice(at, step.indexOf("cut -c1-16)\"", at))}cut -c1-16)"\nprintf '%s' "$lane"`;
+    const base = { EXECUTION_ID: "e", LANE_VARS: "{}", LANE_NODE: "24", LANE_PRE: "p", LANE_CMD: "c", FP_CMD: "f", BASE_SHA: "b", MERGE_BASE: "m", STACK_BASE_SHA: "", PLAN_CMD: "", PLAN_CONFIG: "x", POSTGRES_ID: "" };
+    const keyOf = (id) => spawnSync("bash", ["-c", script], { encoding: "utf8", env: { PATH: process.env.PATH, ...base, WHOLE_SUITE_ID: id } }).stdout;
+    const before = ["ci-lane-v2", "e", "{}", "24", "p", "c", "f", "b", "m", "", "", "x", ""].map((v) => `${v}\0`).join("");
+    assert.equal(keyOf(""), createHash("sha256").update(before).digest("hex").slice(0, 16));
+    assert.notEqual(keyOf("whole"), keyOf(""));
+  });
 }
