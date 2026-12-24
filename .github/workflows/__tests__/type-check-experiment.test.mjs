@@ -35,6 +35,11 @@ test("Type Check carries the run's experiment in its job environment", () => {
   assert.match(jobBlock(source, "changes").join("\n"), /^ {6}experiment: \$\{\{ steps\.experiment\.outputs\.experiment \}\}$/m);
 });
 
+test("Type Check carries every experiment of the run beside it", () => {
+  assert.ok(jobEnv(source, "type-check").includes("      CI_EXPERIMENTS: ${{ needs.changes.outputs.experiments }}"));
+  assert.match(jobBlock(source, "changes").join("\n"), /^ {6}experiments: \$\{\{ steps\.experiment\.outputs\.experiments \}\}$/m);
+});
+
 test("the contract goes red when the line is gone or moves to one step", () => {
   assert.ok(!jobEnv(source.replace(`${LINE}\n`, ""), "type-check").includes(LINE));
   const step = "      - name: Pre-typecheck setup\n";
