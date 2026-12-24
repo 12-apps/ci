@@ -621,17 +621,18 @@ static:
 tests:
   uses: 12-apps/ci/.github/workflows/monorepo-tests.yml@v2
   with:
-    generated-artifact: ${{ needs.static.outputs.experiment == 'hand-over' && '.github/db-client-artifact.json' || '' }}
+    generated-artifact: ${{ needs.static.outputs.generated-artifact }}   # '' when this run hands nothing over
 ```
 
-`package-gates.yml` and `nextjs-prod-smoke.yml` take the same input, and a job
+`package-gates.yml`, `nextjs-prod-smoke.yml` and `quality.yml` take the same input, and a job
 of your own can call the action after its install:
 
 ```yaml
 - uses: 12-apps/ci/.github/actions/generated-artifact@v2
   continue-on-error: true
   timeout-minutes: 2
-  with: { mode: restore, descriptor: .github/db-client-artifact.json }
+  if: needs.static.outputs.generated-artifact != ''
+  with: { mode: restore, descriptor: '${{ needs.static.outputs.generated-artifact }}' }
 ```
 
 A restore leaves a receipt, and **your generate step decides**: it must ask

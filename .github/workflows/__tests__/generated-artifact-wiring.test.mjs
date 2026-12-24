@@ -12,6 +12,7 @@ const USES = "uses: 12-apps/ci/.github/actions/generated-artifact@v2";
 const MISS = "steps.lane-verdict.outputs.hit != 'true'";
 const NOT_EMPTY = "steps.green.outputs.empty != 'true'";
 const ON = "inputs.generated-artifact != ''";
+const DECIDED = "needs.changes.outputs.generated-artifact != ''";
 
 /** A job's steps, each as its trimmed lines, comments and blanks dropped. */
 function steps(text, job) {
@@ -36,6 +37,7 @@ const consumers = [
   ["monorepo-tests.yml", "integration-tests", "Pre-integration setup", [ON]],
   ["monorepo-tests.yml", "integration-postgres", "Pre-integration setup", [ON]],
   ["package-gates.yml", "gates", "Pre-command", [ON, MISS]],
+  ["quality.yml", "e2e-reliability", "Pre-e2e setup", [ON, "steps.changed-specs.outputs.any == 'true'"]],
   ["nextjs-prod-smoke.yml", "smoke", "Pre-command", [ON, "steps.probe.outputs.present == 'true'"]],
 ];
 
@@ -82,9 +84,7 @@ test("Type Check publishes right after its generate, and only when asked", () =>
   assert.equal(nameOf(all[at - 1]), "Pre-typecheck setup");
   assert.equal(nameOf(all[at + 1]), "Restore turbo cache");
   assert.equal(conditionOf(all[at]), [
-    ON,
-    "(inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == needs.changes.outputs.experiment)",
-    "strategy.job-index == 0", MISS, NOT_EMPTY,
+    DECIDED, "strategy.job-index == 0", MISS, NOT_EMPTY,
   ].join(" && "));
   assert.ok(all[at].includes("mode: produce"));
   assert.ok(all[at].includes("continue-on-error: true"));
@@ -95,12 +95,21 @@ test("off, Type Check is the job it was: one skipped step, and nothing else read
   const all = steps(read("monorepo-static.yml"), "type-check");
   assert.deepEqual(all.filter((s) => !isOurs(s)).map(nameOf), TYPE_CHECK);
   // Skipped, not a no-op: a false `if:` starts no process and downloads nothing the job waits for.
-  assert.ok(conditionOf(all.find(isOurs)).startsWith(`${ON} && `));
+  assert.ok(conditionOf(all.find(isOurs)).startsWith(`${DECIDED} && `));
   // No other step, key, command or environment line of the job mentions it.
   const rest = all.filter((s) => !isOurs(s)).flat().join("\n");
   assert.doesNotMatch(rest, /generated-artifact/);
   // No step reads an output of ours: it has no id to be read by.
   assert.ok(!all.find(isOurs).some((l) => l.startsWith("id:")));
+});
+
+test("one line decides for the run: the input, unless the caller named another experiment", () => {
+  const text = read("monorepo-static.yml");
+  const decision = "(inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == steps.experiment.outputs.experiment) && inputs.generated-artifact || ''";
+  assert.ok(text.includes(`\n      generated-artifact: \${{ ${decision} }}\n`));
+  assert.ok(text.includes("\n        value: ${{ jobs.changes.outputs.generated-artifact }}\n"));
+  const readers = text.split("\n").filter((l) => l.includes("inputs.generated-artifact"));
+  assert.equal(readers.length, 1, "no second place compares the experiment");
 });
 
 test("no other job of the tier takes part", () => {
@@ -110,7 +119,7 @@ test("no other job of the tier takes part", () => {
 });
 
 test("the inputs are optional and off by default", () => {
-  const files = ["monorepo-static.yml", "monorepo-tests.yml", "package-gates.yml", "nextjs-prod-smoke.yml"];
+  const files = ["monorepo-static.yml", "monorepo-tests.yml", "package-gates.yml", "nextjs-prod-smoke.yml", "quality.yml"];
   for (const file of files) {
     const block = /\n {6}generated-artifact:\n([\s\S]*?)\n {6}\S/.exec(read(file));
     assert.ok(block, file);

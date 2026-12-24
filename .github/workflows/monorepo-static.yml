@@ -271,7 +271,8 @@ on:
           Publish only in runs of this CI experiment (`experiments-file`): a
           caller cannot switch this tier with the `experiment` output, which
           the tier itself produces. Empty (the default) publishes in every run
-          that sets `generated-artifact`.
+          that sets `generated-artifact`. The later tiers read the outcome from
+          the `generated-artifact` output.
         type: string
         required: false
         default: ''
@@ -521,6 +522,13 @@ on:
           `contains(needs.<job>.outputs.experiments, ',<name>,')`. Type Check's
           commands can read it from `CI_EXPERIMENTS` in the job's environment.
         value: ${{ jobs.changes.outputs.experiments }}
+      generated-artifact:
+        description: >-
+          The `generated-artifact` input when this run hands the folder over,
+          or '' when it does not (the input is empty, or the run is not in
+          `generated-artifact-experiment`). Pass it as it is to the
+          `generated-artifact` input of the later tiers.
+        value: ${{ jobs.changes.outputs.generated-artifact }}
 
 # Least-privilege, enforced at the source: the default is the read-only floor,
 # and the two jobs that need more declare it themselves.
@@ -606,6 +614,9 @@ jobs:
       experiment: ${{ steps.experiment.outputs.experiment }}
       experiment-digit: ${{ steps.experiment.outputs.digit }}
       experiments: ${{ steps.experiment.outputs.experiments }}
+      # The only place that decides whether this run hands the folder over:
+      # Type Check and every later job read this output.
+      generated-artifact: ${{ (inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == steps.experiment.outputs.experiment) && inputs.generated-artifact || '' }}
     steps:
       # Which CI experiment this run is in. First, and before the checkout: it
       # reads only the API (the registry on the default branch, the run's
@@ -1397,13 +1408,13 @@ jobs:
       # publishes: the artifact name is one per run. Skipped, not a no-op, when
       # the caller did not opt in or this run is another experiment's.
       - name: Publish the generated folder
-        if: ${{ inputs.generated-artifact != '' && (inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == needs.changes.outputs.experiment) && strategy.job-index == 0 && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
+        if: ${{ needs.changes.outputs.generated-artifact != '' && strategy.job-index == 0 && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
         continue-on-error: true
         timeout-minutes: 3
         uses: 12-apps/ci/.github/actions/generated-artifact@v2
         with:
           mode: produce
-          descriptor: ${{ inputs.generated-artifact }}
+          descriptor: ${{ needs.changes.outputs.generated-artifact }}
 
       # RESTORE ONLY — the save is a separate, conditional step below.
       #
