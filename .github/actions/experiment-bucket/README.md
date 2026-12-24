@@ -50,8 +50,9 @@ do not touch each other can share them (future-pay FUT-6297):
   It never changes the digit answer.
 
 Each group answers `control`, `idle` (a slot nobody holds), `off` (its
-experiment is switched off), `invalid`, or the experiments joined by `+`. Only
-`control` runs are the group's control side.
+experiment is switched off), `invalid`, or the experiments joined by `+`.
+`control` and `idle` runs got no change from the group: a reader may compare
+with both, but only over dates when the same slots were idle.
 
 ## Outputs and log line
 

@@ -657,8 +657,8 @@ alone:
 runs-on: ${{ contains(needs.static.outputs.experiments, ',ts7,') && vars.CI_MEDIUM_RUNNER || vars.CI_LIGHT_RUNNER }}
 ```
 
-The log line gains ` groups="<group>:<answer>"` when a group drew the run. Only
-runs answered `control` are that group's control side.
+The log line gains ` groups="<group>:<answer>"` when a group drew the run. The
+answers `control` and `idle` (a slot nobody holds) mean the group changed nothing.
 
 ### Replaying last run's failures first — the retry gate (opt-in)
 
