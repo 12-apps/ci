@@ -239,8 +239,8 @@ A host's disk is read lazily from the image's snapshot: ~116 MiB/s the first
 time a block is touched, measured on a fresh host (2026-09-25). So the store
 is kept to what a linux-x64 runner installs — the list leaves out every other
 platform's native binary, 2.9 GB of future-pay's 4.4 GB — and
-`ci-runner-prewarm.service` reads it once at boot, while the runner registers
-and the first job checks out, instead of in that job's `pnpm install`.
+`ci-runner-prewarm.service` reads it once, as soon as the first job container
+has started, instead of in that job's `pnpm install`.
 
 **The store is off by default (`deploy.sh` `PNPM_STORE=off`).** Measured on
 future-pay's jobs on 2026-09-25, the mounted store made installs slower, not
@@ -282,7 +282,29 @@ the caller's lockfile (`pnpm-store-packages.mjs`, minus `@12-apps/state-api`, th
 `prepare-golden.sh` bakes those packages into `/var/lib/ci-runner/pnpm-store`.
 A slot's empty store is `cp -al` of it (`CI_RUNNER_PNPM_SEED`): the same
 filesystem, so nothing is copied, and the first job on a host reuses it too.
-`ci-runner-prewarm.service` reads it at boot, off the jobs' path.
+
+**The image carries each slot's copy (FUT-8910).** Made at a host's first
+start, the copy read every inode of the store from a disk that is slow on first
+touch, while the prewarm read the same disk. A first job then waited about 61 s
+from registration to its first step, against 23 s before the store. So:
+
+- `prepare-golden.sh` makes the copy for each slot, at
+  `/var/lib/ci-runner/slot-<n>-work/.pnpm-store`, through `supervisor.sh`'s
+  `CI_RUNNER_SEED_ONLY=1`. It replaces the copy of the image before.
+- A slot with no copy makes its own before its first container, as before: an
+  older image, more slots than the image was built with, a store emptied for its
+  size, or a slot that was running while its host was prepared by hand.
+- `slot-<n>.unused`, beside the work folder, marks a copy no job has had. The
+  size limit skips it, because `du` reads every inode too. The marker goes just
+  before the slot's first container starts, so the limit holds from the end of
+  that job on.
+- `ci-runner-prewarm.service` waits for `/run/ci-runner/container-started`,
+  which the supervisor writes when a job container has started. Nothing waits
+  for the prewarm, so a late first job delays no boot.
+
+The copies are hardlinks: the slots of a host and the image's store share each
+file, so a job that writes into a store file in place changes it for all of them
+until the host ends. This was already so when the host made the copies.
 
 **A slot keeps its checkouts' git objects too (FUT-6459).** With npm off the
 wire, the checkout was most of what a host downloads: 146 MB a job on 7 hosts

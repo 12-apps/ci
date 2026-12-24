@@ -58,6 +58,23 @@ if [[ -n "${PNPM_STORE_PACKAGES:-}" ]]; then
   "$here/../warm-pnpm-store.sh" "$PNPM_STORE_PACKAGES" /var/lib/ci-runner/pnpm-store
   sed -i '/^CI_RUNNER_PNPM_STORE=/d' /etc/ci-runner/env
   echo "CI_RUNNER_PNPM_STORE=/var/lib/ci-runner/pnpm-store" >> /etc/ci-runner/env
+  # Each slot's hardlink copy of it, so no host makes one before its first job
+  # (FUT-8910). refresh-image.sh holds the slots; on a host prepared by hand a
+  # running slot is left alone, since its job has that folder mounted, and it
+  # makes its copy at its first start.
+  for i in $(seq 1 "$slots"); do
+    if systemctl is-active --quiet "ci-runner@${i}.service"; then
+      echo "prepare-golden: slot ${i} is running; the image carries no store copy for it" >&2
+      continue
+    fi
+    (
+      set -a
+      . /etc/ci-runner/env
+      [[ ! -r /run/ci-runner-credential/token.env ]] || . /run/ci-runner-credential/token.env
+      set +a
+      CI_RUNNER_SEED_ONLY=1 /opt/ci-runner/supervisor.sh "$i"
+    )
+  done
 fi
 
 # The image is built here and nowhere else: the kit's weekly rebuild timer

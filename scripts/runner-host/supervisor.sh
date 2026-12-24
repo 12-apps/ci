@@ -397,6 +397,12 @@ store_max_mb="${CI_RUNNER_PNPM_KEEP_MAX_MB:-16000}"
 # stops (2026-12-10: 48 slot-1 jobs on 34 hosts), so a store filled by the
 # slot alone saved only a third of the downloads (FUT-6459).
 seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
+# The image carries that copy ready made (SEED_ONLY below, FUT-8910): made at a
+# host's first start, it read every inode from a disk that is slow on first
+# touch, and the first job waited about 38 s more. While this marker exists no
+# job has had the copy, so its size is not checked either: `du` reads the same
+# inodes. It sits outside the work folder, where no job can write it.
+unused="${data_dir}/slot-${slot}.unused"
 # ── the slot's git objects and actions (FUT-6459) ────────────────────────────
 # With npm off the wire, a job's checkout was the bulk of what a host downloads:
 # 146 MB a job on 7 hosts (89 jobs, 2026-12-16 20:30-20:55 UTC), against 108 MB
@@ -536,7 +542,7 @@ work_reset() {
   fi
   # A store past its cap starts again empty: the disk is the slot's too.
   local mb
-  [[ -d "$work/.pnpm-store" ]] || return 0
+  [[ -d "$work/.pnpm-store" && ! -e "$unused" ]] || return 0
   mb=$(du -sm "$work/.pnpm-store" 2>/dev/null | cut -f1) || true
   if [[ -n "$mb" ]] && (( mb > store_max_mb )); then
     log "pnpm store at ${mb} MB, over ${store_max_mb}: emptied"
@@ -806,17 +812,32 @@ run_one() {
   github_pin
   args+=("$image")
 
+  rm -f "$unused"   # from here on a job may write to the store
   if ! RUNNER_JITCONFIG="$1" docker "${args[@]}" >/dev/null; then
     fail "the job container did not start"
     return 1
   fi
+  touch "${state_dir}/container-started" || true   # ci-runner-prewarm.service waits for it
   live=1; phase=idle; job=""; job_started=""; save_state
   log "registered ${runner_name}; waiting for a job"
   watch_job
   live=0
 }
 
-# ── one-shot modes (install.sh / uninstall.sh / idle-stop.sh) ────────────────
+# ── one-shot modes (install.sh / uninstall.sh / idle-stop.sh / prepare-golden.sh) ──
+# SEED_ONLY: make this slot's copy of the image's store while the image is
+# built, in place of whatever an earlier image or job left, then exit.
+if [[ "${CI_RUNNER_SEED_ONLY:-}" == 1 ]]; then
+  trap - EXIT
+  (( keep_store )) || exit 0
+  umask 022
+  rm -rf "$work" "$unused"
+  mkdir -p "$work"
+  work_seed
+  [[ ! -d "$work/.pnpm-store" ]] || touch "$unused"
+  exit 0
+fi
+
 # RELEASE_WAITING: delete this slot's runner if it is still waiting, so the slot
 # can be stopped without killing a job. Exit 0 when nothing is left to lose
 # (released, or no runner), 3 when the runner has a job — GitHub answers 422
