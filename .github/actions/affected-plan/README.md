@@ -347,7 +347,7 @@ the barrel does.
 | `lanes.<name>.ignore` | added to the repo-wide `ignore` for this lane only — never subtracted. Prisma migrations are the case: they decide what integration runs against a real database and cannot reach a unit test, which mocks the client |
 | `lanes.<name>.roots` | directories to build the graph over |
 | `lanes.<name>.test` / `.exclude` | which files are this lane's tests |
-| `lanes.<name>.distance` | drop the selected tests more than `maxSteps` import steps from the change ([below](#distance-cut-distance)). Absent: no cut |
+| `lanes.<name>.distance` | drop the selected tests more than `maxSteps` import steps from the change, except the ones `keep` names ([below](#distance-cut-distance)). Absent: no cut |
 
 A route whose command fails, or prints nothing, leaves its paths **unclassified**
 rather than routed-to-nothing. A silent empty there would skip exactly the tests
@@ -667,7 +667,7 @@ plan's reasons mark each deferred hop: `(deferred — the test names …)`.
 
 ```json
 "integration": {
-  "distance": { "maxSteps": 3, "fullReach": ["^packages/[^/]+/prisma/migrations/"] }
+  "distance": { "maxSteps": 3, "fullReach": ["^packages/[^/]+/prisma/migrations/"], "keep": ["^tests/guards/"] }
 }
 ```
 
@@ -689,6 +689,9 @@ records the first way the test was found.
 - a plan where any changed path matches a `fullReach` pattern. The patterns read
   the raw diff: ignored and deleted paths, and both sides of a rename;
 - a pull request carrying the `whole-suite-label`, whatever its plan's size;
+- a selected test whose path matches a `keep` pattern, at any distance. It is for
+  a test that checks a whole registry, route table or tree, and so sits far from
+  everything it guards. `keep` never adds a test the selection does not hold;
 - a test whose distance is not known;
 - a plan that is not `narrowed`.
 
@@ -697,7 +700,7 @@ without the setting is refused with it. When every test is dropped the plan is
 `none`, with no shard.
 
 A bad setting fails the plan and exits 1: `maxSteps` missing or not a whole
-number >= 0, `fullReach` not an array of strings, a pattern that does not
+number >= 0, `fullReach` or `keep` not an array of strings, a pattern that does not
 compile, an unknown key, or a `gherkin` block on the same lane (its caller runs
 `gherkin.features`, which the cut does not reach).
 

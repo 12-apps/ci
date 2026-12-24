@@ -211,6 +211,31 @@ test("full reach: a changed, a deleted or a renamed path that matches keeps the 
   assert.equal(miss.plan.distance.applied, true, "a pattern no changed path matches cuts as usual");
 });
 
+test("keep: a far test that matches stays at any distance, and the others are dropped", () => {
+  const { code, plan, err, out } = run({ distance: { maxSteps: 2, keep: ["^nothing$", String.raw`^src/s5\.test\.ts$`] }, lane: { skipGreen: { globals: [] } } });
+  assert.equal(code, 0, err);
+  assert.deepEqual(plan.tests, S(1, 2, 5));
+  assert.deepEqual(plan.distance, {
+    maxSteps: 2,
+    applied: true,
+    why: "3 of 5 selected test(s) are more than 2 import step(s) from the change; 1 of them match a keep pattern",
+    dropped: { "src/s3.test.ts": 3, "src/s4.test.ts": 4 },
+  });
+  assert.equal(plan.counts.dropped, 2);
+  assert.deepEqual(Object.keys(plan.reasons), S(1, 2, 5));
+  assert.deepEqual(Object.keys(plan.inputs), S(1, 2, 5), "a kept test has its input hash");
+  assert.match(out, /^count=3$/m);
+  assert.match(err, /distance cut at 2 step\(s\) — 3 of 5 test\(s\) kept, 2 dropped/);
+});
+
+test("keep adds no test to the selection, and changes nothing when no far test matches", () => {
+  const plain = run({ distance: { maxSteps: 3 } });
+  // One test nothing selected, one that is near anyway.
+  const { plan } = run({ distance: { maxSteps: 3, keep: [String.raw`^src/other\.test\.ts$`, String.raw`^src/s1\.test\.ts$`] } });
+  assert.deepEqual(plan.tests, S(1, 2, 3));
+  assert.deepEqual({ ...plan, base: null }, { ...plain.plan, base: null });
+});
+
 test("a pull request carrying the whole-suite label is not cut, on a plan of any size", () => {
   const labelled = run({ distance: { maxSteps: 1 }, event: "pull_request", label: "whole" });
   assert.deepEqual(labelled.plan.tests, S(1, 2, 3, 4, 5));
@@ -278,6 +303,10 @@ test("an invalid setting fails the plan with its reason, before any plan is writ
     [{ maxSteps: 3, fullReach: null }, /fullReach must be an array/],
     [{ maxSteps: 3, fullReach: [1] }, /fullReach must be an array/],
     [{ maxSteps: 3, fullReach: ["("] }, /fullReach pattern does not compile/],
+    [{ maxSteps: 3, keep: "^src/" }, /distance\.keep must be an array/],
+    [{ maxSteps: 3, keep: null }, /distance\.keep must be an array/],
+    [{ maxSteps: 3, keep: [1] }, /distance\.keep must be an array/],
+    [{ maxSteps: 3, keep: ["("] }, /distance\.keep pattern does not compile/],
     [{ maxSteps: 3, fullreach: [] }, /unknown key\(s\): fullreach/],
   ];
   for (const [distance, reason] of cases) {
@@ -294,7 +323,7 @@ test("an invalid setting fails the plan with its reason, before any plan is writ
 
 test("a test whose distance is not known is kept, and never listed", () => {
   const { tests, distance } = cutByDistance({
-    setting: { maxSteps: 1, fullReach: [] },
+    setting: { maxSteps: 1, fullReach: [], keep: [] },
     tests: ["near", "far", "unknown"],
     steps: new Map([["near", 1], ["far", 2]]),
     paths: [],
