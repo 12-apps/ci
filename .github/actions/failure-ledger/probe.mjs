@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global process */
 /**
- * Is there anything worth replaying before this tier runs?
+ * Is there anything worth replaying before the caller's lanes run?
  *
  * Answers from a BARE CHECKOUT with no toolchain, because that is what keeps
  * the retry gate free on a green branch: everything after this step — pnpm,
@@ -112,7 +112,8 @@ function mergeLedgers(newer, older) {
  *
  * A run its own gate stops never reaches the lanes, so its ledger names the
  * gate job and no file: the failure it reproduced is written only in an older
- * ledger. Reading the newest alone would forget a failure at the moment it was
+ * ledger. It may name Lint or Type Check too, which run beside the gate; the
+ * walk goes on all the same. Reading the newest alone would forget a failure at the moment it was
  * confirmed. So the walk goes back while each ledger names the gate, and ends
  * with the first that does not, which is the run whose lanes did the finding.
  *

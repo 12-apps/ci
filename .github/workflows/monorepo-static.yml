@@ -380,12 +380,12 @@ on:
       retry-gate-command:
         description: >-
           Shell that re-runs what the previous run of this branch already
-          proved broken, BEFORE lint / type-check / actionlint — and, through
-          this tier's result, before every lane the consumer gates on it. A
-          non-zero exit fails the tier and the whole fan-out never starts.
-          Empty (default) disables the lane entirely: the job is skipped and
-          the three jobs below run exactly as they did before this input
-          existed.
+          proved broken, beside lint / type-check / actionlint and, through
+          this tier's result, BEFORE every lane the consumer gates on it. A
+          non-zero exit fails the tier, so none of those lanes starts; lint,
+          type-check and actionlint do not wait for it. Empty (default)
+          disables the lane entirely: the job is skipped and the rest of the
+          tier is unaffected.
 
 
           It is handed a ledger at `.ci-failure-ledger.json` — already narrowed
@@ -441,10 +441,10 @@ on:
         default: '**/prisma/migrations/*/migration.sql'
       retry-gate-timeout-minutes:
         description: >-
-          Bound for the retry gate. It sits in front of the whole pipeline, so
-          a hang here stalls everything the consumer gates on this tier —
-          which argues for a TIGHTER bound than the lanes it protects, not a
-          looser one. The default covers an install plus a narrow replay.
+          Bound for the retry gate. It is part of this tier's result, so a
+          hang here stalls everything the consumer gates on this tier — which
+          argues for a TIGHTER bound than the lanes it protects, not a looser
+          one. The default covers an install plus a narrow replay.
         type: number
         required: false
         default: 20
@@ -798,24 +798,25 @@ jobs:
         with:
           filters: ${{ steps.spec.outputs.yaml }}
 
-  # ── Replay what already failed, before anything else runs ──────────────────
+  # ── Replay what already failed, before the caller's lanes run ──────────────
   # Selection in this pipeline answers "what could this diff have broken?".
   # Nothing anywhere answers the cheaper question a fix push actually asks:
   # "is the thing that was broken LAST time still broken?" — even though the
   # previous run already computed that answer and threw it away.
   #
   # So a run that fails leaves a ledger of what failed, and the next run on the
-  # same branch replays exactly that, first, narrowly, and in front of the
-  # whole pipeline. When the fix did not work, the verdict arrives in about the
-  # time the ledger's own tests take instead of after the full fan-out, and
-  # nothing downstream ever starts.
+  # same branch replays exactly that, narrowly, in front of every lane the
+  # caller gates on this tier.
   #
-  # It sits between `changes` and lint/type-check for a reason that survives
-  # being re-litigated: a gate placed beside them would let lint, type-check
-  # and every tests-tier lane start on a tree already known to be broken, and
-  # the minutes those burn are the minutes this exists to save. Everything the
-  # consumer gates on this tier is downstream of the tier's RESULT, so failing
-  # here stops the fan-out with no `needs:` edits in the caller.
+  # WHAT IT STOPS: those lanes, all of them. They are downstream of the tier's
+  # RESULT, so failing here stops the fan-out with no `needs:` edits in the
+  # caller.
+  #
+  # WHAT IT DOES NOT STOP: lint, type-check and actionlint, which start beside
+  # it as soon as `changes` ends. The gate almost never fails, and holding these
+  # three cost every pull request one more wait for a runner. The price is that
+  # the caller learns of a gate failure only when lint and type-check have ended
+  # too, because a reusable workflow has no result until all its jobs have one.
   #
   # Three properties hold it up, and all three are load-bearing:
   #
@@ -905,22 +906,13 @@ jobs:
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.lint-timeout-minutes }}
-    needs: [changes, retry-gate]
-    # The retry gate is SKIPPED whenever it is unconfigured, disabled for the
-    # event, or has nothing to replay — which is almost always. A skipped
-    # `needs:` skips its dependents by default, so this condition has to be
-    # written to survive one, and `success() || skipped()` is the whole
-    # intent: run when the gate passed, run when it never ran, and run in
-    # neither case when it FAILED.
-    #
-    # `!cancelled()` alone would be wrong in the direction that matters — it
-    # is true for a FAILED dependency too, so lint would start on the very
-    # tree the gate just proved broken. The result is therefore tested by
-    # name rather than inferred from a helper.
-    if: >-
-      ${{ !cancelled()
-          && (needs.retry-gate.result == 'success' || needs.retry-gate.result == 'skipped')
-          && needs.changes.outputs.code == 'true' }}
+    # Beside the retry gate, not behind it: see the note above that job.
+    needs: changes
+    # No status function here, on purpose: GitHub then adds `success()`, so a
+    # failed, cancelled or skipped `changes` leaves this job not run.
+    # `!cancelled()` or `always()` would start it after a FAILED `changes` on a
+    # push, where `code` is forced to 'true'.
+    if: ${{ needs.changes.outputs.code == 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -1188,12 +1180,9 @@ jobs:
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.type-check-timeout-minutes }}
-    needs: [changes, retry-gate]
+    needs: changes
     # Same shape as lint's, and for the same reason — see the note there.
-    if: >-
-      ${{ !cancelled()
-          && (needs.retry-gate.result == 'success' || needs.retry-gate.result == 'skipped')
-          && needs.changes.outputs.code == 'true' }}
+    if: ${{ needs.changes.outputs.code == 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -1486,12 +1475,9 @@ jobs:
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: 10
-    needs: [changes, retry-gate]
+    needs: changes
     # Same shape as lint's, and for the same reason — see the note there.
-    if: >-
-      ${{ !cancelled()
-          && (needs.retry-gate.result == 'success' || needs.retry-gate.result == 'skipped')
-          && inputs.run-actionlint && needs.changes.outputs.workflows == 'true' }}
+    if: ${{ inputs.run-actionlint && needs.changes.outputs.workflows == 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
