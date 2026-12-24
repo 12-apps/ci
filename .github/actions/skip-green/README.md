@@ -17,7 +17,9 @@ inputs** is reported as skipped and does not run.
    lane's migrations). Each file enters as `<mode> <blob sha> <path>` from
    `git ls-tree` of the PULL REQUEST HEAD (`inputs-ref`, FUT-4549), never the
    merge commit, so a merge to main the PR did not make retires no proof; a
-   file only the merge commit has (main's alone) is left out, and a main-only
+   file only the merge commit has (main's alone) is left out, a declared global
+   that is not a module and that only the head still has (main deleted or
+   renamed it) stays in (FUT-8908), and a main-only
    break is the daily full run's to catch. Two trees with identical counted
    entries hash alike.
    A test whose closure reaches an unresolvable import gets `null`: no hash,

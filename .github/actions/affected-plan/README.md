@@ -598,6 +598,10 @@ imports/routed reads** enter every per-test hash. A change to one seeds the
 lane's tests even when no test imports that setup file. A blind global prevents
 reuse. Database-owned paths retain domain-aware selection instead of widening
 all tests merely because the consumer also lists migrations as hash globals.
+On a pull request the globals are listed from the checkout (the merge commit)
+and read at the pull request head. A global that is not a module, such as a
+patch file, is also listed from the head: when `main` deletes or renames one
+the head still has, its line stays and the hash does not move.
 
 Static runtime-read routes and database routes are hash dependencies as well as
 selection declarations. Database hash routes are computed from the complete

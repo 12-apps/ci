@@ -23,10 +23,13 @@
  * ls-tree -r <PR head>` once (`hashTree`; `HEAD` off a pull request). Which
  * files are inputs is decided on the checkout (`tree`): the graph that was
  * walked, the globals and routes it holds. A file the checkout tracks but the
- * PR head does not came from `main` alone and is left out (FUT-4549); a file
- * neither tracks is still a missing input, and the test gets no hash. Content is never read: the blob sha IS the content,
- * and the mode is what `chmod +x` changes without the content moving. Two
- * trees that agree on every counted entry produce the same hash — that is the
+ * PR head does not came from `main` alone and is left out (FUT-4549). The
+ * reverse holds for a declared global that is not a module, such as a patch
+ * file: one the PR head has and `main` deleted is listed from the head and
+ * stays in the hash (FUT-8908). A file neither tracks is still a missing
+ * input, and the test gets no hash. Content is never read: the blob sha IS the
+ * content, and the mode is what `chmod +x` changes without the content moving.
+ * Two trees that agree on every counted entry produce the same hash — that is the
  * whole claim, and it is deliberately narrow.
  *
  * A test whose closure reaches a BLIND file — one whose imports could not be
@@ -52,8 +55,13 @@ import { createHash } from "node:crypto";
  * caught by the daily full run (owner, 2026-11-07: "a PR compares against its
  * own last tested commit, never against main"). A v2 manifest answers for the
  * merge tree and is retired, not matched.
+ *
+ * v4 (FUT-8908): a declared global that is not a module stays in the hash when
+ * `main` deleted it and the PR head still has it. A v3 hash made in that state
+ * left the file out, so it equals the v4 hash of a head that then deletes the
+ * file itself: matching it would reuse a proof across the PR's own change.
  */
-export const INPUTS_VERSION = "test-inputs-v3";
+export const INPUTS_VERSION = "test-inputs-v4";
 const MODULE_RE = /\.(?:[cm]?[jt]sx?)$/;
 
 /**
@@ -144,16 +152,28 @@ export function globalInputs({ edges, blind = [], globals = [], routes = [], tre
 }
 
 /**
+ * The declared globals only the PR head has: `main` deleted or renamed them, so
+ * the checkout does not list them, but the PR changed nothing (FUT-8908).
+ * Modules are left out: their closure needs the checkout's import graph, which
+ * never walked a file the checkout lacks.
+ */
+function headOnlyGlobals(globals, tree, hashTree) {
+  return [...hashTree.keys()].filter((p) => !tree.has(p) && !MODULE_RE.test(p) && globals.some((re) => re.test(p)));
+}
+
+/**
  * One hash per test, or `null` where no bounded hash exists.
  *
  * `routes` may contain static `{ match, entries }` routes or persistent
  * `{ files, entries }` routes derived from the entire current database tree.
  * Each route means its entries can read its files without importing them.
  * Global inputs include their transitive dependencies, not merely the blobs
- * of the setup/config files named by `globals`.
+ * of the setup/config files named by `globals`. The returned `globalFiles` are
+ * the checkout's; a global only the PR head has is in the hashes alone.
  */
 export function testInputs({ tests, edges, blind = [], globals = [], routes = [], tree, hashTree = tree }) {
   // Membership on the checkout, bytes at the PR head. `undefined` = main-only.
+  // The one exception to that membership is headOnlyGlobals, below.
   const at = (file) => (tree.has(file) ? (hashTree.get(file) ?? undefined) : null);
   const blindFiles = new Set(blind);
   const routed = routedFiles(routes, tree);
@@ -165,8 +185,10 @@ export function testInputs({ tests, edges, blind = [], globals = [], routes = []
   globalClosure.blind ||= Boolean(globalsUnbounded);
   const globalFiles = [...globalClosure.files].sort();
   const globalMissing = globalFiles.some((file) => at(file) === null);
-  const globalLines = globalFiles.filter((p) => at(p)).map((p) => `${at(p)} ${p}`);
-  let mainOnly = globalFiles.length - globalLines.length - globalFiles.filter((file) => at(file) === null).length;
+  const answered = globalFiles.filter((p) => at(p));
+  let mainOnly = globalFiles.length - answered.length - globalFiles.filter((file) => at(file) === null).length;
+  // Sorted together: a line must not move when its file leaves the checkout.
+  const globalLines = [...answered, ...headOnlyGlobals(globals, tree, hashTree)].sort().map((p) => `${hashTree.get(p)} ${p}`);
 
   const inputs = {};
   let hashed = 0;
