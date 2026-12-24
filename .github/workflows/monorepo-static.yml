@@ -526,10 +526,9 @@ on:
         description: >-
           The `generated-artifact` input when this run hands the folder over,
           or '' when it does not (the input is empty, or the run is not in
-          `generated-artifact-experiment`, or Detect Changes did not succeed).
-          Pass it as it is to the
+          `generated-artifact-experiment`). Pass it as it is to the
           `generated-artifact` input of the later tiers.
-        value: ${{ jobs.changes.result == 'success' && (inputs.generated-artifact-experiment == '' || contains(jobs.changes.outputs.experiments, format(',{0},', inputs.generated-artifact-experiment))) && inputs.generated-artifact || '' }}
+        value: ${{ (inputs.generated-artifact-experiment == '' || contains(jobs.changes.outputs.experiments, format(',{0},', inputs.generated-artifact-experiment))) && inputs.generated-artifact || '' }}
 
 # Least-privilege, enforced at the source: the default is the read-only floor,
 # and the two jobs that need more declare it themselves.

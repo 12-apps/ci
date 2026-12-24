@@ -138,7 +138,6 @@ test("a run takes part when its experiments hold the named one, whole", () => {
       const values = {
         "inputs.generated-artifact": input,
         "inputs.generated-artifact-experiment": name,
-        "jobs.changes.result": "success",
         "jobs.changes.outputs.experiments": experiments,
         "needs.changes.outputs.experiments": experiments,
         "strategy.job-index": 0,
@@ -148,10 +147,6 @@ test("a run takes part when its experiments hold the named one, whole", () => {
       const said = `${name || "(none)"} in "${experiments}", input "${input}"`;
       assert.equal(evaluate(output, values), on ? input : "", said);
       assert.equal(evaluate(publish, values), on && input !== "", said);
-      // Detect Changes can fail after it named the experiments.
-      for (const result of ["failure", "cancelled", "skipped", ""]) {
-        assert.equal(evaluate(output, { ...values, "jobs.changes.result": result }), "", `${said}, changes: ${result}`);
-      }
     }
   }
 });
