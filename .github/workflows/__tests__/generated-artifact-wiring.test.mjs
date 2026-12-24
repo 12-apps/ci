@@ -12,7 +12,7 @@ const USES = "uses: 12-apps/ci/.github/actions/generated-artifact@v2";
 const MISS = "steps.lane-verdict.outputs.hit != 'true'";
 const NOT_EMPTY = "steps.green.outputs.empty != 'true'";
 const ON = "inputs.generated-artifact != ''";
-const DECIDED = "needs.changes.outputs.generated-artifact != ''";
+const DECIDED = `${ON} && (inputs.generated-artifact-experiment == '' || contains(needs.changes.outputs.experiments, format(',{0},', inputs.generated-artifact-experiment)))`;
 
 /** A job's steps, each as its trimmed lines, comments and blanks dropped. */
 function steps(text, job) {
@@ -103,13 +103,57 @@ test("off, Type Check is the job it was: one skipped step, and nothing else read
   assert.ok(!all.find(isOurs).some((l) => l.startsWith("id:")));
 });
 
-test("one line decides for the run: the input, unless the caller named another experiment", () => {
+/**
+ * A workflow expression over plain strings, evaluated as GitHub does: `contains`
+ * on a string is a case-insensitive substring, `format` fills `{0}`.
+ */
+function evaluate(expression, values) {
+  const js = expression.replace(/\b(?:inputs|needs|jobs|steps|strategy)(?:\.[\w-]+)+/g, (name) => {
+    assert.ok(name in values, `${name} has no value in this test`);
+    return JSON.stringify(values[name]);
+  });
+  const contains = (text, part) => text.toLowerCase().includes(part.toLowerCase());
+  const format = (text, value) => text.replace("{0}", value);
+  return new Function("contains", "format", `return ${js};`)(contains, format);
+}
+
+test("a run takes part when its experiments hold the named one, whole", () => {
   const text = read("monorepo-static.yml");
-  const decision = "(inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == steps.experiment.outputs.experiment) && inputs.generated-artifact || ''";
-  assert.ok(text.includes(`\n      generated-artifact: \${{ ${decision} }}\n`));
-  assert.ok(text.includes("\n        value: ${{ jobs.changes.outputs.generated-artifact }}\n"));
-  const readers = text.split("\n").filter((l) => l.includes("inputs.generated-artifact"));
-  assert.equal(readers.length, 1, "no second place compares the experiment");
+  const output = /\n {6}generated-artifact:\n(?: {8}description: >-\n(?: {10}.*\n)+) {8}value: \$\{\{ (.*) \}\}\n/.exec(text)?.[1];
+  assert.ok(output, "the tier says what the later jobs should restore");
+  const publish = conditionOf(steps(text, "type-check").find(isOurs));
+  const cases = [
+    ["hand-over", ",hand-over,", true],
+    ["hand-over", ",other,hand-over,another,", true],
+    ["hand-over", "", false],
+    ["hand-over", ",other,", false],
+    ["hand-over", ",hand-over-2,", false],
+    ["hand-over", ",no-hand-over,", false],
+    // No name given: every run that sets the input.
+    ["", "", true],
+    ["", ",other,", true],
+  ];
+  for (const [name, experiments, on] of cases) {
+    for (const input of ["a.json", ""]) {
+      const values = {
+        "inputs.generated-artifact": input,
+        "inputs.generated-artifact-experiment": name,
+        "jobs.changes.result": "success",
+        "jobs.changes.outputs.experiments": experiments,
+        "needs.changes.outputs.experiments": experiments,
+        "strategy.job-index": 0,
+        "steps.lane-verdict.outputs.hit": "",
+        "steps.green.outputs.empty": "",
+      };
+      const said = `${name || "(none)"} in "${experiments}", input "${input}"`;
+      assert.equal(evaluate(output, values), on ? input : "", said);
+      assert.equal(evaluate(publish, values), on && input !== "", said);
+      // Detect Changes can fail after it named the experiments.
+      for (const result of ["failure", "cancelled", "skipped", ""]) {
+        assert.equal(evaluate(output, { ...values, "jobs.changes.result": result }), "", `${said}, changes: ${result}`);
+      }
+    }
+  }
 });
 
 test("no other job of the tier takes part", () => {

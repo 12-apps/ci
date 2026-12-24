@@ -526,9 +526,10 @@ on:
         description: >-
           The `generated-artifact` input when this run hands the folder over,
           or '' when it does not (the input is empty, or the run is not in
-          `generated-artifact-experiment`). Pass it as it is to the
+          `generated-artifact-experiment`, or Detect Changes did not succeed).
+          Pass it as it is to the
           `generated-artifact` input of the later tiers.
-        value: ${{ jobs.changes.outputs.generated-artifact }}
+        value: ${{ jobs.changes.result == 'success' && (inputs.generated-artifact-experiment == '' || contains(jobs.changes.outputs.experiments, format(',{0},', inputs.generated-artifact-experiment))) && inputs.generated-artifact || '' }}
 
 # Least-privilege, enforced at the source: the default is the read-only floor,
 # and the two jobs that need more declare it themselves.
@@ -614,9 +615,6 @@ jobs:
       experiment: ${{ steps.experiment.outputs.experiment }}
       experiment-digit: ${{ steps.experiment.outputs.digit }}
       experiments: ${{ steps.experiment.outputs.experiments }}
-      # The only place that decides whether this run hands the folder over:
-      # Type Check and every later job read this output.
-      generated-artifact: ${{ (inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == steps.experiment.outputs.experiment) && inputs.generated-artifact || '' }}
     steps:
       # Which CI experiment this run is in. First, and before the checkout: it
       # reads only the API (the registry on the default branch, the run's
@@ -1408,13 +1406,13 @@ jobs:
       # publishes: the artifact name is one per run. Skipped, not a no-op, when
       # the caller did not opt in or this run is another experiment's.
       - name: Publish the generated folder
-        if: ${{ needs.changes.outputs.generated-artifact != '' && strategy.job-index == 0 && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
+        if: ${{ inputs.generated-artifact != '' && (inputs.generated-artifact-experiment == '' || contains(needs.changes.outputs.experiments, format(',{0},', inputs.generated-artifact-experiment))) && strategy.job-index == 0 && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
         continue-on-error: true
         timeout-minutes: 3
         uses: 12-apps/ci/.github/actions/generated-artifact@v2
         with:
           mode: produce
-          descriptor: ${{ needs.changes.outputs.generated-artifact }}
+          descriptor: ${{ inputs.generated-artifact }}
 
       # RESTORE ONLY — the save is a separate, conditional step below.
       #
