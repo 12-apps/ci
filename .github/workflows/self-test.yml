@@ -500,6 +500,11 @@ jobs:
       - name: Expo APK Sentry DSN
         shell: bash
         run: node --test .github/workflows/__tests__/expo-apk-sentry-dsn.test.mjs
+      # The JDK of expo-apk.yml and of the runner image: the download steps RUN
+      # against a stub curl, so a wrong checksum is seen to stop the build.
+      - name: Pinned JDK
+        shell: bash
+        run: node --test .github/workflows/__tests__/pinned-jdk.test.mjs
       - name: Expo APK Gradle cache key
         shell: bash
         run: node --test .github/workflows/__tests__/expo-apk-gradle-cache-key.test.mjs
