@@ -59,3 +59,11 @@ test("the experiment and its digit reach the caller", () => {
   assert.match(source, /value: \$\{\{ jobs\.changes\.outputs\.experiment \}\}/);
   assert.match(source, /value: \$\{\{ jobs\.changes\.outputs\.experiment-digit \}\}/);
 });
+
+test("every experiment of the run, its groups' too, reaches the caller", () => {
+  const changes = block(/^ {2}changes:\s*$/, 2);
+  assert.match(changes, /^ {6}experiments: \$\{\{ steps\.experiment\.outputs\.experiments \}\}$/m);
+  assert.match(source, /^ {6}experiments:\n {8}description: >-\n(?: {10}.*\n)+ {8}value: \$\{\{ jobs\.changes\.outputs\.experiments \}\}$/m);
+  const action = readFileSync(new URL("../../actions/experiment-bucket/action.yml", import.meta.url), "utf8");
+  assert.match(action, /^ {2}experiments:\n(?: {4}.*\n)+? {4}value: \$\{\{ steps\.assign\.outputs\.experiments \}\}$/m);
+});

@@ -633,6 +633,33 @@ Type Check runs inside the tier, before a caller can read that output. Its
 commands (`pre-typecheck-command` and the check itself) read the name from the
 `CI_EXPERIMENT` environment variable, `''` for control.
 
+A registry may also declare `groups`: each group draws the same runs again into
+its own slots, with its own control slots, so experiments that do not touch each
+other share runs. An experiment names its `group` and holds `slots` instead of
+`digits`:
+
+```json
+{
+  "groups": [ { "name": "type-check", "slots": 5, "control": [0] } ],
+  "experiments": [
+    { "name": "ts7", "group": "type-check", "start": "2026-12-28T15:00:00-03:00", "end": null,
+      "allocation": [ { "from": "2026-12-28T15:00:00-03:00", "slots": [1] } ] }
+  ]
+}
+```
+
+A run can then be in several experiments. The tier's `experiments` output names
+them all as `,a,b,` (`''` for none), and Type Check reads the same value from
+`CI_EXPERIMENTS`; `experiment` and `CI_EXPERIMENT` stay the digit experiment
+alone:
+
+```yaml
+runs-on: ${{ contains(needs.static.outputs.experiments, ',ts7,') && vars.CI_MEDIUM_RUNNER || vars.CI_LIGHT_RUNNER }}
+```
+
+The log line gains ` groups="<group>:<answer>"` when a group drew the run. Only
+runs answered `control` are that group's control side.
+
 ### Replaying last run's failures first — the retry gate (opt-in)
 
 Every selector in this pipeline answers *what could this diff have broken?*
