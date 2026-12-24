@@ -19,8 +19,50 @@ against a week after it (future-pay FUT-5641).
 - **Fails open:** a registry or API it cannot read, a malformed date, or a digit
   two experiments claim → control, with a reason in the log line and a warning.
 
-Output `experiment` (`''` for control) and `digit`. Log line:
-`ci-experiment run=<id> digit=<d> experiment=<name|control> reason="…"`.
+## Groups
+
+Ten digits run out. A **group** draws the same runs again, so experiments that
+do not touch each other can share them (future-pay FUT-6297):
+
+```json
+{
+  "groups": [
+    { "name": "type-check", "slots": 5, "control": [0],
+      "avoids": ["plans-on-medium"], "combinations": [["ts7", "warm-cache"]] }
+  ],
+  "experiments": [
+    { "name": "ts7", "group": "type-check", "start": "2026-12-28T15:00:00-03:00", "end": null,
+      "allocation": [ { "from": "2026-12-28T15:00:00-03:00", "slots": [1] } ] }
+  ]
+}
+```
+
+- **Slot:** the first 4 bytes of `sha256("<run id>:<group>")`, big endian,
+  modulo `slots` (2 to 20). A re-run keeps it, and two groups are independent.
+- **Who is drawn:** `pull_request` runs whose digit is not in the registry's
+  `control`, nor held by an experiment the group `avoids`, even one switched off.
+- **Control:** the group's `control` slots, never an experiment's, while the
+  group has a live experiment. With none live the group gives no answer.
+- **`combinations`:** the exact sets of experiments that may hold one slot
+  together. Any other overlap is `invalid`, and nobody gets an arm.
+- An experiment with a `group` never holds a digit.
+- **Fails open:** a malformed group gives no answer, with a note in the reason.
+  It never changes the digit answer.
+
+Each group answers `control`, `idle` (a slot nobody holds), `off` (its
+experiment is switched off), `invalid`, or the experiments joined by `+`. Only
+`control` runs are the group's control side.
+
+## Outputs and log line
+
+- `experiment` (`''` for control) and `digit`: the digit draw alone.
+- `experiments`: every experiment the run is in, digit experiment first, then
+  the groups' in registry order, as `,a,b,` (`''` for none). Test it with
+  `contains(<output>, ',<name>,')`; the commas keep `a` from matching `a-b`.
+
+Log line:
+`ci-experiment run=<id> digit=<d> experiment=<name|control> reason="…"`, then,
+only when a group answered, ` groups="<group>:<answer> <group>:<answer>"`.
 With `annotate: 'true'` (monorepo-static: `experiments-annotate: true`) the
 same line is also a notice annotation on the job, so a reader takes a hundred
 runs' buckets from one GraphQL query (`CheckRun.annotations`) instead of one

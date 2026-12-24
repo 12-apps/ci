@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { slotOf } from "../lib/assign.mjs";
 
 const script = new URL("../assign.mjs", import.meta.url).pathname;
 const registry = {
@@ -122,4 +123,50 @@ test("annotate: 'true' also publishes the line as a notice annotation; off by de
   off.server.close();
   assert.doesNotMatch(b.stdout, /::notice/);
   assert.match(b.stdout, /ci-experiment run=1239 digit=9 experiment=probe/);
+});
+
+async function entry(reg, vars = {}) {
+  const api = await fakeApi({
+    "/repos/o/r/actions/runs/1239": { created_at: "2026-11-28T12:00:00Z" },
+    "/repos/o/r/contents/.github/ci-experiments.json": JSON.stringify(reg),
+  });
+  const r = await run({ GITHUB_API_URL: api.url, RUN_ID: "1239", ...vars });
+  api.server.close();
+  assert.equal(r.err, null);
+  return r;
+}
+
+test("without groups the log line is the old one, and the outputs only gain `experiments`", async () => {
+  const r = await entry(registry);
+  assert.equal(r.stdout, 'ci-experiment run=1239 digit=9 experiment=probe reason="assigned"\n');
+  assert.equal(r.out, "experiment=probe\ndigit=9\nexperiments=,probe,\n");
+});
+
+test("a group's answer follows the old line, in the log and in the annotation", async () => {
+  const live = { start: "2026-11-27T15:00:00-03:00" };
+  const step = (slots) => [{ from: "2026-11-27T15:00:00-03:00", slots }];
+  const lint = slotOf("1239", "lint", 2);
+  const build = slotOf("1239", "build", 2);
+  const grouped = {
+    ...registry,
+    groups: [{ name: "lint", slots: 2, control: [1 - lint] }, { name: "build", slots: 2, control: [build] }],
+    experiments: [
+      ...registry.experiments,
+      { name: "fast-lint", group: "lint", ...live, allocation: step([lint]) },
+      { name: "warm-build", group: "build", ...live, allocation: step([1 - build]) },
+    ],
+  };
+  const line = 'ci-experiment run=1239 digit=9 experiment=probe reason="assigned" groups="lint:fast-lint build:control"';
+  const r = await entry(grouped, { ANNOTATE: "true" });
+  assert.equal(r.stdout, `${line}\n::notice title=ci-experiment::${line}\n`);
+  assert.equal(r.out, "experiment=probe\ndigit=9\nexperiments=,probe,fast-lint,\n");
+  assert.deepEqual(line.match(/ci-experiment run=\d+ digit=(\d) experiment=([a-z0-9-]+)/).slice(1), ["9", "probe"]);
+});
+
+test("garbage groups leave the digit experiment standing", async () => {
+  for (const groups of [7, "x", {}, [null], [{ name: 'a"\nexperiment=evil', slots: 5, control: [0] }], [{ name: "a", slots: "5" }]]) {
+    const r = await entry({ ...registry, groups });
+    assert.equal(r.out, "experiment=probe\ndigit=9\nexperiments=,probe,\n");
+    assert.match(r.stdout, /^ci-experiment run=1239 digit=9 experiment=probe reason="assigned; [^"\n]+"\n$/);
+  }
 });

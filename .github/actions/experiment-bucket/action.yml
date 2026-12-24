@@ -3,7 +3,8 @@ description: >-
   Put this workflow run in a CI experiment's arm or in control. The bucket is
   the last digit of the run id (a re-run keeps it); the consumer's registry,
   read from its DEFAULT branch, says which experiment holds which digits from
-  which moment. Fails open: anything unreadable leaves the run in control.
+  which moment. A registry with groups also draws the run once per group, into
+  that group's own slots. Fails open: anything unreadable leaves the run in control.
 
 inputs:
   file:
@@ -28,11 +29,19 @@ inputs:
 
 outputs:
   experiment:
-    description: The experiment this run is in, or '' for control.
+    description: >-
+      The digit experiment this run is in, or '' for control. An experiment in
+      a group is never here; read `experiments` for it.
     value: ${{ steps.assign.outputs.experiment }}
   digit:
     description: The run's bucket digit (0-9).
     value: ${{ steps.assign.outputs.digit }}
+  experiments:
+    description: >-
+      Every experiment this run is in, the digit experiment and each group's,
+      with a comma on both sides of each name (`,a,b,`), or '' for none. Test
+      `contains(<output>, ',<name>,')`.
+    value: ${{ steps.assign.outputs.experiments }}
 
 runs:
   using: composite
