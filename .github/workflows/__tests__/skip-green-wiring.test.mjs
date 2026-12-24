@@ -17,7 +17,7 @@
 // Every rule below is asserted over the workflow text, per lane.
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,6 +210,121 @@ test("a run under one policy reads what a run under the other recorded: same key
   } finally {
     rmSync(TMP, { recursive: true, force: true });
   }
+});
+
+// ── The real-PostgreSQL job, run as the workflow wires it (FUT-8864) ─────────
+
+const ACTION = fileURLToPath(new URL("../../actions/skip-green/", import.meta.url));
+const PG = "tests/integration/race.postgres.integration.test.ts";
+const PG_CLEAN = "tests/integration/calm.postgres.integration.test.ts";
+const PG_PLAN = ".affected-plan/affected-plan.integration-postgres.json";
+
+/** The job's recording steps: name, id, `if`, action and `with`, read off the workflow. */
+function recordingSteps() {
+  const body = jobs["integration-postgres"];
+  const after = body.slice(body.indexOf("- name: Verify the real-PostgreSQL tests executed"));
+  return after.split(/^ {6}- /m).slice(1).map((text) => {
+    const field = (name) => new RegExp(`^ {8}${name}: (.+)$`, "m").exec(text)?.[1];
+    const inputs = Object.fromEntries([...text.matchAll(/^ {10}([a-z-]+): (?!\|)(.+)$/gm)].map((m) => [m[1], m[2]]));
+    return { id: field("id"), when: field("if"), uses: field("uses"), inputs };
+  });
+}
+
+/** A GitHub expression over flat values: `&&`, `||`, `==`, `!=` mean the same in JavaScript. */
+function evaluateStep(expression, values) {
+  const js = expression
+    .replace(/^\$\{\{ | \}\}$/g, "")
+    .replace(/\b(?:steps|needs|github|inputs)\.[\w.-]+/g, (name) => JSON.stringify(values[name] ?? ""))
+    .replace(/ == /g, " === ")
+    .replace(/ != /g, " !== ");
+  return new Function("always", `return (${js});`)(() => true);
+}
+
+/** The recording steps after a test step with this outcome; `store` is the pull request's saved cache. */
+function runPostgresJob({ cwd, store, run, outcome, reports, log, signal = "success", cancelled = false }) {
+  const values = {
+    "github.event_name": "pull_request",
+    "github.event.pull_request.head.sha": run.repeat(40),
+    "needs.integration-plan.outputs.skip-green-key": "k",
+    "steps.integration.outcome": outcome,
+    "steps.pg-signal.outcome": outcome === "success" ? signal : "skipped",
+    "inputs.integration-junit-reports": "reports",
+  };
+  const green = !cancelled && outcome === "success" && signal === "success";
+  mkdirSync(path.join(cwd, "reports"), { recursive: true });
+  const row = ([name, failures]) => `<testsuite name="${name}" tests="1" failures="${failures}" errors="0" skipped="0"></testsuite>`;
+  writeFileSync(path.join(cwd, "reports", "junit.xml"), `<testsuites>${Object.entries(reports).map(row).join("")}</testsuites>`);
+  writeFileSync(path.join(cwd, "integration-postgres.log"), log);
+  for (const dir of [".skip-green-postgres", ".skip-green-shard"]) rmSync(path.join(cwd, dir), { recursive: true, force: true });
+  for (const step of recordingSteps()) {
+    if (step.id === "pg-signal") continue; // its answer is `signal`
+    // A condition with no status function carries GitHub's implicit success().
+    if (!(green || step.when.includes("always()")) || !evaluateStep(step.when, values)) continue;
+    if (step.uses.startsWith("actions/cache/restore")) {
+      if (existsSync(store)) cpSync(store, path.join(cwd, step.inputs.path), { recursive: true });
+    } else if (step.uses.startsWith("actions/cache/save")) {
+      rmSync(store, { recursive: true, force: true });
+      cpSync(path.join(cwd, step.inputs.path), store, { recursive: true });
+    } else {
+      const { mode, ...inputs } = step.inputs;
+      const args = Object.entries(inputs).flatMap(([k, v]) => [`--${k}`, v.startsWith("${{ ") ? String(evaluateStep(v, values)) : v]);
+      const output = path.join(cwd, "output");
+      writeFileSync(output, "");
+      const ran = spawnSync(process.execPath, [path.join(ACTION, `${mode}.mjs`), ...args, "--run-id", run], { cwd, env: { PATH: process.env.PATH, GITHUB_OUTPUT: output }, encoding: "utf8" });
+      assert.equal(ran.status, 0, ran.stderr);
+      for (const m of readFileSync(output, "utf8").matchAll(/^([a-z-]+)=(.*)$/gm)) values[`steps.${step.id}.outputs.${m[1]}`] = m[2];
+    }
+  }
+}
+
+/** The plan job's half: filter the lane's plan against the saved manifest under `policy`. */
+function filterPostgres({ cwd, store, policy }) {
+  mkdirSync(path.join(cwd, ".affected-plan"), { recursive: true });
+  writeFileSync(path.join(cwd, PG_PLAN), JSON.stringify({ lane: "integration-postgres", mode: "narrowed", why: "x", tests: [PG, PG_CLEAN], counts: { selected: 2 }, inputsVersion: "v", inputs: { [PG]: "1".repeat(64), [PG_CLEAN]: "2".repeat(64) } }));
+  const ran = spawnSync(process.execPath, [path.join(ACTION, "filter.mjs"), "--lane", "integration-postgres", "--plan", PG_PLAN, "--manifest", path.join(store, "integration-postgres.json"), "--policy", policy], { cwd, env: { PATH: process.env.PATH }, encoding: "utf8" });
+  assert.equal(ran.status, 0, ran.stderr);
+  return JSON.parse(readFileSync(path.join(cwd, PG_PLAN), "utf8"));
+}
+
+function inTemp(body) {
+  const cwd = mkdtempSync(path.join(tmpdir(), "skip-green-postgres-"));
+  try {
+    return body({ cwd, store: path.join(cwd, "store") });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+/** Run 1 green under `enforce`, run 2 under `shadow` ends as `second`: the tests run 3 runs under `enforce`. */
+const thirdRun = (second) => inTemp((at) => {
+  filterPostgres({ ...at, policy: "enforce" });
+  runPostgresJob({ ...at, run: "1", outcome: "success", reports: { [PG]: 0, [PG_CLEAN]: 0 }, log: "ok\n" });
+  const shadow = filterPostgres({ ...at, policy: "shadow" });
+  assert.deepEqual(shadow.wouldSkip?.map((s) => s.test).sort(), [PG_CLEAN, PG], "run 1 was recorded, and its proof is good");
+  assert.equal(shadow.tests.length, 2, "shadow runs both anyway");
+  runPostgresJob({ ...at, run: "2", ...second });
+  return filterPostgres({ ...at, policy: "enforce" }).tests;
+});
+
+test("real PostgreSQL: green, then red under shadow, then enforce RUNS the red test, not skips it on the first run's proof", () => {
+  const reports = { [PG]: 1, [PG_CLEAN]: 0 };
+  assert.deepEqual(thirdRun({ outcome: "failure", reports, log: ` FAIL  ${PG} > race\n` }), [PG], "the clean file keeps its proof");
+  assert.deepEqual(thirdRun({ outcome: "failure", cancelled: true, reports, log: ` FAIL  ${PG} > race\n` }), [PG], "also when the run is cancelled after the failure");
+});
+
+test("real PostgreSQL: a red no file can be blamed for evicts the whole list", () => {
+  const clean = { [PG]: 0, [PG_CLEAN]: 0 };
+  assert.deepEqual(thirdRun({ outcome: "failure", reports: clean, log: "⎯⎯ Unhandled Errors ⎯⎯\n" }), [PG, PG_CLEAN]);
+  assert.deepEqual(thirdRun({ outcome: "success", signal: "failure", reports: {}, log: "ok\n" }), [PG, PG_CLEAN], "a pass that executed nothing");
+});
+
+test("real PostgreSQL: a cancelled job records nothing green, and evicts nothing it did not see fail", () => {
+  assert.deepEqual(thirdRun({ outcome: "cancelled", cancelled: true, reports: { [PG]: 1 }, log: "" }), []);
+  inTemp((at) => {
+    filterPostgres({ ...at, policy: "enforce" });
+    runPostgresJob({ ...at, run: "1", outcome: "success", cancelled: true, reports: { [PG]: 0, [PG_CLEAN]: 0 }, log: "ok\n" });
+    assert.equal(existsSync(at.store), false);
+  });
 });
 
 // Every output a workflow reads off a composite action must be one the action

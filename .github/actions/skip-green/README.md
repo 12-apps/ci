@@ -70,6 +70,15 @@ inputs** is reported as skipped and does not run.
    the leg of every shard that left no record — so a test green at an earlier
    head and red now is never skipped on that old proof.
 
+   The real-PostgreSQL job is one shard and records in the job itself: green
+   from its plan, red through the same `shard` and `record` modes, so what did
+   not run clean loses its entry there too. It uploads no shard record.
+
+One limit, the same in every lane: an eviction counts only once it is SAVED. If
+the cache save fails, or an earlier attempt of the run already saved that key (a
+cache key is written once), the older manifest is still the newest one, and the
+next `enforce` push can skip the test on it.
+
 ## What retires a manifest
 
 A test's own proof is retired by a change to its hash (its file, its import

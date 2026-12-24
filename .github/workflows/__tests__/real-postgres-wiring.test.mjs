@@ -145,8 +145,34 @@ test("the job records only what it proved: tests passed and executed, on a pull 
   assert.match(record, /lane-result: success/);
   assert.match(record, /plan: \.affected-plan\/affected-plan\.integration-postgres\.json/);
   const save = postgres.slice(at(postgres, "- name: Save the real-PostgreSQL green manifest"));
-  assert.match(save.slice(0, 300), /steps\.pg-record\.outputs\.recorded == 'true'/);
+  assert.match(save.slice(0, 300), /steps\.pg-record\.outputs\.recorded == 'true' \|\| steps\.pg-evict\.outputs\.recorded == 'true'/);
   // The key the plan job restores.
   assert.match(save, /key: green-integration-postgres-\$\{\{ needs\.integration-plan\.outputs\.skip-green-key \}\}-pr/);
   assert.match(plan, /key: green-integration-postgres-\$\{\{ steps\.skip-green-key\.outputs\.value \}\}-pr/);
+});
+
+test("a job whose tests failed evicts by the other lanes' modes, and no record step can fail the job", () => {
+  const step = (name) => {
+    const at = postgres.indexOf(`- name: ${name}\n`);
+    assert.ok(at >= 0, `no step "${name}"`);
+    return postgres.slice(at).split("\n      - ")[0];
+  };
+  const red = step("Write down what the failed real-PostgreSQL tests showed");
+  assert.match(red, /mode: shard\n/);
+  assert.match(red, /if: \$\{\{ always\(\) && .* && steps\.integration\.outcome == 'failure' \}\}/);
+  // The log the test step tees, and the reports its guard counts.
+  assert.match(red, /log: integration-postgres\.log\n/);
+  assert.match(postgres, /\| tee integration-postgres\.log\n/);
+  assert.match(red, /reports: \$\{\{ inputs\.integration-junit-reports \}\}/);
+  const evict = step("Evict what the failed real-PostgreSQL job did not prove");
+  assert.match(evict, /mode: record\n/);
+  assert.match(evict, /lane-result: failure\n\s+shard-records: \.skip-green-shard\n\s+shard-total: 1\n/);
+  assert.match(red, /out: \.skip-green-shard\//);
+  assert.match(evict, /if: \$\{\{ always\(\) && .* && \(steps\.integration\.outcome == 'failure' \|\| steps\.pg-signal\.outcome == 'failure'\) \}\}/);
+  const record = step("Record the green real-PostgreSQL tests");
+  for (const body of [red, evict, record, step("Restore the real-PostgreSQL green manifest"), step("Save the real-PostgreSQL green manifest")]) {
+    assert.match(body, /\n {8}continue-on-error: true\n/);
+  }
+  // Green stays a passing, uncancelled job's: no status function of its own.
+  assert.doesNotMatch(record, /always\(\)|cancelled\(\)/);
 });

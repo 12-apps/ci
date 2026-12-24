@@ -2829,8 +2829,34 @@ jobs:
           bypass-label: ${{ inputs.allow-zero-tests-label }}
       # What a later push of this pull request may skip: only a job that passed
       # and executed tests records, under the same key the plan job restores.
+      # A job whose tests FAILED does the opposite, by the rules of the other
+      # lanes (`shard`, then `record`): what did not run clean loses its entry,
+      # the whole list when the failure cannot be pinned on a file. Without it a
+      # test green on push 1 and red on push 2 (a `shadow` push runs it) was
+      # skipped on push 3 by push 1's proof. `always()` keeps the eviction when
+      # the run is cancelled after the tests failed; tests cut off by a cancel
+      # have the outcome `cancelled` and change nothing. None of these steps may
+      # fail the job.
+      - name: Write down what the failed real-PostgreSQL tests showed
+        id: pg-red
+        continue-on-error: true
+        if: ${{ always() && github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && steps.integration.outcome == 'failure' }}
+        uses: 12-apps/ci/.github/actions/skip-green@v2
+        with:
+          mode: shard
+          lane: integration-postgres
+          plan: .affected-plan/affected-plan.integration-postgres.json
+          manifest: .skip-green-postgres/integration-postgres.json
+          shard: 1
+          shard-total: 1
+          outcome: failure
+          reports: ${{ inputs.integration-junit-reports }}
+          log: integration-postgres.log
+          out: .skip-green-shard/integration-postgres.json
+          head-sha: ${{ github.event.pull_request.head.sha }}
       - name: Restore the real-PostgreSQL green manifest
-        if: ${{ github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && steps.integration.outcome == 'success' && steps.pg-signal.outcome != 'failure' }}
+        continue-on-error: true
+        if: ${{ always() && github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && (steps.integration.outcome == 'success' || steps.integration.outcome == 'failure') }}
         uses: actions/cache/restore@v4
         with:
           path: .skip-green-postgres
@@ -2839,6 +2865,7 @@ jobs:
             green-integration-postgres-${{ needs.integration-plan.outputs.skip-green-key }}-pr${{ github.event.pull_request.number }}-
       - name: Record the green real-PostgreSQL tests
         id: pg-record
+        continue-on-error: true
         if: ${{ github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && steps.integration.outcome == 'success' && steps.pg-signal.outcome != 'failure' }}
         uses: 12-apps/ci/.github/actions/skip-green@v2
         with:
@@ -2849,8 +2876,25 @@ jobs:
           lane-result: success
           shard-total: 1
           head-sha: ${{ github.event.pull_request.head.sha }}
+      # A failed lane whose one shard left no record (its zero-test guard failed,
+      # or the step above could not run) evicts every planned test.
+      - name: Evict what the failed real-PostgreSQL job did not prove
+        id: pg-evict
+        continue-on-error: true
+        if: ${{ always() && github.event_name == 'pull_request' && needs.integration-plan.outputs.skip-green-key != '' && (steps.integration.outcome == 'failure' || steps.pg-signal.outcome == 'failure') }}
+        uses: 12-apps/ci/.github/actions/skip-green@v2
+        with:
+          mode: record
+          lane: integration-postgres
+          plan: .affected-plan/affected-plan.integration-postgres.json
+          manifest: .skip-green-postgres/integration-postgres.json
+          lane-result: failure
+          shard-records: .skip-green-shard
+          shard-total: 1
+          head-sha: ${{ github.event.pull_request.head.sha }}
       - name: Save the real-PostgreSQL green manifest
-        if: ${{ steps.pg-record.outputs.recorded == 'true' }}
+        continue-on-error: true
+        if: ${{ always() && (steps.pg-record.outputs.recorded == 'true' || steps.pg-evict.outputs.recorded == 'true') }}
         uses: actions/cache/save@v4
         with:
           path: .skip-green-postgres
