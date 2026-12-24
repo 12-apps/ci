@@ -2687,7 +2687,10 @@ jobs:
           path: .skip-green-shard
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          # A `shadow` run's failures are checked against what it would have
+          # skipped, after the run and sometimes days later. The unit record
+          # is read only by its own run, so it stays at 1.
+          retention-days: 7
 
       - name: Stage JUnit reports for the signal job
         id: int-junit-paths

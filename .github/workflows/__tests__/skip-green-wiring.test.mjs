@@ -212,6 +212,15 @@ test("a run under one policy reads what a run under the other recorded: same key
   }
 });
 
+test("integration's shard records outlive the run for a later read; unit's do not", () => {
+  const retention = Object.fromEntries(LANES.map((lane) => {
+    const steps = Object.values(jobs).flatMap((body) => body.split(/^ {6}- /m)).filter((step) => step.includes(`name: skip-green-${lane}-a\${{ github.run_attempt }}-s\${{ matrix.shard }}`));
+    assert.equal(steps.length, 1, `${lane}: one step uploads the shard record`);
+    return [lane, steps[0].match(/^\s+retention-days: (\d+)$/m)?.[1]];
+  }));
+  assert.deepEqual(retention, { unit: "1", integration: "7" });
+});
+
 // ── The real-PostgreSQL job, run as the workflow wires it (FUT-8864) ─────────
 
 const ACTION = fileURLToPath(new URL("../../actions/skip-green/", import.meta.url));
