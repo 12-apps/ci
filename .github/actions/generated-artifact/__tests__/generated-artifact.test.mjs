@@ -5,7 +5,8 @@
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -162,10 +163,10 @@ test('every key input that differs is refused, by name', (t) => {
   for (const [input, edit] of Object.entries(edits)) {
     const job = consume(t, directory, edit);
     assertGenerates(job, /was generated from another /);
-    assert.ok(lines(job.restored)[0].endsWith(`another ${input}`), lines(job.restored)[0]);
+    assert.ok(lines(job.restored)[0].endsWith(`another input ${input}`), lines(job.restored)[0]);
   }
-  assertGenerates(consume(t, directory, (root) => put(root, 'pkg/schema/c.model', 'new')), /another pkg\/schema$/);
-  assertGenerates(consume(t, directory, (root) => rmSync(path.join(root, 'pkg/schema/deep'), { recursive: true })), /another pkg\/schema$/);
+  assertGenerates(consume(t, directory, (root) => put(root, 'pkg/schema/c.model', 'new')), /another input pkg\/schema$/);
+  assertGenerates(consume(t, directory, (root) => rmSync(path.join(root, 'pkg/schema/deep'), { recursive: true })), /another input pkg\/schema$/);
   assertGenerates(consume(t, directory, () => {}, { GEN_MODE: 'debug' }), /another \$GEN_MODE$/);
   assertGenerates(consume(t, directory, (root) => rmSync(path.join(root, 'lock.yaml'))), /key input lock\.yaml is missing/);
   assertGenerates(consume(t, directory, (root) => put(root, DESCRIPTOR, JSON.stringify({ ...describe_, command: 'gen --fast' }))), /another descriptor$/);
@@ -192,8 +193,10 @@ test('an environment value is never published', (t) => {
 test('a tree or folder that changes after the restore is not used', (t) => {
   const { directory } = produce(t);
   const spoils = [
-    [(root) => put(root, 'pkg/schema/a.model', 'edited later'), /another pkg\/schema/],
+    [(root) => put(root, 'pkg/schema/a.model', 'edited later'), /another input pkg\/schema/],
     [(root) => put(root, `${OUT}/client/index.js`, 'rewritten'), /restored folder has changed/],
+    // The same size: only the bytes tell.
+    [(root) => put(root, `${OUT}/client/index.js`, 'Generated client\n'.repeat(500)), /restored folder has changed/],
     [(root) => rmSync(path.join(root, OUT), { recursive: true }), /restored folder is gone/],
   ];
   for (const [spoil, why] of spoils) {
@@ -245,4 +248,79 @@ test('a folder outside the repository, or around its own anchor, is refused', (t
     cli(job, ['begin'], { MODE: 'produce' });
     assert.match(cli(job, ['produce']).stdout, why);
   }
+});
+
+test('an input or a variable named like a fixed part of the key does not replace it', (t) => {
+  const names = ['platform', 'Node version', 'descriptor'];
+  const { root } = tree(t, { descriptor: { ...describe_, inputs: names, env: names } });
+  for (const name of names) put(root, name, 'the same in both jobs');
+  const descriptor = readDescriptor(root, DESCRIPTOR);
+  const key = (options) => keyParts(root, descriptor, { env: {}, ...options });
+  assert.equal(Object.keys(key()).length, 9);
+  assert.deepEqual(differences(key(), key({ platform: 'plan9-mips' })), ['platform']);
+  assert.deepEqual(differences(key(), key({ node: 'v1.2.3' })), ['Node version']);
+  assert.deepEqual(differences(key(), key({ env: { platform: 'x' } })), ['$platform']);
+  assert.deepEqual(differences(key(), keyParts(root, { ...descriptor, text: 'other' }, { env: {} })), ['descriptor']);
+});
+
+test('an executable file stays executable, and no other becomes one', (t) => {
+  const where = tree(t, { generated: true });
+  chmodSync(path.join(where.root, OUT, 'client/query.wasm'), 0o755);
+  const { directory } = cli(where, ['begin'], { MODE: 'produce' }).outputs;
+  cli(where, ['produce']);
+  const job = consume(t, directory);
+  const executable = (file) => (statSync(path.join(job.root, OUT, 'client', file)).mode & 0o100) !== 0;
+  assert.deepEqual([executable('query.wasm'), executable('index.js')], [true, false]);
+});
+
+test('a symlink in the generated folder is not published', (t) => {
+  const where = tree(t, { generated: true });
+  symlinkSync('index.js', path.join(where.root, OUT, 'client/link.js'));
+  cli(where, ['begin'], { MODE: 'produce' });
+  const packed = cli(where, ['produce']);
+  assert.equal(packed.outputs.ready, undefined);
+  assert.match(packed.stdout, /not published: client\/link\.js is neither a file nor a folder/);
+});
+
+test('an input outside the repository is refused', (t) => {
+  const where = tree(t, { generated: true, descriptor: { ...describe_, inputs: ['../outside.txt'] } });
+  put(where.root, '../outside.txt', 'not ours');
+  cli(where, ['begin'], { MODE: 'produce' });
+  assert.match(cli(where, ['produce']).stdout, /not published: key input \.\.\/outside\.txt is outside the repository/);
+});
+
+test('a payload that unpacks to more than it lists, or lists too much, is not unpacked whole', (t) => {
+  const { directory } = produce(t);
+  assertGenerates(consume(t, directory, forge((m, raw) => Buffer.concat([raw, Buffer.alloc(1e6)]))), /larger than/);
+  assertGenerates(consume(t, directory, forge((m) => { m.files[0].size = 513 * 1024 * 1024; })), /the artifact is too large/);
+});
+
+test('when the swap fails, the folder that was there is put back', (t) => {
+  const { directory } = produce(t);
+  const where = tree(t);
+  put(where.root, `${OUT}/client/stub.js`, 'stub');
+  cpSync(directory, cli(where, ['begin'], { MODE: 'restore' }).outputs.directory, { recursive: true });
+  // The disk refuses the second rename, the one that puts the new folder in place.
+  const preload = path.join(path.dirname(where.root), 'refuse.mjs');
+  writeFileSync(preload, `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => { if (String(from).endsWith('/new')) throw new Error('disk refused'); rename(from, to); };
+    syncBuiltinESMExports();`);
+  const restored = cli(where, ['restore'], { NODE_OPTIONS: `--import=${preload}` });
+  assert.equal(restored.status, 0);
+  assert.match(restored.stdout, /generated here: disk refused/);
+  assert.equal(readFileSync(path.join(where.root, OUT, 'client/stub.js'), 'utf8'), 'stub');
+  assert.deepEqual(readdirSync(path.join(where.root, STORE)).sort(), ['.gen', 'lib']);
+});
+
+test('a second begin forgets what an earlier one downloaded', (t) => {
+  const { directory } = produce(t);
+  const where = tree(t);
+  cpSync(directory, cli(where, ['begin'], { MODE: 'restore' }).outputs.directory, { recursive: true });
+  cli(where, ['begin'], { MODE: 'restore' });
+  assert.match(cli(where, ['restore']).stdout, /generated here: this run has no artifact/);
+});
+
+test('check answers "generate" when it is called wrong', (t) => {
+  assert.equal(cli(tree(t), ['check']).status, 1);
 });

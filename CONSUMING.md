@@ -608,8 +608,13 @@ the later jobs can restore it. Describe the folder once, in your repository:
 - `inputs` is everything the generator reads: files, folders, or one `*` in the
   last segment. With `env`, `command`, the Node version and the platform they
   make the key. An input that is missing means no hand-over.
+- `env` holds names of settings, never of secrets: the artifact carries an
+  unsalted hash of each value, which anyone who can download it can test
+  guesses against.
 
-Then name that file in every tier that takes part:
+Then name that file in every tier that takes part. `pre-typecheck-command` must
+run the generator: `Type Check` publishes whatever is in the folder after it, so
+without a generate it can publish the stub a package install left there.
 
 ```yaml
 static:
@@ -640,15 +645,33 @@ before it skips, because the tree may have changed since.
 
 ```sh
 receipt=node_modules/.generated-artifact/db-client.json
-cli=$(node -p "JSON.parse(fs.readFileSync('$receipt')).cli || ''" 2>/dev/null)
-[ -n "$cli" ] && node "$cli" check "$PWD" db-client || generator generate
+cli=$(node -p "JSON.parse(fs.readFileSync('$receipt')).cli || ''" 2>/dev/null || true)
+if [ -n "$cli" ] && node "$cli" check "$PWD" db-client; then
+  echo "db-client: already restored"
+else
+  generator generate
+fi
 ```
+
+The `|| true` matters: these commands run under `bash -e`, where a missing
+receipt would otherwise end the script before it generates.
 
 No job waits for the artifact: one that starts before `Type Check` published
 generates for itself, and so does one that finds a damaged artifact, another
 key or a download error. Each restoring job logs one line, `generated-artifact
 <name>: restored in 2.9 s (…)` or `generated-artifact <name>: generated here:
 <why>`. Unset (the default), the steps are skipped.
+
+**Turning it off.** Remove the input from the callers, or switch the experiment
+off. That is enough. **Removing it from this repository** takes three steps, in
+order: the callers stop passing the input; the steps leave the workflows and `v2`
+moves; the action's folder is deleted only after every run already in progress
+has ended, because the runner fetches an action when a job starts.
+
+**Releasing a change to it.** The workflows name the action at `@v2`. From the
+merge that adds it until `v2` moves, a caller pinned to `main` or to the merge
+commit fails at set-up even with the input empty. So move `v2` right after the
+merge.
 
 ### CI experiments in random buckets of the same days (opt-in)
 

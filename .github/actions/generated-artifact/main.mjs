@@ -55,9 +55,9 @@ function seconds() {
 function restoreHere() {
   const descriptor = readDescriptor(root, descriptorPath);
   try {
-    const { files: count, bytes, key, sizes } = restore(root, descriptor, files);
+    const { files: count, bytes, key, hashes } = restore(root, descriptor, files);
     writeReceipt(root, descriptor.name, {
-      descriptor: descriptorPath, restored: true, key, sizes, cli: fileURLToPath(import.meta.url),
+      descriptor: descriptorPath, restored: true, key, hashes, cli: fileURLToPath(import.meta.url),
     });
     say(descriptor.name, `restored in ${seconds()} s (${count} files, ${megabytes(bytes)} MB)`);
     output('restored', 'true');
@@ -89,5 +89,4 @@ try {
   modes[mode](...rest);
 } catch (error) {
   say(descriptorPath || '(no descriptor)', `${mode === 'produce' ? 'not published' : 'generated here'}: ${reasonOf(error)}`);
-  if (mode === 'check') process.exit(1);
 }

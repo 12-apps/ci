@@ -259,7 +259,9 @@ on:
           OPT-IN. Repo-relative path of a `generated-artifact` descriptor
           (see .github/actions/generated-artifact). Type Check publishes the
           folder its `pre-typecheck-command` generated, as an artifact of this
-          run kept 1 day, for the later jobs that take the same input. A
+          run kept 1 day, for the later jobs that take the same input. That
+          command must run the generator: without it, Type Check can publish
+          the stub an install left in the folder. A
           Type Check that skips its work publishes nothing, and any error
           leaves its result alone.
           Empty (the default) runs no step of it.

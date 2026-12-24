@@ -178,8 +178,30 @@ test("the artifact lives one day, needs no attempt number, and no step of it can
   assert.equal(count(/^ {6}continue-on-error: true$/gm), 5);
 });
 
-test("both suites are on a line of self-test.yml, which lists its suites by hand", () => {
+test("every suite is on a line of self-test.yml, which lists its suites by hand", () => {
   const text = read("self-test.yml");
   assert.match(text, /run: node --test \S*__tests__\/generated-artifact-wiring\.test\.mjs$/m);
+  assert.match(text, /run: node --test \S*__tests__\/generated-artifact-recipe\.test\.mjs$/m);
   assert.match(text, /run: node --test \.github\/actions\/generated-artifact\/__tests__\/\*\.test\.mjs$/m);
+});
+
+test("the action uploads only what was packed, and downloads only its own artifact", () => {
+  const action = readFileSync(new URL("../../actions/generated-artifact/action.yml", import.meta.url), "utf8");
+  const parts = action.slice(action.indexOf("\n  steps:\n")).split(/\n {4}- /).slice(1);
+  const line = (part, key) => new RegExp(`(?:^|\\n) *${key}: (.*)`).exec(part)?.[1];
+  assert.deepEqual(parts.map((p) => [line(p, "id") ?? line(p, "uses"), line(p, "if")]), [
+    ["begin", undefined],
+    ["pack", "${{ inputs.mode == 'produce' && steps.begin.outputs.name != '' }}"],
+    ["actions/upload-artifact@v4", "${{ inputs.mode == 'produce' && steps.pack.outputs.ready == 'true' }}"],
+    ["actions/download-artifact@v4", "${{ inputs.mode == 'restore' && steps.begin.outputs.name != '' }}"],
+    ["restore", "${{ inputs.mode == 'restore' && steps.begin.outputs.name != '' }}"],
+  ]);
+  for (const part of parts) assert.equal(line(part, "continue-on-error"), "true");
+  const [, , upload, download] = parts;
+  assert.equal(line(upload, "name"), "Publish the generated folder to this run");
+  assert.match(upload, /\n {8}name: \$\{\{ steps\.begin\.outputs\.name \}\}\n/);
+  assert.equal(line(upload, "retention-days"), "1");
+  assert.equal(line(download, "pattern"), "${{ steps.begin.outputs.name }}");
+  assert.equal(line(upload, "path"), "${{ steps.begin.outputs.directory }}");
+  assert.equal(line(download, "path"), "${{ steps.begin.outputs.directory }}");
 });
