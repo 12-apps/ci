@@ -601,7 +601,8 @@ all tests merely because the consumer also lists migrations as hash globals.
 On a pull request the globals are listed from the checkout (the merge commit)
 and read at the pull request head. A global that is not a module, such as a
 patch file, is also listed from the head: when `main` deletes or renames one
-the head still has, its line stays and the hash does not move.
+the head still has, its line stays in the globals section. A test with a route
+to that file still gets a new hash: routes are read from the checkout.
 
 Static runtime-read routes and database routes are hash dependencies as well as
 selection declarations. Database hash routes are computed from the complete

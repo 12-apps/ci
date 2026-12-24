@@ -83,6 +83,14 @@ for (const [change, onMain, onHead] of [
   const before = globalHash(patched, patched);
   assert.match(String(before), /^[0-9a-f]{64}$/);
   assert.equal(globalHash(onMain, onHead), before);
+  // A second global that sorts after the patch: the head-only line keeps its place.
+  const lane = { globals: [...PATCHES, /^pnpm-lock\.yaml$/] };
+  assert.equal(globalHash(onMain, onHead, lane), globalHash(patched, patched, lane), "beside another global");
+});
+
+test("main deleting a file no global names leaves the hash alone", () => {
+  const doc = { "docs/x.md": "100644 d1" };
+  assert.equal(globalHash(patched, { ...patched, ...doc }), globalHash({ ...patched, ...doc }, { ...patched, ...doc }));
 });
 
 // Each is compared with both earlier states: main still had the file, and main
