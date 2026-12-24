@@ -485,6 +485,8 @@ on:
           `experiments-file` is empty or off a pull request). Gate a knob with
           `needs.<job>.outputs.experiment == '<name>'`. Jobs of THIS workflow
           are not switched by it: their runner and inputs are fixed at call time.
+          Type Check's commands can still read the name, from `CI_EXPERIMENT` in
+          the job's environment.
         value: ${{ jobs.changes.outputs.experiment }}
       experiment-digit:
         description: The run's bucket digit (0-9), '' when the bucket step is off.
@@ -1183,6 +1185,13 @@ jobs:
     needs: changes
     # Same shape as lint's, and for the same reason — see the note there.
     if: ${{ needs.changes.outputs.code == 'true' }}
+    # The run's CI experiment, or '' for control. This job starts before a
+    # caller can read the `experiment` output, so `pre-typecheck-command` and
+    # the check read it here (future-pay FUT-8863). An experiment that changes
+    # the check must also change turbo's hash, or a cached pass of the other
+    # arm answers for it.
+    env:
+      CI_EXPERIMENT: ${{ needs.changes.outputs.experiment }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
