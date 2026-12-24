@@ -362,14 +362,14 @@ jobs:
         shell: bash
         run: node --test .github/workflows/__tests__/run-body-interpolation.test.mjs
 
-      # The retry gate's hold on lint/type-check/actionlint.
+      # The retry gate's place: beside lint/type-check/actionlint, and still a
+      # job whose failure fails the tier the caller's lanes wait for.
       #
-      # Its failure mode is silent and one-directional: the gate is SKIPPED on
-      # every green branch, so the condition holding it must survive a skip —
-      # and the two idioms that do (`always()`, `!cancelled()`) are true for a
-      # FAILED gate too. Written either of those ways the tier starts on a tree
-      # the gate just proved broken, the run is still red, and the only thing
-      # lost is the minutes the lane exists to save. Nothing else would notice.
+      # Both halves break silently. A `needs: retry-gate` back on one of the
+      # three only makes every pull request wait for one more runner. A
+      # `continue-on-error` on the gate keeps the tier green after a failed
+      # replay, so the caller's lanes start on a tree already proved broken.
+      # Nothing else would notice either.
       - name: Retry gate wiring
         shell: bash
         run: node --test .github/workflows/__tests__/retry-gate-wiring.test.mjs

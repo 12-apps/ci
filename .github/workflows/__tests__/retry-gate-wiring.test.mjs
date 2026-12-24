@@ -4,28 +4,23 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
-// The retry gate front-runs the static tier: it replays what the previous run
-// of this branch already proved broken, and a non-zero exit is meant to stop
-// lint, type-check, actionlint and — through this tier's result — every lane
-// the consumer gates on it.
+// The retry gate replays what the previous run of this branch already proved
+// broken. A non-zero exit fails this tier, and through the tier's RESULT it
+// stops every lane the consumer gates on it. It does not hold lint, type-check
+// or actionlint: they start beside it, as soon as `changes` ends.
 //
-// That whole contract rests on ONE expression, repeated on three jobs, and it
-// is the kind of expression that is wrong in only one direction:
+// Two mistakes would leave every run looking healthy:
 //
-//   needs: [changes, retry-gate]
-//   if: !cancelled() && (retry-gate.result == 'success' || … == 'skipped') && …
+//   - A `needs: retry-gate` back on one of the three. Nothing breaks; every
+//     pull request only waits for one more runner before that job starts.
+//   - `!cancelled()` or `always()` in their conditions. Without a status
+//     function GitHub adds `success()`, so a failed `changes` leaves them not
+//     run. With one, they start after a FAILED `changes` on a push, where
+//     `code` is forced to 'true'.
 //
-// The gate is SKIPPED almost always — unconfigured, wrong event, or nothing to
-// replay — and a skipped `needs:` skips its dependents by default. So the
-// condition has to survive a skip, which is what pushes an author toward
-// `always()` or `!cancelled()` on its own. Both of those are ALSO true for a
-// FAILED dependency, and the tier then lints the very tree the gate just
-// proved broken while reporting the gate's red separately. Nothing about that
-// looks wrong in a diff: the gate is still red, the run is still red, and the
-// only thing lost is the minutes the gate exists to save.
-//
-// The failure is therefore silent in the direction of doing MORE work, which
-// no other check here would catch. Hence this one, asserted over the text.
+// And one would break the gate itself: `continue-on-error` on its job or on a
+// step keeps the tier green after a failed replay, so the consumer's lanes
+// start on a tree already proved broken.
 //
 // Dependency-free (node: builtins, raw-text scan), matching its neighbours:
 // they run in self-test.yml's `action-scripts` job, which has no install step.
@@ -34,8 +29,12 @@ const WORKFLOWS = fileURLToPath(new URL("../", import.meta.url));
 const STATIC_WORKFLOW = path.join(WORKFLOWS, "monorepo-static.yml");
 const MAJORS = path.join(WORKFLOWS, "../majors.json");
 
-/** The jobs that must not start when the gate reproduced a failure. */
-const GATED = ["lint", "type-check", "actionlint"];
+/** The jobs that start beside the gate, each with the output that selects it. */
+const BESIDE = [
+  ["lint", "code"],
+  ["type-check", "code"],
+  ["actionlint", "workflows"],
+];
 
 /**
  * The `jobs:` blocks of a workflow, as `{ name, body }`.
@@ -65,18 +64,25 @@ function jobBlocks(source) {
 const source = () => readFileSync(STATIC_WORKFLOW, "utf8");
 const jobs = () => new Map(jobBlocks(source()).map((j) => [j.name, j]));
 
+/** A job's block without its comment lines, which may name what it must not use. */
+const code = (job) => job.body.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+
+/** One job-level key with its value, up to the next key of the same level. */
+const jobKey = (job, key) =>
+  new RegExp(`^ {4}${key}:.*(?:\\n {5,}.*)*`, "m").exec(code(job))?.[0] ?? "";
+
 test("the retry gate is a job, bounded, and downstream of Detect Changes", () => {
   const gate = jobs().get("retry-gate");
   assert.ok(gate, "monorepo-static.yml defines no `retry-gate` job");
   assert.match(
-    gate.body,
-    /needs:\s*changes\b/,
+    jobKey(gate, "needs"),
+    /^ {4}needs:\s*changes$/,
     "the retry gate must run AFTER Detect Changes — it is what decides the tier runs at all",
   );
   assert.match(
     gate.body,
     /timeout-minutes:/,
-    "the retry gate sits in front of the whole pipeline; an unbounded hang here stalls everything",
+    "every lane the caller gates on this tier waits for the gate; an unbounded hang here stalls them all",
   );
 });
 
@@ -91,6 +97,15 @@ test("the gate is opt-in, and pull-request only", () => {
     gate.body,
     /github\.event_name == 'pull_request'/,
     "on push this tier IS the post-merge safety net, whose contract is to skip nothing",
+  );
+});
+
+test("a failed replay fails the gate, and the gate fails the tier", () => {
+  assert.doesNotMatch(
+    code(jobs().get("retry-gate")),
+    /continue-on-error/,
+    "with `continue-on-error`, on the job or on a step, the tier stays green after a failed " +
+      "replay and every lane the caller gates on it starts",
   );
 });
 
@@ -142,41 +157,34 @@ test("nothing in the gate installs a toolchain before the probe has spoken", () 
   }
 });
 
-for (const name of GATED) {
-  test(`${name} waits on the retry gate`, () => {
+for (const [name, output] of BESIDE) {
+  test(`${name} starts beside the retry gate, not behind it`, () => {
     const job = jobs().get(name);
     assert.ok(job, `monorepo-static.yml defines no \`${name}\` job`);
     assert.match(
-      job.body,
-      /needs:\s*\[\s*changes\s*,\s*retry-gate\s*\]/,
-      `${name} must declare \`needs: [changes, retry-gate]\` — without the edge the gate ` +
-        "cannot hold it back at all",
+      jobKey(job, "needs"),
+      /^ {4}needs:\s*changes$/,
+      `${name} must declare \`needs: changes\` alone; behind the gate it waits for one more ` +
+        "runner on every pull request",
+    );
+    assert.doesNotMatch(
+      jobKey(job, "if"),
+      /retry-gate/,
+      `${name} must not read the gate's result; it does not wait for the gate`,
     );
   });
 
-  test(`${name} runs when the gate is skipped, and not when it failed`, () => {
-    const job = jobs().get(name);
-    const condition = /if:[\s\S]*?(?=\n {4}[a-z-]+:|\n {4}steps:)/.exec(job.body)?.[0] ?? "";
-
-    // Survives the common case: the gate almost never actually runs.
-    assert.match(
-      condition,
-      /needs\.retry-gate\.result == 'skipped'/,
-      `${name} must still run when the gate is SKIPPED — it is skipped on every green ` +
-        "branch, and a bare `needs:` would skip this job with it",
-    );
-    // …without surviving the case the gate exists for.
-    assert.match(
-      condition,
-      /needs\.retry-gate\.result == 'success'/,
-      `${name} must test the gate's result by NAME; \`always()\`/\`!cancelled()\` alone are ` +
-        "true for a failed gate too, which starts the tier on a tree already proved broken",
+  test(`${name} runs on its own output, and not after a failed Detect Changes`, () => {
+    const condition = jobKey(jobs().get(name), "if");
+    assert.ok(
+      condition.includes(`needs.changes.outputs.${output} == 'true'`),
+      `${name} must be selected by the \`${output}\` output of Detect Changes`,
     );
     assert.doesNotMatch(
       condition,
-      /always\(\)/,
-      `${name} must not use always() — it runs the job on a FAILED gate, which is the one ` +
-        "outcome this wiring exists to prevent",
+      /\b(?:always|cancelled|failure)\s*\(/,
+      `${name} must use no status function: one of them removes the implicit \`success()\`, ` +
+        "and the job then starts after a failed Detect Changes",
     );
   });
 }

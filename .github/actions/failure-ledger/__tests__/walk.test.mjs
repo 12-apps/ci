@@ -44,6 +44,16 @@ test("A fails T, B's gate replays it: C still replays T", async () => {
   assert.equal(read, 2);
 });
 
+test("a newest ledger that names the gate AND Lint still walks back", async () => {
+  // Lint and Type Check run beside the gate, so one run can fail in both.
+  const lintFailure = { job: "Static / Lint", step: "Lint", why: "no replay lane matches this job" };
+  for (const unreplayable of [[gateFailure, lintFailure], [lintFailure, gateFailure]]) {
+    const { document, read } = await walk([ledger(2, [], unreplayable), ledger(1, [entry("unit", T)])]);
+    assert.deepEqual(document, ledger(2, [entry("unit", T)], unreplayable));
+    assert.equal(read, 2);
+  }
+});
+
 test("two gate failures in a row still reach the run that named T", async () => {
   const { document, read } = await walk([gated(3), gated(2), ledger(1, [entry("unit", T)])]);
   assert.deepEqual(document.replay, [entry("unit", T)]);
