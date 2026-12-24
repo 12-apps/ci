@@ -629,6 +629,10 @@ caller calls it. It fails open: an unreadable registry or API puts the run in
 control with a warning, never a red job. See
 [`experiment-bucket`](./.github/actions/experiment-bucket/README.md).
 
+Type Check runs inside the tier, before a caller can read that output. Its
+commands (`pre-typecheck-command` and the check itself) read the name from the
+`CI_EXPERIMENT` environment variable, `''` for control.
+
 ### Replaying last run's failures first — the retry gate (opt-in)
 
 Every selector in this pipeline answers *what could this diff have broken?*
