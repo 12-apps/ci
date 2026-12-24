@@ -48,3 +48,7 @@ test("no other workflow sets CI_EXPERIMENT", () => {
   const setters = files.flatMap((f) => [...readFileSync(new URL(f, DIR), "utf8").matchAll(/^\s+CI_EXPERIMENT:/gm)].map(() => f));
   assert.deepEqual(setters, ["monorepo-static.yml"]);
 });
+
+test("this suite is on a line of self-test.yml, which lists its suites by hand", () => {
+  assert.match(readFileSync(new URL("self-test.yml", DIR), "utf8"), /run: node --test \S*__tests__\/type-check-experiment\.test\.mjs$/m);
+});

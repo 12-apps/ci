@@ -114,6 +114,10 @@ jobs:
         shell: bash
         run: node --test .github/workflows/__tests__/type-check-legs.test.mjs
 
+      - name: Type Check is told its run's experiment
+        shell: bash
+        run: node --test .github/workflows/__tests__/type-check-experiment.test.mjs
+
       - name: experiment-bucket
         shell: bash
         run: node --test .github/actions/experiment-bucket/__tests__/*.test.mjs
