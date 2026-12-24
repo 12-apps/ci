@@ -49,7 +49,8 @@ Two consequences worth knowing before editing:
 ## A failure the gate itself replayed
 
 A run stopped by its own retry gate never reaches the lanes, so its ledger names
-the gate job and no test file. Read alone, that ledger would forget the failure
+the gate job and no test file. It may also name Lint or Type Check, which run
+beside the gate; that changes nothing below. Read alone, that ledger would forget the failure
 at the moment the gate confirmed it. So when the newest failed run's ledger names
 the gate, the probe also reads the failed run before it, and so on, and stops
 after the first ledger that does not name the gate. The document it leaves for

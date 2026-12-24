@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { SCHEMA } from "../lib/ledger.mjs";
 import { survivors } from "../probe.mjs";
 
-// The probe runs in FRONT of the entire pipeline, so the only question that
-// matters about it is what it does when it is unsure.
+// The probe runs in FRONT of every lane the caller gates on the static tier, so
+// the only question that matters about it is what it does when it is unsure.
 //
 // The answer has to be "nothing", every time. The gate's value — minutes saved
 // on a fix push — is worth approximately one bad red: a gate that stops a sound

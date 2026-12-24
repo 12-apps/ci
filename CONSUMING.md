@@ -637,10 +637,16 @@ that was broken last time still broken?* — even though the previous run comput
 that answer and threw it away.
 
 The retry gate closes that. A run that fails leaves a ledger of what failed; the
-next run on the same branch replays exactly that, narrowly, **in front of the
-whole pipeline**. It runs between `Detect Changes` and lint/type-check, so a
-failed replay stops this tier — and with it every lane you gate on this tier's
-result, with no `needs:` edits of your own.
+next run on the same branch replays exactly that, narrowly, **in front of every
+lane you gate on this tier's result**. A failed replay fails this tier, so none
+of those lanes starts, with no `needs:` edits of your own.
+
+It does **not** hold lint, type-check or actionlint: they start beside it, as
+soon as `Detect Changes` ends. The gate almost never fails, and holding those
+three cost every pull request one more wait for a runner. The price: you learn
+of a gate failure only when lint and type-check have ended too, because the
+`static` call has no result until all its jobs have one. That same run then
+reports their errors as well.
 
 Two halves. The RECORDER runs in your final aggregate job; the gate reads what
 it wrote on the next push.
@@ -700,7 +706,7 @@ something to learn from one. When the gate itself stopped the last run, the prob
 also reads the failed runs before it (ten ledgers at most), so a failure is not
 forgotten after one replay.
 
-Three properties make this safe to put in front of everything, and all three are
+Three properties make this safe to put in front of your lanes, and all three are
 load-bearing:
 
 - **It can only ever fail EARLIER.** The lanes it front-runs still run in full
@@ -717,16 +723,15 @@ load-bearing:
   that front-runs it with a subset has nothing to add there, so the gate is
   skipped on push regardless of configuration.
 
-Leave the inputs unset and the job is skipped and the tier behaves exactly as it
-did before this existed.
+Leave the inputs unset and the job is skipped and the rest of the tier is
+unaffected.
 
-> The one thing not to get wrong when reading this: lint, type-check and
-> actionlint hold on the gate with
-> `(needs.retry-gate.result == 'success' || … == 'skipped')`, **not** with
-> `always()` or `!cancelled()`. The gate is skipped on every green branch, so
-> the condition must survive a skip — and both of those idioms survive a
-> *failure* too, which starts the tier on a tree the gate just proved broken.
-> `retry-gate-wiring.test.mjs` fails if either creeps back in.
+> The one thing not to get wrong when editing this: lint, type-check and
+> actionlint need `changes` alone, and their conditions use neither `always()`
+> nor `!cancelled()`. Either one removes GitHub's implicit `success()`, and the
+> three would then start after a **failed** `Detect Changes` on a push, where
+> `code` is forced to `'true'`. `retry-gate-wiring.test.mjs` fails if either
+> appears, or if one of the three waits for the gate again.
 
 ### Skipping a unit run whose answer is already known (opt-in)
 
