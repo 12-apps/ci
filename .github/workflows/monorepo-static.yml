@@ -254,6 +254,27 @@ on:
         type: string
         required: false
         default: ''
+      generated-artifact:
+        description: >-
+          OPT-IN. Repo-relative path of a `generated-artifact` descriptor
+          (see .github/actions/generated-artifact). Type Check publishes the
+          folder its `pre-typecheck-command` generated, as an artifact of this
+          run kept 1 day, for the later jobs that take the same input. A
+          Type Check that skips its work publishes nothing, and any error
+          leaves its result alone.
+          Empty (the default) runs no step of it.
+        type: string
+        required: false
+        default: ''
+      generated-artifact-experiment:
+        description: >-
+          Publish only in runs of this CI experiment (`experiments-file`): a
+          caller cannot switch this tier with the `experiment` output, which
+          the tier itself produces. Empty (the default) publishes in every run
+          that sets `generated-artifact`.
+        type: string
+        required: false
+        default: ''
       experiments-off:
         description: >-
           Experiment names switched off at once (spaces or commas), typically a
@@ -1371,6 +1392,18 @@ jobs:
         run: |
           set -o pipefail
           bash -e -o pipefail -c "$PRE_CMD" 2>&1 | tee pre-typecheck.log
+
+      # Right after the generate, before the check can touch the tree. One leg
+      # publishes: the artifact name is one per run. Skipped, not a no-op, when
+      # the caller did not opt in or this run is another experiment's.
+      - name: Publish the generated folder
+        if: ${{ inputs.generated-artifact != '' && (inputs.generated-artifact-experiment == '' || inputs.generated-artifact-experiment == needs.changes.outputs.experiment) && strategy.job-index == 0 && steps.lane-verdict.outputs.hit != 'true' && steps.green.outputs.empty != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: 12-apps/ci/.github/actions/generated-artifact@v2
+        with:
+          mode: produce
+          descriptor: ${{ inputs.generated-artifact }}
 
       # RESTORE ONLY — the save is a separate, conditional step below.
       #

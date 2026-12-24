@@ -111,6 +111,18 @@ on:
         type: string
         required: false
         default: ''
+      generated-artifact:
+        description: >-
+          OPT-IN. Repo-relative path of a `generated-artifact` descriptor
+          (see .github/actions/generated-artifact). After the install, each
+          job that would generate that folder first tries to restore the one
+          the static tier published in this run, checked against the same key.
+          Nothing published yet, another key or any error leaves the job to
+          generate as it does today, and never fails it.
+          Empty (the default) runs no step of it.
+        type: string
+        required: false
+        default: ''
       timeout-minutes:
         description: >-
           Bound so a HANG fails in minutes rather than running to GitHub's
@@ -266,6 +278,17 @@ jobs:
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile 2>&1 | tee install.log
+
+      # Before anything that would generate the folder. It never fails the job:
+      # without a valid artifact the consumer's own command generates.
+      - name: Restore the generated folder
+        if: ${{ inputs.generated-artifact != '' && steps.lane-verdict.outputs.hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: 12-apps/ci/.github/actions/generated-artifact@v2
+        with:
+          mode: restore
+          descriptor: ${{ inputs.generated-artifact }}
 
       - name: Pre-command
         if: ${{ (inputs.pre-command != '') && steps.lane-verdict.outputs.hit != 'true' }}
