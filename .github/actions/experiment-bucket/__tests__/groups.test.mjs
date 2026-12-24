@@ -162,6 +162,21 @@ test("a duplicated group name and an unknown group draw nothing, and say so", ()
   assert.deepEqual([unknown.experiment, unknown.groups, unknown.reason], ["d", {}, "assigned; a names an unknown group"]);
 });
 
+test("an experiment with an invalid name never reaches a group's answer", () => {
+  for (const name of ["x,\nexperiment=evil", "a b", "A", "", null]) {
+    const r = draw(idFor(1), { groups: [G], experiments: [inGroup("a", [2]), inGroup(name, [1])] });
+    assert.deepEqual([r.groups.g, r.experiments], ["idle", ""], JSON.stringify(name));
+    assert.doesNotMatch(r.reason, /evil/);
+  }
+});
+
+test("a repeated name never gives a run the same arm twice", () => {
+  const twins = draw(idFor(1), { groups: [{ ...G, combinations: [["a", "a"]] }], experiments: [inGroup("a", [1]), inGroup("a", [1])] });
+  assert.deepEqual([twins.groups.g, twins.experiments], ["invalid", ""]);
+  const both = draw(idFor(1), { groups: [G], experiments: [onDigits("a", [5]), inGroup("a", [1])] });
+  assert.equal(both.experiments, ",a,");
+});
+
 test("a group part that throws leaves the digit answer standing", () => {
   const experiments = [onDigits("d", [5]), inGroup("a", [1])];
   const boom = () => { throw new Error("boom"); };
