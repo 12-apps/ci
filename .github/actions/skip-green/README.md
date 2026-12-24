@@ -70,6 +70,15 @@ inputs** is reported as skipped and does not run.
    the leg of every shard that left no record — so a test green at an earlier
    head and red now is never skipped on that old proof.
 
+   The real-PostgreSQL job is one shard and records in the job itself: green
+   from its plan, red through the same `shard` and `record` modes, so what did
+   not run clean loses its entry there too. It uploads no shard record.
+
+One limit, the same in every lane: an eviction counts only once it is SAVED. If
+the cache save fails, or an earlier attempt of the run already saved that key (a
+cache key is written once), the older manifest is still the newest one, and the
+next `enforce` push can skip the test on it.
+
 ## What retires a manifest
 
 A test's own proof is retired by a change to its hash (its file, its import
@@ -90,6 +99,15 @@ closure, a lane global). The whole manifest is retired when `<key>` moves:
 and runs everything anyway. A week of shadow with no "would have skipped, then
 failed" is the evidence to flip to `enforce`; a single such case is a hole in
 the hash (or a non-hermetic test for the always-run list) to fix first.
+
+## One lane on another policy
+
+`monorepo-tests.yml` takes the policy of both lanes as `skip-green`. Its
+`integration-skip-green` input overrides it for the integration filter and the
+real-PostgreSQL filter; empty, the default, follows `skip-green`. Only the
+policy moves: `skip-green` still decides whether the lanes hash, restore and
+record at all, and `<key>` does not read the input, so a run under one policy
+reads what a run under the other recorded.
 
 ## What never happens
 
