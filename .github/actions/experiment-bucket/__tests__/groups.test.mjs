@@ -16,12 +16,13 @@ function idFor(slot, digit = 5) {
 }
 
 // Shared with the consumer, which replays the same draw: never edit one side.
+// The last two also tell the byte order: a little-endian read gives 8 and 3.
 const VECTORS = [
   { runId: "45689433892", group: "type-check", slots: 5, slot: 4 },
   { runId: "45689433893", group: "type-check", slots: 5, slot: 1 },
   { runId: "47012345678", group: "db-shape", slots: 2, slot: 0 },
-  { runId: "47012345679", group: "db-shape", slots: 20, slot: 4 },
-  { runId: "9007199254740993", group: "e2e-knobs", slots: 7, slot: 5 },
+  { runId: "47012345681", group: "db-shape", slots: 20, slot: 3 },
+  { runId: "9007199254740993", group: "e2e-knobs", slots: 13, slot: 12 },
 ];
 
 test("the slot is the one the fixed vectors name", () => {
@@ -84,6 +85,8 @@ test("a digit an avoided experiment holds is not drawn, even switched off, until
   assert.deepEqual([off.groups, off.experiments], [{}, ""]);
   assert.equal(draw(idFor(1, 6), reg(null)).groups.g, "a", "a digit it does not hold is drawn");
   assert.equal(draw(idFor(1), reg("2026-12-09T00:00:00Z")).groups.g, "a");
+  const grouped = { groups: [{ ...G, avoids: ["busy"] }], experiments: [{ ...onDigits("busy", [5]), group: "h" }, inGroup("a", [1])] };
+  assert.equal(draw(idFor(1), grouped).groups.g, "a", "a group's experiment holds no digit to avoid");
 });
 
 test("the allocation in force at the run's creation decides the slot's holder", () => {
