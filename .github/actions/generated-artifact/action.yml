@@ -1,0 +1,71 @@
+name: Generated artifact
+description: >-
+  Hand one generated folder (a client, a schema, any codegen output) from the
+  job that generated it to the later jobs of the same workflow run. Any doubt
+  leaves the job to generate for itself, and never fails it.
+inputs:
+  mode:
+    description: >-
+      `produce`, after the job generated the folder; or `restore`, after the
+      install and before anything that would generate it.
+    required: true
+  descriptor:
+    description: >-
+      Path, in the consumer's repository, of the JSON that describes the
+      folder: `name`; `anchor`, a directory whose symlinks are resolved;
+      `path`, the generated folder relative to the resolved anchor; `inputs`,
+      every file or folder the generator reads (one `*` allowed, in the last
+      segment); `command`, the generate command; and optionally `env`, the
+      names of the variables that change the output. All of it, the Node
+      version and the platform make the key.
+    required: true
+outputs:
+  restored:
+    description: "'true' when the folder is in place; anything else means generate."
+    value: ${{ steps.restore.outputs.restored }}
+runs:
+  using: composite
+  steps:
+    - id: begin
+      shell: bash
+      continue-on-error: true
+      env:
+        DESCRIPTOR: ${{ inputs.descriptor }}
+        MODE: ${{ inputs.mode }}
+      run: node "$GITHUB_ACTION_PATH/main.mjs" begin
+    - id: pack
+      if: ${{ inputs.mode == 'produce' && steps.begin.outputs.name != '' }}
+      shell: bash
+      continue-on-error: true
+      env:
+        DESCRIPTOR: ${{ inputs.descriptor }}
+      run: node "$GITHUB_ACTION_PATH/main.mjs" produce
+    # The name carries no attempt number: "Re-run failed jobs" finds the
+    # artifact the first attempt published. The payload is already compressed.
+    - name: Publish the generated folder to this run
+      if: ${{ inputs.mode == 'produce' && steps.pack.outputs.ready == 'true' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.begin.outputs.name }}
+        path: ${{ steps.begin.outputs.directory }}
+        compression-level: 0
+        retention-days: 1
+        if-no-files-found: error
+    # By `pattern`, not `name`: a run with nothing published yet is ordinary,
+    # and a missing name would put an error annotation on a green job.
+    - name: Download this run's generated folder
+      if: ${{ inputs.mode == 'restore' && steps.begin.outputs.name != '' }}
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        pattern: ${{ steps.begin.outputs.name }}
+        merge-multiple: true
+        path: ${{ steps.begin.outputs.directory }}
+    - id: restore
+      if: ${{ inputs.mode == 'restore' && steps.begin.outputs.name != '' }}
+      shell: bash
+      continue-on-error: true
+      env:
+        DESCRIPTOR: ${{ inputs.descriptor }}
+      run: node "$GITHUB_ACTION_PATH/main.mjs" restore
