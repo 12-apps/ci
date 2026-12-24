@@ -134,7 +134,7 @@ test("the real-PostgreSQL tests go through skip-green on their own manifest, bef
   assert.match(step, /lane: integration-postgres/);
   assert.match(step, /plan: affected-plan\.integration-postgres\.json/);
   assert.match(step, /manifest: \.skip-green-postgres\/integration-postgres\.json/);
-  assert.match(step, /policy: \$\{\{ inputs\.skip-green \}\}/);
+  assert.match(step, /policy: \$\{\{ inputs\.integration-skip-green \|\| inputs\.skip-green \}\}/);
   assert.match(plan, /POSTGRES_COUNT: \$\{\{ steps\.pgskip\.outputs\.filtered == 'true' && steps\.pgskip\.outputs\.count \|\| steps\.postgres\.outputs\.count \}\}/);
 });
 

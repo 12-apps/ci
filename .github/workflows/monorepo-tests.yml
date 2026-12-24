@@ -521,6 +521,21 @@ on:
         type: string
         required: false
         default: ''
+      integration-skip-green:
+        description: >-
+          The `skip-green` policy of the INTEGRATION lane alone (`shadow` or
+          `enforce`): its plan's filter, and the filter of the real-PostgreSQL
+          tests split off it. Empty (default) follows `skip-green`.
+
+          It only picks the policy. Whether the lane hashes, restores and
+          records at all is still `skip-green`'s decision, so with `skip-green`
+          empty this input does nothing. The green manifest's key does not read
+          it: a run under one policy reads what a run under the other recorded,
+          and a caller may choose per run (one arm of an experiment in
+          `shadow`, say) without retiring any proof.
+        type: string
+        required: false
+        default: ''
       skip-green-always-run:
         description: >-
           Path, in the consumer, to the tests `skip-green` must never skip: a
@@ -2173,7 +2188,7 @@ jobs:
           lane: integration
           plan: affected-plan.integration.json
           manifest: .skip-green/integration.json
-          policy: ${{ inputs.skip-green }}
+          policy: ${{ inputs.integration-skip-green || inputs.skip-green }}
           always-run: ${{ inputs.skip-green-always-run }}
           max-shards: ${{ inputs.integration-shards }}
       # The same filter for the real-PostgreSQL tests, on their own manifest:
@@ -2197,7 +2212,7 @@ jobs:
           lane: integration-postgres
           plan: affected-plan.integration-postgres.json
           manifest: .skip-green-postgres/integration-postgres.json
-          policy: ${{ inputs.skip-green }}
+          policy: ${{ inputs.integration-skip-green || inputs.skip-green }}
           always-run: ${{ inputs.skip-green-always-run }}
           max-shards: 1
       - name: Upload the real-PostgreSQL plan

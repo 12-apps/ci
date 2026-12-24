@@ -91,6 +91,15 @@ and runs everything anyway. A week of shadow with no "would have skipped, then
 failed" is the evidence to flip to `enforce`; a single such case is a hole in
 the hash (or a non-hermetic test for the always-run list) to fix first.
 
+## One lane on another policy
+
+`monorepo-tests.yml` takes the policy of both lanes as `skip-green`. Its
+`integration-skip-green` input overrides it for the integration filter and the
+real-PostgreSQL filter; empty, the default, follows `skip-green`. Only the
+policy moves: `skip-green` still decides whether the lanes hash, restore and
+record at all, and `<key>` does not read the input, so a run under one policy
+reads what a run under the other recorded.
+
 ## What never happens
 
 | situation | outcome |

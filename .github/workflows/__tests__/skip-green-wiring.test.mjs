@@ -16,19 +16,30 @@
 //
 // Every rule below is asserted over the workflow text, per lane.
 import { strict as assert } from "node:assert";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { jobBlocks } from "./matrix-zero-guard.test.mjs";
+import { runBlock } from "./run-block.mjs";
 
 const source = readFileSync(path.join(fileURLToPath(new URL("../", import.meta.url)), "monorepo-tests.yml"), "utf8");
 const jobs = Object.fromEntries(jobBlocks(source).map((j) => [j.name, j.body]));
 const LANES = ["unit", "integration"];
 
-test("both skip-green inputs are declared, opt-in and empty by default", () => {
-  for (const name of ["skip-green", "skip-green-always-run"]) {
+const UNIT_POLICY = "inputs.skip-green";
+const INTEGRATION_POLICY = "inputs.integration-skip-green || inputs.skip-green";
+/** The expression of every `policy:` in a job, in order. */
+const policiesOf = (body) => [...body.matchAll(/^\s+policy: \$\{\{ (.*?) \}\}$/gm)].map((m) => m[1]);
+/** GitHub's `a || b` over string inputs: the first that is not empty. */
+const evaluate = (expression, inputs) =>
+  expression.split(" || ").reduce((value, name) => value || (inputs[name.replace("inputs.", "")] ?? ""), "");
+
+test("the skip-green inputs are declared, opt-in and empty by default", () => {
+  for (const name of ["skip-green", "integration-skip-green", "skip-green-always-run"]) {
     // A folded description may hold blank lines; the block ends at the next
     // key indented like the input name itself.
     const block = new RegExp(`^      ${name}:\\n((?:(?:        .*|)\\n)+)`, "m").exec(source);
@@ -88,7 +99,7 @@ for (const lane of LANES) {
   });
 
   test(`${lane}-plan: the filter reads the same policy and always-run list the caller set`, () => {
-    assert.match(plan, /policy: \$\{\{ inputs\.skip-green \}\}/);
+    assert.deepEqual(policiesOf(plan), lane === "unit" ? [UNIT_POLICY] : [INTEGRATION_POLICY, INTEGRATION_POLICY]);
     assert.match(plan, /always-run: \$\{\{ inputs\.skip-green-always-run \}\}/);
     assert.match(plan, new RegExp(`skip-green-key: \\$\\{\\{ steps\\.skip-green-key\\.outputs\\.value \\}\\}`), "the key is an output for the verdict job");
   });
@@ -120,6 +131,86 @@ for (const lane of LANES) {
     assert.match(verdict, new RegExp(`- name: Save the lane verdict\\n\\s+if: \\$\\{\\{ needs\\.${lane}-plan\\.outputs\\.fingerprint != '' \\}\\}`));
   });
 }
+
+// ── The integration lane's own policy (FUT-8864) ─────────────────────────────
+
+test("empty integration-skip-green leaves every filter on skip-green; a set one reaches both integration filters and no unit step", () => {
+  const all = (inputs) => ["unit-plan", "integration-plan"].flatMap((job) => policiesOf(jobs[job]).map((e) => `${job}: ${evaluate(e, inputs)}`));
+  for (const policy of ["shadow", "enforce"]) {
+    assert.deepEqual(all({ "skip-green": policy, "integration-skip-green": "" }), [`unit-plan: ${policy}`, `integration-plan: ${policy}`, `integration-plan: ${policy}`]);
+  }
+  assert.deepEqual(all({ "skip-green": "enforce", "integration-skip-green": "shadow" }), ["unit-plan: enforce", "integration-plan: shadow", "integration-plan: shadow"]);
+  assert.deepEqual(all({ "skip-green": "shadow", "integration-skip-green": "enforce" }), ["unit-plan: shadow", "integration-plan: enforce", "integration-plan: enforce"]);
+});
+
+test("integration-skip-green is read by the two filters' policy and nowhere else — so no key, no `if:` and no record depends on it", () => {
+  const readers = source.split("\n").filter((line) => line.includes("inputs.integration-skip-green"));
+  assert.deepEqual(readers.map((line) => line.trim()), Array(2).fill(`policy: \${{ ${INTEGRATION_POLICY} }}`));
+  // Reading ALL inputs at once would carry it into a key without naming it.
+  assert.doesNotMatch(source, /toJSON\(\s*(inputs|github|github\.event)\s*\)/i);
+});
+
+test("a run under one policy reads what a run under the other recorded: same key, same manifest", () => {
+  const key = jobs["integration-plan"].slice(jobs["integration-plan"].indexOf("- name: Key the green manifest to how this lane runs"));
+  const env = [...key.slice(0, key.indexOf("run: |")).matchAll(/^\s+([A-Z_]+): \$\{\{ (.*?) \}\}$/gm)].map((m) => ({ name: m[1], expression: m[2] }));
+  assert.deepEqual(env.map((e) => e.name), ["LANE_NODE", "EXECUTION_ID", "LANE_VARS", "LANE_PRE", "LANE_CMD", "PR_NUMBER"], "every input of the key is known here; a new one must be judged for policy dependence");
+  const TMP = mkdtempSync(path.join(tmpdir(), "skip-green-policy-"));
+  try {
+    // The key step as the workflow runs it, each value a function of its own
+    // expression and of the inputs the expression names.
+    const keyUnder = (inputs) => {
+      const out = path.join(TMP, "output");
+      writeFileSync(out, "");
+      const values = Object.fromEntries(env.map(({ name, expression }) => [name, `${expression}=${inputs[expression.replace("inputs.", "")] ?? "fixed"}`]));
+      const run = spawnSync("bash", ["-c", runBlock(source.slice(source.indexOf("\n  integration-plan:")), "Key the green manifest to how this lane runs")], { env: { PATH: process.env.PATH, ...values, GITHUB_OUTPUT: out }, encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
+      return /^value=(.+)$/m.exec(readFileSync(out, "utf8"))[1];
+    };
+    const base = { "skip-green": "enforce", "integration-command": "run it" };
+    assert.equal(keyUnder({ ...base, "integration-skip-green": "shadow" }), keyUnder({ ...base, "integration-skip-green": "enforce" }));
+    assert.notEqual(keyUnder(base), keyUnder({ ...base, "integration-command": "run it differently" }), "the probe sees an input the key does read");
+
+    // And the manifest itself, through the real scripts, in both directions.
+    const action = fileURLToPath(new URL("../../actions/skip-green/", import.meta.url));
+    const node = (script, ...args) => {
+      const run = spawnSync(process.execPath, [path.join(action, script), ...args], { env: { PATH: process.env.PATH }, encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
+      return run.stdout;
+    };
+    const T = "tests/integration/a.integration.test.ts";
+    const newPlan = (file) => writeFileSync(file, JSON.stringify({ lane: "integration", mode: "narrowed", why: "x", tests: [T], counts: { selected: 1 }, inputsVersion: "v", inputs: { [T]: "1".repeat(64) } }));
+    for (const [first, second] of [["shadow", "enforce"], ["enforce", "shadow"]]) {
+      const plan = path.join(TMP, `${first}.json`);
+      const manifest = path.join(TMP, first, "integration.json");
+      const filter = (policy) => (newPlan(plan), node("filter.mjs", "--lane", "integration", "--plan", plan, "--manifest", manifest, "--policy", policy), JSON.parse(readFileSync(plan, "utf8")));
+      const id = ["--head-sha", "a".repeat(40), "--run-id", "7"];
+      const shards = path.join(TMP, `${first}-shards`);
+      const shard = (failures) => {
+        const junit = path.join(TMP, "junit.xml");
+        const log = path.join(TMP, "lane.log");
+        writeFileSync(junit, `<testsuites><testsuite name="${T}" tests="1" failures="${failures}" errors="0" skipped="0"></testsuite></testsuites>`);
+        writeFileSync(log, failures ? `FAIL ${T}\n` : "ok\n");
+        node("shard.mjs", "--lane", "integration", "--plan", plan, "--shard", "1", "--shard-total", "1", "--outcome", failures ? "failure" : "success", "--reports", junit, "--log", log, "--out", path.join(shards, "s1.json"), ...id);
+        return JSON.parse(readFileSync(path.join(shards, "s1.json"), "utf8"));
+      };
+      filter(first);
+      const record = shard(0);
+      assert.equal(record.passed, true, `a lane under ${first} writes its shard record`);
+      node("record.mjs", "--lane", "integration", "--plan", plan, "--manifest", manifest, "--lane-result", "success", "--shard-records", shards, "--shard-total", "1", ...id);
+      const next = filter(second);
+      assert.equal((second === "enforce" ? next.skipped : next.wouldSkip)?.[0]?.greenRun, "7", `${second} reads what ${first} recorded`);
+      assert.deepEqual(next.tests, second === "enforce" ? [] : [T], "shadow runs everything it reports");
+      if (second === "shadow") {
+        // A would-be skip that fails in the same run shows in both lists.
+        const red = shard(1);
+        assert.equal(red.passed, false);
+        assert.deepEqual(red.evict, next.wouldSkip.map((s) => s.test));
+      }
+    }
+  } finally {
+    rmSync(TMP, { recursive: true, force: true });
+  }
+});
 
 // Every output a workflow reads off a composite action must be one the action
 // DECLARES. An undeclared one is not an error anywhere: the expression reads
