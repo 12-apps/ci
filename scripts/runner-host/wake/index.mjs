@@ -211,6 +211,27 @@ async function spotPrice(region, type, az) {
   }
   return cached.byPool.get(`${type}@${az}`);
 }
+// The median spot price of each region's offered pools, from the same
+// 10-minute cache hourlyRate reads; a region whose prices cannot be read is
+// left unpriced and goes after the priced ones (regionOrder).
+async function regionPrices(byRegion) {
+  const prices = new Map();
+  await Promise.all(regions.map(async (r) => {
+    const offeredTypes = new Set((byRegion.get(r) ?? []).map((o) => o.InstanceType));
+    if (!offeredTypes.size) return;
+    try {
+      await spotPrice(r, "", "");
+    } catch (e) {
+      console.log(`fleet: ${r}: no spot prices (${e.name})`);
+      return;
+    }
+    const seen = [...(spotPrices.get(r)?.byPool ?? new Map())]
+      .filter(([pool, p]) => offeredTypes.has(pool.split("@")[0]) && Number.isFinite(p)).map(([, p]) => p).sort((a, b) => a - b);
+    if (seen.length) prices.set(r, seen[Math.floor(seen.length / 2)]);
+  }));
+  console.log(`fleet: spot median ${[...prices].sort((a, b) => a[1] - b[1]).map(([r, p]) => `${r}=${p}`).join(" ") || "unknown"}`);
+  return prices;
+}
 async function hourlyRate(region, i) {
   const onDemand = ON_DEMAND[i.InstanceType] ?? Math.max(...Object.values(ON_DEMAND));
   if (i.InstanceLifecycle !== "spot") return onDemand + PER_HOST_EXTRAS;
@@ -355,7 +376,8 @@ const fleet = {
   // capacity and the one AWS reclaimed a host from, mid-job.
   async launch(tokens) {
     const byRegion = await offerings();
-    const order = regionOrder(regions, await placementScores()).filter((r) => byRegion.get(r)?.length);
+    const prices = await regionPrices(byRegion);
+    const order = regionOrder(regions, await placementScores(), prices).filter((r) => byRegion.get(r)?.length);
     // At most MAX_PER_POOL live hosts in one spot pool (type + zone). Each
     // position is its own request, so without a cap every host of a burst goes
     // to whichever pool looks best at that second: on 2026-09-24 seven landed
