@@ -76,21 +76,23 @@ export function retryPolicy(run, defaultBranch) {
 }
 
 /**
- * Where a spot launch is tried, in order: every region's pools (type@subnet)
- * holding fewer than `perPool` live hosts, region by region. Only when no
- * region has a pool below the cap does each region come back whole, because
- * a job waiting costs more than a crowded pool.
+ * Where a spot launch is tried, in order: region by region (cheapest first,
+ * regionOrder), that region's pools (type@subnet) holding fewer than
+ * `perPool` live hosts, then the region whole. A crowded pool in a cheap
+ * region beats an empty one in a dear region (FUT-6459): on 2026-12-23 the
+ * cap sent 172 of 439 hosts to us-east-1 at about twice eu-north-1's price
+ * while eu-north-1 refused capacity 24 times.
  * @param {string[]} regions in preference order (regionOrder)
  * @param {Map<string, { InstanceType: string, SubnetId: string }[]>} offered pools per region
  * @param {Map<string, number>} inPool live hosts per `type@subnet` (subnet ids are unique across regions)
  * @returns {{ region: string, overrides: { InstanceType: string, SubnetId: string }[] }[]}
  */
 export function spotAttempts(regions, offered, inPool, perPool) {
-  const pools = (r) => offered.get(r) ?? [];
-  const room = regions.map((region) => ({
-    region, overrides: pools(region).filter((o) => (inPool.get(`${o.InstanceType}@${o.SubnetId}`) ?? 0) < perPool),
-  })).filter((a) => a.overrides.length);
-  return room.length ? room : regions.map((region) => ({ region, overrides: pools(region) })).filter((a) => a.overrides.length);
+  return regions.flatMap((region) => {
+    const all = offered.get(region) ?? [];
+    const room = all.filter((o) => (inPool.get(`${o.InstanceType}@${o.SubnetId}`) ?? 0) < perPool);
+    return [room, all].filter((o, i) => o.length && (i === 0 || room.length < all.length)).map((overrides) => ({ region, overrides }));
+  });
 }
 
 export const PRIORITIZED = "capacity-optimized-prioritized";
@@ -154,21 +156,23 @@ export function fleetRequest({ clientToken, market, overrides, template, strateg
 }
 
 /**
- * Regions in the order a launch tries them. AWS's spot placement score (1-10)
- * says how likely a request is to be filled and to stay filled; it is read in
- * three tiers (7+ likely, 4-6 maybe, 1-3 unlikely) so that a one-point
- * difference does not send the fleet to a dearer region. Within a tier the
- * configured order (cheapest first) decides. A region without a score (the
- * call failed) is treated as likely: the configured order alone then decides.
- * @param {string[]} regions configured preference order
+ * Regions in the order a launch tries them: cheapest first, by the median
+ * spot price of the region's offered pools (FUT-6459; on 2026-12-26
+ * eu-west-3 was at 0.059 US$/h, eu-north-1 0.094 and us-east-1 0.179 for the
+ * same m 2xlarge types). AWS's spot placement score (1-10) only demotes a
+ * region that is unlikely to fill (1-3): a refusal is still tried in the
+ * next region. Without a price, the configured order places a region after
+ * every priced one.
+ * @param {string[]} regions configured order
  * @param {Map<string, number>} scores
+ * @param {Map<string, number>} [prices] median spot US$/h per region
  */
-export function regionOrder(regions, scores) {
-  const tier = (r) => {
-    const s = scores.get(r);
-    return s === undefined || s >= 7 ? 2 : s >= 4 ? 1 : 0;
-  };
-  return regions.map((r, i) => ({ r, i })).sort((a, b) => tier(b.r) - tier(a.r) || a.i - b.i).map((x) => x.r);
+export function regionOrder(regions, scores, prices = new Map()) {
+  const crowded = (r) => (scores.get(r) ?? 10) < 4;
+  const price = (r) => prices.get(r) ?? Infinity;
+  return regions.map((r, i) => ({ r, i }))
+    .sort((a, b) => crowded(a.r) - crowded(b.r) || price(a.r) - price(b.r) || a.i - b.i)
+    .map((x) => x.r);
 }
 
 // A `completed` delivery adds no demand: it re-reads the queue in case a burst

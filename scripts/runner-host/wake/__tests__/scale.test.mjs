@@ -199,12 +199,12 @@ const plan = (attempts) => attempts.map((a) => `${a.region}: ${a.overrides.map((
 test("a pool at the cap is skipped, so a burst spreads across pools", () => {
   const offered = new Map([["ohio", pools("m7a@a", "m7a@b", "r7a@a")]]);
   const inPool = new Map([["m7a@a", 2], ["m7a@b", 1]]);
-  assert.deepEqual(plan(spotAttempts(["ohio"], offered, inPool, 2)), ["ohio: m7a@b r7a@a"]);
+  assert.deepEqual(plan(spotAttempts(["ohio"], offered, inPool, 2)), ["ohio: m7a@b r7a@a", "ohio: m7a@a m7a@b r7a@a"]);
 });
 
-test("a region whose pools are all at the cap is passed over for the next one", () => {
+test("a cheaper region whose pools are all at the cap is still tried before a dearer one (FUT-6459)", () => {
   const offered = new Map([["ohio", pools("m7a@a")], ["virginia", pools("m7a@x", "r7a@y")]]);
-  assert.deepEqual(plan(spotAttempts(["ohio", "virginia"], offered, new Map([["m7a@a", 2]]), 2)), ["virginia: m7a@x r7a@y"]);
+  assert.deepEqual(plan(spotAttempts(["ohio", "virginia"], offered, new Map([["m7a@a", 2]]), 2)), ["ohio: m7a@a", "virginia: m7a@x r7a@y"]);
 });
 
 test("when every pool of every region is at the cap, all of them stay open: a waiting job costs more", () => {
@@ -213,13 +213,16 @@ test("when every pool of every region is at the cap, all of them stay open: a wa
   assert.deepEqual(plan(spotAttempts(["ohio", "virginia", "nowhere"], offered, inPool, 2)), ["ohio: m7a@a r7a@a", "virginia: m7a@x"]);
 });
 
-test("regions go by placement tier, then by the configured (cheapest-first) order", () => {
-  const regions = ["us-east-2", "eu-north-1", "us-east-1"];
-  assert.deepEqual(regionOrder(regions, new Map([["us-east-2", 9], ["eu-north-1", 9], ["us-east-1", 9]])), regions);
-  // One point is noise: Ohio at 7 still beats Virginia at 9.
-  assert.deepEqual(regionOrder(regions, new Map([["us-east-2", 7], ["eu-north-1", 8], ["us-east-1", 9]])), regions);
-  // A crowded Ohio drops behind both.
-  assert.deepEqual(regionOrder(regions, new Map([["us-east-2", 3], ["eu-north-1", 5], ["us-east-1", 9]])), ["us-east-1", "eu-north-1", "us-east-2"]);
+test("regions go cheapest first by live spot price; only a crowded score (1-3) demotes one (FUT-6459)", () => {
+  const regions = ["eu-north-1", "us-east-1", "eu-west-3"];
+  const prices = new Map([["eu-north-1", 0.094], ["us-east-1", 0.179], ["eu-west-3", 0.059]]);
+  assert.deepEqual(regionOrder(regions, new Map(), prices), ["eu-west-3", "eu-north-1", "us-east-1"]);
+  // A middling score does not send the fleet to a dearer region.
+  assert.deepEqual(regionOrder(regions, new Map([["eu-west-3", 5], ["us-east-1", 9]]), prices), ["eu-west-3", "eu-north-1", "us-east-1"]);
+  // A crowded Paris drops behind both.
+  assert.deepEqual(regionOrder(regions, new Map([["eu-west-3", 3]]), prices), ["eu-north-1", "us-east-1", "eu-west-3"]);
+  // A region whose price could not be read goes after every priced one.
+  assert.deepEqual(regionOrder(regions, new Map(), new Map([["us-east-1", 0.179]])), ["us-east-1", "eu-north-1", "eu-west-3"]);
 });
 
 test("without scores the configured order decides", () => {
