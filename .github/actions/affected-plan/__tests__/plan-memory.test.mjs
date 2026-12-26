@@ -25,9 +25,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "plan.mjs");
+const MODULES = pathToFileURL(join(dirname(CLI), "lib", "modules.mjs")).href;
 
 const SOURCES = 240;
 const MIGRATIONS = 200;
@@ -151,4 +152,45 @@ test("a plan over many migrations and a large source tree fits a heap that holds
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("an import record does not keep its file's text alive", () => {
+  // 1,000 modules of about 16 KB, of which only the import records are kept:
+  // a few hundred bytes each. A record that is a view into the text it was cut
+  // from keeps all 16 MB of it, twice — raw and comment-stripped; the graph of
+  // a large tree held 490 MB that way. Measured on Node 22: the copies fit a
+  // 16 MB heap, the views do not fit 40 MB. The names are long on purpose: the
+  // engine copies a short substring and keeps a view only of a longer one, and
+  // every part of a record — its names, its bindings, a glob's patterns, the
+  // names a deferred import reads — has to be a copy for the text to be free.
+  const script = `
+    import { parseImports } from ${JSON.stringify(MODULES)};
+    const kept = [];
+    for (let i = 0; i < 1000; i += 1) {
+      const lines = [
+        'import { firstBindingOfModule' + i + ' as localNameOfModule' + i + ', secondBindingOfModule' + i + ' } from "./dependency-' + i + '";',
+        'export { thirdBindingOfModule' + i + ' as publicNameOfModule' + i + ' } from "./another-dependency-' + i + '";',
+        'const pagesOfModule = import.meta.glob("./pages-of-module-' + i + '/**/*.page.ts", { eager: true });',
+        'const { deferredBindingOfModule' + i + ' } = await import("./a-deferred-dependency-' + i + '");',
+      ];
+      for (let n = 0; n < 340; n += 1) lines.push('const value_' + i + '_' + n + ' = "module ' + i + ' keeps entry ' + n + '";');
+      kept.push(parseImports(lines.join("\\n") + "\\n"));
+    }
+    process.stdout.write(JSON.stringify([kept.length, kept.flat().length, kept[999]]));
+  `;
+  const run = spawnSync(process.execPath, ["--max-old-space-size=28", "--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.doesNotMatch(run.stderr, /heap out of memory/, "the records held their files' text past a 28 MB heap");
+  assert.equal(run.status, 0, run.stderr.slice(-2000));
+  const [files, records, last] = JSON.parse(run.stdout);
+  assert.deepEqual([files, records], [1000, 4000]);
+  // Copies, character for character.
+  const [named, reexport, glob, deferred] = last;
+  assert.equal(named.spec, "./dependency-999");
+  assert.equal(named.text, 'import { firstBindingOfModule999 as localNameOfModule999, secondBindingOfModule999 } from "./dependency-999";');
+  assert.equal(named.statement, named.text.slice(0, -1));
+  assert.deepEqual(named.names, ["firstBindingOfModule999", "secondBindingOfModule999"]);
+  assert.deepEqual(named.bindings, [["firstBindingOfModule999", "localNameOfModule999"], ["secondBindingOfModule999", "secondBindingOfModule999"]]);
+  assert.deepEqual(reexport.bindings, [["thirdBindingOfModule999", "publicNameOfModule999"]]);
+  assert.deepEqual(glob.glob.patterns, ["./pages-of-module-999/**/*.page.ts"]);
+  assert.deepEqual(deferred.reads, ["deferredBindingOfModule999"]);
 });

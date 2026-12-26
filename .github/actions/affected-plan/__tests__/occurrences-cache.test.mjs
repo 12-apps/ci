@@ -106,6 +106,14 @@ test("two memos over one store of file facts answer as two memos with a store ea
   assert.deepEqual(first, entriesForMatches({ files, textOf, isTest, specs: specsOf() }));
   assert.deepEqual(second, entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf() }));
   assert.notDeepEqual(second, first, "the fixture must tell the two lists apart");
+  // Every per-file fact is in the store, so none is built and held twice; the
+  // second memo, over fewer files, added nothing to it.
+  const sizes = () => Object.fromEntries(Object.entries(facts).map(([name, map]) => [name, map.size]));
+  const held = sizes();
+  assert.deepEqual(Object.keys(held).sort(), ["decls", "lowerWords", "reach", "words"]);
+  for (const [name, size] of Object.entries(held)) assert.ok(size > 0, `${name} is not in the store`);
+  entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf(), cache: matchCache(facts) });
+  assert.deepEqual(sizes(), held);
   // And the other way round: a list the store has not seen whole yet.
   const grown = fileFacts();
   entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf(), cache: matchCache(grown) });

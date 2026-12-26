@@ -17,6 +17,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "plan.mjs");
+const { databaseFacts, databaseRoutes } = await import("../lib/database.mjs");
 
 const CONFIG = {
   workspaces: [],
@@ -365,4 +366,38 @@ test("changedFields: @@index lines name no field; @@unique and table-level attri
   assert.deepEqual([...changedFields(body, `${body}  @@unique([a, b])\n`)].sort(), ["a", "b"]);
   assert.equal(changedFields(body, `${body}  @@id([a, b])\n`), "*");
   assert.equal(changedFields(body, `${body}  @@fulltext([a])\n`), "*");
+});
+
+test("a second router run handed the first run's store reads no source file again", () => {
+  // A plan runs the router twice over one checkout — the selection, then the
+  // input hashes — and the second run used to read, strip and index every
+  // source file again beside the first run's copy (FUT-9060). The store is
+  // what the first run read; emptying the files between the runs shows which
+  // run reads.
+  const migration = "db/migrations/20260102000000_backfill/migration.sql";
+  const { root } = repo({ [migration]: `-- @domains: tenancy\nUPDATE "clients" SET "cancel_roles" = '[]' WHERE "cancel_roles" IS NULL;\n` });
+  const tracked = spawnSync("git", ["ls-files"], { cwd: root, encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+  const sourceFiles = tracked.filter((f) => f.startsWith("src/"));
+  const run = (facts) =>
+    databaseRoutes({
+      repoRoot: root,
+      config: CONFIG.database,
+      lane: "unit",
+      changed: [migration],
+      deleted: [],
+      readBase: () => null,
+      trackedFiles: tracked,
+      sourceFiles,
+      isTest: (f) => f.endsWith(".test.ts"),
+      ...(facts ? { facts } : {}),
+    });
+  const answer = (result) => [...result.routes].map(([file, route]) => [file, route.entries]);
+  const facts = databaseFacts();
+  const first = answer(run(facts));
+  assert.ok(first[0][1].includes("src/tenant.ts#cancelRolesOf"), JSON.stringify(first));
+  assert.deepEqual(answer(run()), first, "with or without a store, the same answer");
+
+  for (const file of sourceFiles) writeFileSync(join(root, file), "");
+  assert.deepEqual(answer(run(facts)), first, "the store answered: nothing was read again");
+  assert.notDeepEqual(answer(run()), first, "a run with no store reads the files as they now are");
 });

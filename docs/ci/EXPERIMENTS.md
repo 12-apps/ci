@@ -1081,7 +1081,11 @@ resolved by this measurement. No row shows the plan slower beyond it.
 
 **Regression watch:** `plan-memory.test.mjs` plans a fixture of 200 migrations and 24 MB of source
 under a 200 MB heap. On `c8b1821` it fails with the same out-of-memory error (the fixture did not
-fit 260 MB); with the change it passes in 8 s and fits 150 MB.
+fit 260 MB); with the change it passes in 8 s and fits 150 MB. Its second test keeps only the
+import records of 1,000 modules under a 28 MB heap (the copies fit 16 MB, the views did not fit
+40 MB). `database.test.mjs` empties the source files between two router runs that share a store
+and gets the same answer; `occurrences-cache.test.mjs` pins that every per-file fact is in the
+store. Reverting any one part of the change (14 single-line reverts tried) fails one of the three.
 
 **Not done:** the word index is still two sets per file (368 MB on that tree). It is the next
 thing to remove if the highest `Mark-Compact` climbs back toward the limit.
