@@ -1032,3 +1032,59 @@ served, or a carried chunk 404s within `carryDays`. Rollback: the consumer remov
 from its descriptors (its statics return to Pages, or it leaves `ENABLE_DEPLOY_CLOUDFLARE` off), or
 this change is reverted and `v2` moves back. Nothing is live before the consumer sets the flag and
 the secrets, so there is no deadline at which the test silently becomes the configuration.
+
+## E-018 — The plan holds each source file once (FUT-9060)
+
+**Date:** 2026-12-26 · **Status:** Local proof complete; the consumer's first Integration Plan
+runs on `v2` are the hosted proof
+
+**Question:** a consumer's Integration Plan died with `JavaScript heap out of memory` at a 2 GB
+heap. What holds the memory, and can the plan hold less with the same output and no more time?
+A larger heap or machine was not an option: a job that needs one is the defect.
+
+**Baseline:** engine `c8b1821`, a consumer tree of 30,125 source files and about 600 migrations, the
+lane's own command (`--lane integration`, 26 shards, `--explain true`) in a clean checkout,
+Node 22, `--max-old-space-size=2048 --trace-gc`. On the head that failed in CI the plan died
+after 172.9 s; its last `Mark-Compact` left 2,023.6 MB in use. A second head of the same pull
+request finished in 285.9 s with 1,992.7 MB left by its highest `Mark-Compact`.
+
+**Method:** live heap after a forced collection at each phase of an instrumented copy, and a
+sampling heap profile attributed by allocation site. Then the two changes below, and each plan
+compared byte for byte (`cmp`) with the baseline's on five heads.
+
+**What held it:**
+- 1,207 MB at the end of the selection and never released: the import graph kept 490 MB (each
+  import record's strings were views into its file's raw and comment-stripped text, so 30,000
+  whole texts stayed alive for a few dozen characters each); the database router's stripped texts
+  177 MB; its word index 368 MB (4.4 M set members, and as many lower-cased); declarations 30 MB.
+- 855 MB more during the input hashes: the router ran a second time, over every tracked database
+  file, and rebuilt its own copy of the texts, the word index and the declarations while the
+  first run's copy was still reachable through the selection's answer. Live heap reached
+  2,075 MB.
+
+**Change:** the two router runs share one store of per-file facts (`databaseFacts()`); an import
+record copies its strings out of the text they were cut from.
+
+**Results** (same command, 2048 MB heap; highest = most left in use by any `Mark-Compact`):
+
+| head | before: exit, wall, highest | after: exit, wall, highest | plan |
+|---|---|---|---|
+| failing head (schema + migrations) | 134 (out of memory), 172.9 s, 2,023.6 MB | 0, 278.1 s, 1,053.5 MB | identical to the baseline's at a 4 GB heap (306.3 s) |
+| same pull request, later head | 0, 285.9 s, 1,992.7 MB | 0, 229.7 s, 774.1 MB | identical |
+| no database change | 0, 370.9 s, 1,073.5 MB | 0, 337.7 s, 441.9 MB | identical |
+| plain-SQL migrations only | 0, 283.5 s, 1,826.0 MB | 0, 199.0 s, 700.0 MB | identical |
+| a package change | 0, 188.1 s and 227.7 s, 1,437.9 MB | 0, 201.2 s and 215.4 s, 740.3 MB | identical, both times |
+
+Wall times are single runs on a shared 4-CPU machine, except the last row, run twice: its two
+baseline runs differ by 20%, so a difference of that size between a before and an after is not
+resolved by this measurement. No row shows the plan slower beyond it.
+
+**Regression watch:** `plan-memory.test.mjs` plans a fixture of 200 migrations and 24 MB of source
+under a 200 MB heap. On `c8b1821` it fails with the same out-of-memory error (the fixture did not
+fit 260 MB); with the change it passes in 8 s and fits 150 MB.
+
+**Not done:** the word index is still two sets per file (368 MB on that tree). It is the next
+thing to remove if the highest `Mark-Compact` climbs back toward the limit.
+
+**Revert if:** a plan differs from the previous engine's on the same tree. Rollback: revert the
+commit and move `v2` back; no input, output or configuration changed.

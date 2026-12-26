@@ -295,6 +295,29 @@ export function bindingsOf(clause) {
 }
 
 /**
+ * `value` with every string in it copied out of the text it was cut from.
+ *
+ * A substring a regex match or a `split` hands back is not a copy: the engine
+ * keeps it as a view of the WHOLE string it came from, so one import record
+ * kept in the graph kept its file's entire source alive, twice (the raw text
+ * and the comment-stripped one). Over future-pay's 30,000 graph files that was
+ * 440 MB held from the first graph to the end of the plan, for a few dozen
+ * characters per record. Joining a string to another and cutting it back out
+ * leaves a view of that short joined string instead, so the file's text is
+ * free once its imports are read. The values are the same, character for
+ * character.
+ */
+const owned = (value) => {
+  if (typeof value === "string") return ` ${value}`.slice(1);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) value[i] = owned(value[i]);
+  } else if (value && typeof value === "object") {
+    for (const key of Object.keys(value)) value[key] = owned(value[key]);
+  }
+  return value;
+};
+
+/**
  * Every import statement in one file's source.
  *
  * @returns {{spec:string, typeOnly:boolean, wildcard:boolean, names:string[], line:number, text:string}[]}
@@ -365,7 +388,7 @@ export function parseImports(rawSource) {
     push("<import.meta.glob>", "", m.index, true);
     Object.assign(out[out.length - 1], { dynamic: true, glob: glob ?? true, unbounded: !glob });
   }
-  return out.sort((a, b) => a.position - b.position).map(({ position, ...record }) => record);
+  return out.sort((a, b) => a.position - b.position).map(({ position, ...record }) => owned(record));
 }
 
 /**
