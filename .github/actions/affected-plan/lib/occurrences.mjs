@@ -90,21 +90,35 @@ export function entriesForMatches({ files, textOf, isTest, specs, cache = null }
 }
 
 /**
+ * What a memo knows about each FILE, whatever list of files it is asked about:
+ * its words, its declarations, the exports a set of them reaches. Each is a
+ * pure function of the file's text, so one store may serve several memos —
+ * the database router runs twice in a plan (the selection, then the input
+ * hashes), over nearly the same 30,000 files, and with a store per run the
+ * second run rebuilt and held a second copy of all of it, about 850 MB, beside
+ * the first (FUT-9060). Valid only while `textOf` stays the same.
+ */
+export function fileFacts() {
+  return { words: new Map(), lowerWords: new Map(), decls: new Map(), reach: new Map() };
+}
+
+/**
  * The memo `entriesForMatches` shares across calls: which files a pattern
  * matches (keyed by its source and flags — the specs are rebuilt per call, so
  * the RegExp objects differ while the patterns repeat), and each file's
- * declarations. Valid only while `files` and `textOf` stay the same.
+ * declarations. Valid only while `files` and `textOf` stay the same; the
+ * per-file half lives in `facts`, which outlives a change of `files`.
+ *
+ * @param {ReturnType<typeof fileFacts>} [facts]
  */
-export function matchCache() {
+export function matchCache(facts = fileFacts()) {
   const byPattern = new Map();
-  const decls = new Map();
-  const reach = new Map();
+  const { decls, reach, words, lowerWords } = facts;
   // file -> its set of whole words. `\b` splits exactly where [A-Za-z0-9_]
   // does, so `\b(?:a|b)\b` over plain identifiers matches a text iff one of
   // them is among its words: a Set lookup per name instead of a regex per file.
   // Thousands of such patterns (one per model field) over thousands of files
   // were most of what was left of the plan once the memo was in.
-  const words = new Map();
   const wordsOf = (file, textOf) => {
     let set = words.get(file);
     if (!set) {
@@ -114,7 +128,6 @@ export function matchCache() {
     return set;
   };
   // The same, lower-cased: the anchor pre-filter of a case-insensitive pattern.
-  const lowerWords = new Map();
   const lowerWordsOf = (file, textOf) => {
     let set = lowerWords.get(file);
     if (!set) {

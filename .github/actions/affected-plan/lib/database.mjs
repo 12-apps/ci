@@ -58,7 +58,7 @@ import { join } from "node:path";
 import { changedBlocks, changedFields, schemaBlocks, schemaModels, delegateOf } from "../../migration-domains/lib/prisma-schema.mjs";
 import { loadRegistry } from "../../migration-domains/lib/registry.mjs";
 import { migrationEffects, readDeclaration, walkMigrations } from "../../migration-domains/lib/sql.mjs";
-import { entriesForMatches, matchCache, withAnchors } from "./occurrences.mjs";
+import { entriesForMatches, fileFacts, matchCache, withAnchors } from "./occurrences.mjs";
 import { stripComments } from "./modules.mjs";
 
 /** Every Prisma delegate operation — a property access followed by one of these is a query. */
@@ -142,10 +142,12 @@ function sqlSignature(sql) {
  * @param {string[]} options.trackedFiles every committed path (git ls-files)
  * @param {string[]} options.sourceFiles  the lane's graph files
  * @param {(f:string)=>boolean} options.isTest
+ * @param {ReturnType<typeof databaseFacts>} [options.facts]
+ *   what an earlier run over the same checkout already read; absent, this run reads for itself
  * @returns {{ handles: (path:string)=>boolean, routes: Map<string,{entries:string[], why:string}>, problems: Map<string,string> }}
  */
 export function databaseRoutes(options) {
-  const { repoRoot, config, lane, changed, deleted, readBase, trackedFiles, sourceFiles, isTest, forInputs = false } = options;
+  const { repoRoot, config, lane, changed, deleted, readBase, trackedFiles, sourceFiles, isTest, forInputs = false, facts = databaseFacts() } = options;
   const migrationRe = new RegExp(config.migrations ?? String.raw`(^|/)prisma/migrations/[^/]+/migration\.sql$`);
   const schemaRe = config.schemaFiles ? new RegExp(config.schemaFiles) : null;
   const mode = config.lanes?.[lane] ?? "effects";
@@ -210,7 +212,7 @@ export function databaseRoutes(options) {
   const isCarrier = (f) => carrierRes.some((re) => re.test(f));
   const markerRe = config.readerMarker ? new RegExp(config.readerMarker) : null;
   const namedRe = /\b\d{14}_[A-Za-z0-9_]+/g;
-  const textCache = new Map();
+  const textCache = facts.texts;
   const textOf = (file) => {
     if (!textCache.has(file)) {
       const raw = readHead(file);
@@ -258,7 +260,7 @@ export function databaseRoutes(options) {
    *   a key `table:<name>` is a table no model maps (a dropped one)
    * @returns {string[]} entries, `file` or `file#a,b`
    */
-  const scanCache = matchCache();
+  const scanCache = matchCache(facts.files);
   const scan = (targets) => {
     const specs = [];
     for (const [key, what] of targets) {
@@ -441,6 +443,19 @@ export function databaseRoutes(options) {
     }
 
   return { handles, routes, problems };
+}
+
+/**
+ * What the router reads from the checkout's source files, kept between runs:
+ * each file's comment-stripped text and what the scan derives from it. A plan
+ * runs the router twice — once for the selection, once for the input hashes —
+ * and the first run's memory stays reachable until the plan ends, so a second
+ * run that read everything again held two copies of it (FUT-9060). Pass the
+ * same store to both. Valid for one checkout: every fact is read from the
+ * files as they are on disk.
+ */
+export function databaseFacts() {
+  return { texts: new Map(), files: fileFacts() };
 }
 
 /**
