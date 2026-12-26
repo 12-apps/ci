@@ -300,7 +300,7 @@ export function bindingsOf(clause) {
  * A substring a regex match or a `split` hands back is not a copy: the engine
  * keeps it as a view of the WHOLE string it came from, so one import record
  * kept in the graph kept its file's entire source alive, twice (the raw text
- * and the comment-stripped one). Over future-pay's 30,000 graph files that was
+ * and the comment-stripped one). Over a consumer's 30,000 graph files that was
  * 440 MB held from the first graph to the end of the plan, for a few dozen
  * characters per record. Joining a string to another and cutting it back out
  * leaves a view of that short joined string instead, so the file's text is
