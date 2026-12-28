@@ -77,7 +77,8 @@ have an older base.
   re-run keeps), read through the contents API beside the other reads.
 - **Printed, never used:** the draw and the outputs read the default branch
   alone. A pull request's own tree changes only the outcomes on its own line.
-- **Left out:** a bad or duplicate name, or any other `action`, with a note.
+- **Left out:** a bad or duplicate name, or any other `action`, with a note. A
+  file over 1,000,000 characters is not parsed at all.
 - **Fails quietly:** if the read fails, the line has no outcomes. The reason is
   on a log line of its own, `experiment outcomes at this commit: …`, never a
   warning. A reader must take a line with no outcomes as "not known".

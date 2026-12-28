@@ -25,12 +25,17 @@ async function get(path, accept = "application/vnd.github+json") {
 
 const registryAt = (ref) => get(`/repos/${env.REPO}/contents/${encodeURI(env.FILE)}?ref=${encodeURIComponent(ref)}`, "application/vnd.github.raw+json");
 
+const MAX_OWN_REGISTRY = 1_000_000; // characters
+
 /** The outcomes in the run's own tree: {list, notes}. It never throws, and a failure is an empty list with a note. */
 async function outcomesAtCommit(sha) {
   // Without a full commit the API could answer with another tree's file.
   if (!/^[0-9a-f]{40}$/.test(sha ?? "")) return { list: [], notes: ["no commit to read"] };
   const own = await registryAt(sha);
   if (own.error) return { list: [], notes: [own.error] };
+  // A pull request can commit any file here, and parsing a huge one runs out of
+  // memory or past the time limit, before the outputs are written.
+  if (own.body.length > MAX_OWN_REGISTRY) return { list: [], notes: ["the registry is too large"] };
   try {
     return outcomesOf(JSON.parse(own.body));
   } catch {

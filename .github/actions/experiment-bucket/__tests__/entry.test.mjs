@@ -21,7 +21,7 @@ const FILE_PATH = "/repos/o/r/contents/.github/ci-experiments.json";
 function fakeApi(routes) {
   const seen = [];
   const server = createServer((req, res) => {
-    seen.push({ url: req.url, auth: req.headers.authorization });
+    seen.push({ url: req.url, auth: req.headers.authorization, at: Date.now() });
     // A route with its query wins, so a test can give one ref its own file.
     const hit = routes[req.url] ?? routes[req.url.split("?")[0]];
     if (hit === HANG) return;
@@ -251,6 +251,25 @@ test("an own tree that cannot be read changes neither the line nor the outputs, 
     assert.equal(r.stdout, `${LINE}\nexperiment outcomes at this commit: ${why}\n`);
     assert.equal(r.out, OUTPUTS);
   }
+});
+
+test("the draw's reads do not wait for a hung read of the own tree", async () => {
+  const r = await withTree(HANG, { EXPERIMENT_BUCKET_TIMEOUT_MS: "3000" });
+  const sent = (ref) => r.seen.find((s) => s.url === `${FILE_PATH}?ref=${ref}`).at;
+  assert.ok(sent("main") - sent(SHA) < 1500, "the default branch is read before the hung read times out");
+  assert.equal(r.out, OUTPUTS);
+});
+
+test("an own registry over a million characters is never parsed", async () => {
+  const sized = (length) => {
+    const text = JSON.stringify(decided);
+    return text + " ".repeat(length - text.length);
+  };
+  const over = await withTree(sized(1_000_001));
+  assert.equal(over.stdout, `${LINE}\nexperiment outcomes at this commit: the registry is too large\n`);
+  assert.equal(over.out, OUTPUTS);
+  const at = await withTree(sized(1_000_000));
+  assert.equal(at.stdout, `${LINE} outcomes="alpha:kept beta:reverted"\n`);
 });
 
 test("outcomes still print when the default branch's registry cannot be read", async () => {
