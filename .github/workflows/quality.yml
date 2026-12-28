@@ -88,6 +88,17 @@ on:
         type: string
         required: false
         default: ''
+      generated-artifact:
+        description: >-
+          OPT-IN. Repo-relative path of a `generated-artifact` descriptor
+          (see .github/actions/generated-artifact). E2E Reliability restores the
+          folder the static tier published in this run before `pre-e2e-command`,
+          checked against the same key. Nothing published, another key or any
+          error leaves the command to generate as it does today.
+          Empty (the default) runs no step of it.
+        type: string
+        required: false
+        default: ''
       e2e-build-artifact-name:
         description: Optional same-run immutable workspace build artifact published by Reliability before tests.
         type: string
@@ -852,6 +863,16 @@ jobs:
         run: |
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee install.log
+      # Between the install and the first command that generates. Any problem
+      # leaves `pre-e2e-command` to generate, and never fails the job.
+      - name: Restore the generated folder
+        if: ${{ inputs.generated-artifact != '' && steps.changed-specs.outputs.any == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: 12-apps/ci/.github/actions/generated-artifact@v2
+        with:
+          mode: restore
+          descriptor: ${{ inputs.generated-artifact }}
       - name: Pre-e2e setup
         if: ${{ steps.changed-specs.outputs.any == 'true' && inputs.pre-e2e-command != '' }}
         shell: bash

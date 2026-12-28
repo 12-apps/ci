@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { entriesForMatches, identifierAlternation, matchCache, withAnchors } from "../lib/occurrences.mjs";
+import { entriesForMatches, fileFacts, identifierAlternation, matchCache, withAnchors } from "../lib/occurrences.mjs";
 
 const texts = {
   "a.ts": "export function load() { return db.client.findMany({ where: { orderId: 1 } }); }\nexport const other = 1;\n",
@@ -92,4 +92,58 @@ test("a global pattern is probed statelessly, so the memo cannot depend on file 
   const forward = [...matchCache().matching(re, files, textOf)].sort();
   const backward = [...matchCache().matching(re, [...files].reverse(), textOf)].sort();
   assert.deepEqual(forward, backward);
+});
+
+// FUT-9060: the router runs twice in a plan, over two lists of files that
+// differ by a few. The per-file half of the memo is shared between the runs —
+// a second copy of it was 850 MB on a large tree — and the per-pattern half is
+// not: which files a pattern matches is an answer about ONE list.
+test("two memos over one store of file facts answer as two memos with a store each", () => {
+  const facts = fileFacts();
+  const fewer = files.filter((f) => f !== "f.ts" && f !== "a.ts");
+  const first = entriesForMatches({ files, textOf, isTest, specs: specsOf(), cache: matchCache(facts) });
+  const second = entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf(), cache: matchCache(facts) });
+  assert.deepEqual(first, entriesForMatches({ files, textOf, isTest, specs: specsOf() }));
+  assert.deepEqual(second, entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf() }));
+  assert.notDeepEqual(second, first, "the fixture must tell the two lists apart");
+  // Every per-file fact is in the store, so none is built and held twice; the
+  // second memo, over fewer files, added nothing to it.
+  const sizes = () => Object.fromEntries(Object.entries(facts).map(([name, map]) => [name, map.size]));
+  const held = sizes();
+  assert.deepEqual(Object.keys(held).sort(), ["decls", "lowerWords", "reach", "words"]);
+  for (const [name, size] of Object.entries(held)) assert.ok(size > 0, `${name} is not in the store`);
+  entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf(), cache: matchCache(facts) });
+  assert.deepEqual(sizes(), held);
+  // And the other way round: a list the store has not seen whole yet.
+  const grown = fileFacts();
+  entriesForMatches({ files: fewer, textOf, isTest, specs: specsOf(), cache: matchCache(grown) });
+  assert.deepEqual(entriesForMatches({ files, textOf, isTest, specs: specsOf(), cache: matchCache(grown) }), first);
+});
+
+test("a second memo over the same store indexes no file again", () => {
+  const facts = fileFacts();
+  const re = /\b(?:fooBar|orderIdish)\b/;
+  const anchored = mention();
+  let reads = 0;
+  const counted = (f) => {
+    reads += 1;
+    return textOf(f);
+  };
+  const one = matchCache(facts);
+  assert.deepEqual([...one.matching(re, files, counted)].sort(), ["c.ts", "f.ts"]);
+  one.matching(anchored, files, counted);
+  const indexed = reads;
+  assert.ok(indexed >= files.length, "the first memo reads every file to index it");
+  reads = 0;
+  const two = matchCache(facts);
+  assert.deepEqual([...two.matching(re, files, counted)].sort(), ["c.ts", "f.ts"]);
+  assert.equal(reads, 0, "the word index came from the store");
+  // An anchored pattern reads only the files holding one of its anchor words: to test them.
+  const hits = [...two.matching(anchored, files, counted)].sort();
+  assert.deepEqual(hits, [...one.matching(anchored, files, textOf)].sort());
+  assert.ok(reads > 0 && reads < files.length, `${reads} read(s) for ${files.length} files`);
+  // Without the store the same memo starts over.
+  reads = 0;
+  matchCache().matching(re, files, counted);
+  assert.equal(reads, files.length);
 });

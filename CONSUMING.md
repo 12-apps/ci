@@ -585,6 +585,94 @@ smoke — is skipped: red in seconds, with nothing scheduled. Pair it with the
 ([affected-plan README](./.github/actions/affected-plan/README.md)), which uses
 the same parse to select only the tests a migration can affect.
 
+### One job generates, the later jobs restore (opt-in)
+
+When many jobs of a run generate the same folder (a database client, an API
+client, a compiled schema), `Type Check` can publish the one it generated and
+the later jobs can restore it. Describe the folder once, in your repository:
+
+```json
+{
+  "name": "db-client",
+  "anchor": "packages/db/node_modules/some-client",
+  "path": "../.generated",
+  "inputs": ["packages/db/schema", "packages/db/generator.config.ts", "pnpm-lock.yaml"],
+  "env": ["GENERATOR_MODE"],
+  "command": "generator generate"
+}
+```
+
+- `anchor` is a directory whose symlinks are resolved first; `path` is the
+  generated folder relative to where the anchor really is. The folder must be
+  inside the repository.
+- `inputs` is everything the generator reads: files, folders, or one `*` in the
+  last segment. With `env`, `command`, the Node version and the platform they
+  make the key. An input that is missing means no hand-over.
+- `env` holds names of settings, never of secrets: the artifact carries an
+  unsalted hash of each value, which anyone who can download it can test
+  guesses against.
+
+Then name that file in every tier that takes part. `pre-typecheck-command` must
+run the generator: `Type Check` publishes whatever is in the folder after it, so
+without a generate it can publish the stub a package install left there.
+
+```yaml
+static:
+  uses: 12-apps/ci/.github/workflows/monorepo-static.yml@v2
+  with:
+    pre-typecheck-command: pnpm --filter db generate
+    generated-artifact: .github/db-client-artifact.json
+    generated-artifact-experiment: hand-over   # optional: only in that experiment's runs
+tests:
+  uses: 12-apps/ci/.github/workflows/monorepo-tests.yml@v2
+  with:
+    generated-artifact: ${{ needs.static.outputs.generated-artifact }}   # '' when this run hands nothing over
+```
+
+`package-gates.yml`, `nextjs-prod-smoke.yml` and `quality.yml` take the same input, and a job
+of your own can call the action after its install:
+
+```yaml
+- uses: 12-apps/ci/.github/actions/generated-artifact@v2
+  continue-on-error: true
+  timeout-minutes: 2
+  if: needs.static.outputs.generated-artifact != ''
+  with: { mode: restore, descriptor: '${{ needs.static.outputs.generated-artifact }}' }
+```
+
+A restore leaves a receipt, and **your generate step decides**: it must ask
+before it skips, because the tree may have changed since.
+
+```sh
+receipt=node_modules/.generated-artifact/db-client.json
+cli=$(node -p "JSON.parse(fs.readFileSync('$receipt')).cli || ''" 2>/dev/null || true)
+if [ -n "$cli" ] && node "$cli" check "$PWD" db-client; then
+  echo "db-client: already restored"
+else
+  generator generate
+fi
+```
+
+The `|| true` matters: these commands run under `bash -e`, where a missing
+receipt would otherwise end the script before it generates.
+
+No job waits for the artifact: one that starts before `Type Check` published
+generates for itself, and so does one that finds a damaged artifact, another
+key or a download error. Each restoring job logs one line, `generated-artifact
+<name>: restored in 2.9 s (…)` or `generated-artifact <name>: generated here:
+<why>`. Unset (the default), the steps are skipped.
+
+**Turning it off.** Remove the input from the callers, or switch the experiment
+off. That is enough. **Removing it from this repository** takes three steps, in
+order: the callers stop passing the input; the steps leave the workflows and `v2`
+moves; the action's folder is deleted only after every run already in progress
+has ended, because the runner fetches an action when a job starts.
+
+**Releasing a change to it.** The workflows name the action at `@v2`. From the
+merge that adds it until `v2` moves, a caller pinned to `main` or to the merge
+commit fails at set-up even with the input empty. So move `v2` right after the
+merge.
+
 ### CI experiments in random buckets of the same days (opt-in)
 
 ```yaml

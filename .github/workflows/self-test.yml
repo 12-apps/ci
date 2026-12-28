@@ -461,6 +461,18 @@ jobs:
         shell: bash
         run: node --test .github/actions/immutable-build-artifact/__tests__/*.test.mjs
 
+      - name: Generated folder hand-over
+        shell: bash
+        run: node --test .github/actions/generated-artifact/__tests__/*.test.mjs
+
+      - name: Generated folder hand-over wiring
+        shell: bash
+        run: node --test .github/workflows/__tests__/generated-artifact-wiring.test.mjs
+
+      - name: Generated folder hand-over recipe
+        shell: bash
+        run: node --test .github/workflows/__tests__/generated-artifact-recipe.test.mjs
+
       # The cost report's own script, lifted out of cost-report.yml and run
       # against a fake GitHub. Its failure is a number that looks right: with the
       # jobs on the self-hosted fleet it read "$0.00" for runs that cost real AWS
@@ -488,6 +500,11 @@ jobs:
       - name: Expo APK Sentry DSN
         shell: bash
         run: node --test .github/workflows/__tests__/expo-apk-sentry-dsn.test.mjs
+      # The JDK of expo-apk.yml and of the runner image: the download steps RUN
+      # against a stub curl, so a wrong checksum is seen to stop the build.
+      - name: Pinned JDK
+        shell: bash
+        run: node --test .github/workflows/__tests__/pinned-jdk.test.mjs
       - name: Expo APK Gradle cache key
         shell: bash
         run: node --test .github/workflows/__tests__/expo-apk-gradle-cache-key.test.mjs

@@ -159,7 +159,8 @@ on:
         description: >-
           JDK for Gradle. 17 is what React Native 0.86's Gradle plugin expects;
           21 works and 11 does not, so it is pinned rather than left to the
-          runner default.
+          runner default. `17` and `21` are the only values: each is one exact
+          Amazon Corretto build with its sha256, and any other stops the job.
         type: string
         required: false
         default: '17'
@@ -329,10 +330,55 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_USERCONFIG: ${{ github.workspace }}/.npmrc
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ inputs.java-version }}
+      # Amazon Corretto at an exact version, its sha256 checked BEFORE anything
+      # is unpacked. Not setup-java: it resolves "17" to the vendor's newest
+      # build at run time and checks no digest, and its Temurin came from
+      # api.adoptium.net, offline since 2026-12-24 over a security incident
+      # (future-pay FUT-9003). To bump a JDK, change version and sha256 together:
+      # https://corretto.aws/downloads/latest_sha256/amazon-corretto-17-x64-linux-jdk.tar.gz
+      # A version with no pin stops here: falling back to another source would
+      # put back what the pin is for.
+      - name: Install the pinned JDK
+        shell: bash
+        env:
+          JAVA_VERSION: ${{ inputs.java-version }}
+        run: |
+          set -euo pipefail
+          case "$JAVA_VERSION" in
+            17)
+              version=17.0.21.1.2
+              sha256=d8a350b5988f58e6186ddc1db584af170e9d56862816d4a578e9570d85307e2c
+              ;;
+            21)
+              version=21.0.13.1.2
+              sha256=2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948
+              ;;
+            *)
+              echo "::error::expo-apk.yml has no pinned JDK for java-version '$JAVA_VERSION'. Pass 17 or 21."
+              exit 1
+              ;;
+          esac
+          archive="$RUNNER_TEMP/corretto-$version.tar.gz"
+          home="$RUNNER_TEMP/corretto-$version"
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -o "$archive" \
+            "https://corretto.aws/downloads/resources/$version/amazon-corretto-$version-linux-x64.tar.gz"
+          if ! echo "$sha256  $archive" | sha256sum -c -; then
+            rm -f "$archive"
+            echo "::error::Amazon Corretto $version does not match its pinned sha256. Nothing was unpacked."
+            exit 1
+          fi
+          rm -rf "$home"
+          mkdir -p "$home"
+          tar -xzf "$archive" -C "$home" --strip-components=1
+          rm -f "$archive"
+          "$home/bin/java" -version
+          # The names setup-java exported, so Gradle and a caller's own scripts
+          # find the JDK where they did before.
+          {
+            echo "JAVA_HOME=$home"
+            echo "JAVA_HOME_${JAVA_VERSION}_X64=$home"
+          } >> "$GITHUB_ENV"
+          echo "$home/bin" >> "$GITHUB_PATH"
 
       # ── The SDK, minus the package Google withdrew ──────────────────────
       #

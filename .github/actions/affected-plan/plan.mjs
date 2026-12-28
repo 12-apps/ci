@@ -22,7 +22,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-import { databaseInputRoutes, databaseRoutes } from "./lib/database.mjs";
+import { databaseFacts, databaseInputRoutes, databaseRoutes } from "./lib/database.mjs";
 import { cutByDistance, distanceLine, distanceSetting, uncut } from "./lib/distance.mjs";
 import { explainByChange, explainByTest } from "./lib/explain.mjs";
 import { gherkinFeatures } from "./lib/gherkin.mjs";
@@ -250,6 +250,9 @@ if (gherkin && gherkin.projects.length === 0) {
  * not consulted, or it would widen the answer straight back.
  */
 let database = null;
+// Both router runs — this one and the input hashes' below — read the same
+// source files; one store between them, so each file is read and indexed once.
+const databaseMemo = databaseFacts();
 const resolveDatabase = () => {
   if (database || !config.database) return database;
   const tracked = git(["ls-files"]).split("\n").filter(Boolean);
@@ -263,6 +266,7 @@ const resolveDatabase = () => {
     trackedFiles: tracked,
     sourceFiles: listSourceFiles(repoRoot, laneConfig.roots ?? dirs),
     isTest,
+    facts: databaseMemo,
   });
   for (const [file, why] of database.problems) console.error(`::error::affected-plan (${lane}): ${file} ${why}`);
   for (const [file, route] of database.routes)
@@ -668,6 +672,7 @@ if (skipGreen && result.mode === "narrowed" && result.graph) {
       repoRoot, config: config.database, lane,
       trackedFiles: [...inputTree.keys()],
       sourceFiles: [...result.graph.edges.keys()], isTest,
+      facts: databaseMemo,
     }) : [];
     inputsReport = testInputs({
       tests: result.tests,

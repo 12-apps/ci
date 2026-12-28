@@ -129,14 +129,19 @@ ARG ANDROID_PACKAGES="platform-tools platforms;android-36 build-tools;36.0.0 ndk
 ENV ANDROID_HOME=/opt/android-sdk \
     ANDROID_SDK_ROOT=/opt/android-sdk
 # sdkmanager needs a JVM, and only here: a JDK is unpacked into /tmp and
-# deleted in the same layer (a job brings its own through setup-java). NOT an
+# deleted in the same layer (a job brings its own). NOT an
 # apt openjdk purged afterwards: `apt-get autoremove` then also removed the
 # GTK libraries Playwright's install-deps had pulled in as dependencies, and
 # the smoke test failed on a missing libgtk-3.so.0.
-ARG SDKMANAGER_JDK=https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse
+# The same Amazon Corretto 17 expo-apk.yml installs, checked against its sha256
+# BEFORE it is unpacked: a mismatch stops the build. Bump both lines together.
+ARG SDKMANAGER_JDK=https://corretto.aws/downloads/resources/17.0.21.1.2/amazon-corretto-17.0.21.1.2-linux-x64.tar.gz
+ARG SDKMANAGER_JDK_SHA256=d8a350b5988f58e6186ddc1db584af170e9d56862816d4a578e9570d85307e2c
 RUN apt-install ccache \
  && mkdir -p /tmp/jdk "$ANDROID_HOME/cmdline-tools" \
- && curl -fsSL "$SDKMANAGER_JDK" | tar -xz -C /tmp/jdk --strip-components=1 \
+ && curl -fsSL -o /tmp/jdk.tar.gz "$SDKMANAGER_JDK" \
+ && echo "$SDKMANAGER_JDK_SHA256  /tmp/jdk.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/jdk.tar.gz -C /tmp/jdk --strip-components=1 \
  && export JAVA_HOME=/tmp/jdk \
  && curl -fsSL -o /tmp/cmdline-tools.zip \
       "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS}_latest.zip" \
@@ -147,7 +152,7 @@ RUN apt-install ccache \
  && "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$@" > /dev/null \
  && test -x "$ANDROID_HOME/ndk/27.1.12297006/ndk-build" \
  && test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake" \
- && rm -rf /tmp/jdk /tmp/cmdline-tools.zip /var/lib/apt/lists/* /root/.android \
+ && rm -rf /tmp/jdk /tmp/jdk.tar.gz /tmp/cmdline-tools.zip /var/lib/apt/lists/* /root/.android \
  && chown -R runner:runner "$ANDROID_HOME" \
  && ccache --version
 

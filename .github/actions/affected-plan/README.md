@@ -463,6 +463,26 @@ not bind from `<spec>`, seeds the whole file, as a plain line does. The route
 answers for the claim that nothing ELSE of the package changed for that file,
 its load-time effects included; when it cannot tell, it prints the plain line.
 
+### What the plan holds in memory
+
+A plan asks the router twice: once for the changed database files (the
+selection), once for every tracked one (the input hashes). Both read the same
+source files, so both are handed one store, `databaseFacts()`: each file's
+comment-stripped text, its words, its declarations. The first answer stays
+reachable until the plan ends, so a second run that read for itself held a
+second copy of every file — on a tree of 30,000 source files and 600
+migrations that was 850 MB on top of 1.2 GB, and the plan died at a 2 GB heap
+(FUT-9060). An import record kept in the graph is likewise a copy of its few
+strings and not a view into its file's text, which would keep the whole text
+alive for the graph's lifetime.
+
+Neither changes an answer; `plan-memory.test.mjs` runs a plan over 200
+migrations and 24 MB of source under a heap that fits the source once. A new
+per-file fact belongs in that store, and a new record kept for the whole plan
+must not be cut from a file's text without copying it. When a plan is short of
+memory, measure it (`node --trace-gc`, a sampling heap profile) and remove
+what it holds; the heap limit is not the fix.
+
 ## Seeded data — `keys` routes
 
 An end-to-end suite provisions its world from modules no test imports — a
@@ -598,6 +618,11 @@ imports/routed reads** enter every per-test hash. A change to one seeds the
 lane's tests even when no test imports that setup file. A blind global prevents
 reuse. Database-owned paths retain domain-aware selection instead of widening
 all tests merely because the consumer also lists migrations as hash globals.
+On a pull request the globals are listed from the checkout (the merge commit)
+and read at the pull request head. A global that is not a module, such as a
+patch file, is also listed from the head: when `main` deletes or renames one
+the head still has, its line stays in the globals section. A test with a route
+to that file still gets a new hash: routes are read from the checkout.
 
 Static runtime-read routes and database routes are hash dependencies as well as
 selection declarations. Database hash routes are computed from the complete
