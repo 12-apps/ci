@@ -620,7 +620,8 @@ jobs:
       # Which CI experiment this run is in. First, and before the checkout: it
       # reads only the API (the registry on the default branch, the run's
       # creation time), so it costs one second and cannot be steered by the
-      # pull request's own tree. Skipped unless the caller opted in.
+      # pull request's own tree: the registry at the run's commit is read only
+      # to print its outcomes. Skipped unless the caller opted in.
       - name: Experiment bucket
         id: experiment
         if: ${{ inputs.experiments-file != '' }}

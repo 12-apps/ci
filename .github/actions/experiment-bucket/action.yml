@@ -5,6 +5,8 @@ description: >-
   read from its DEFAULT branch, says which experiment holds which digits from
   which moment. A registry with groups also draws the run once per group, into
   that group's own slots. Fails open: anything unreadable leaves the run in control.
+  The log line also names the outcomes recorded in the registry at the run's
+  own commit; they are printed and never used in the draw.
 
 inputs:
   file:

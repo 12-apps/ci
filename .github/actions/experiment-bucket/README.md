@@ -60,6 +60,28 @@ experiment is switched off), `invalid`, or the experiments joined by `+`.
 `control` and `idle` runs got no change from the group: a reader may compare
 with both, but only over dates when the same slots were idle.
 
+## Outcomes
+
+An experiment may record what was decided and applied:
+
+```json
+{ "name": "ts7", "outcome": { "action": "kept", "at": "2027-01-15T12:00:00-03:00" } }
+```
+
+`action` is `kept` or `reverted`. Write it in the same commit that applies the
+decision: then a tree that has one has the other, and a reader knows what a run
+carried from its line, not from a date. A run made after that merge can still
+have an older base.
+
+- **Which file:** the same path at the run's own commit (`GITHUB_SHA`, which a
+  re-run keeps), read through the contents API beside the other reads.
+- **Printed, never used:** the draw and the outputs read the default branch
+  alone. A pull request's own tree changes only the outcomes on its own line.
+- **Left out:** a bad or duplicate name, or any other `action`, with a note.
+- **Fails quietly:** if the read fails, the line has no outcomes. The reason is
+  on a log line of its own, `experiment outcomes at this commit: …`, never a
+  warning. A reader must take a line with no outcomes as "not known".
+
 ## Outputs and log line
 
 - `experiment` (`''` for control) and `digit`: the digit draw alone. On a
@@ -71,7 +93,10 @@ with both, but only over dates when the same slots were idle.
 
 Log line:
 `ci-experiment run=<id> digit=<d> experiment=<name|control> reason="…"`, then,
-only when a group answered, ` groups="<group>:<answer> <group>:<answer>"`.
+only when the run's own tree records an outcome,
+` outcomes="<name>:<action> <name>:<action>"`, then, only when a group answered,
+` groups="<group>:<answer> <group>:<answer>"`. `groups` stays last, because
+readers take it from the end of the line.
 With `annotate: 'true'` (monorepo-static: `experiments-annotate: true`) the
 same line is also a notice annotation on the job, so a reader takes a hundred
 runs' buckets from one GraphQL query (`CheckRun.annotations`) instead of one

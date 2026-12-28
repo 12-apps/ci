@@ -14,12 +14,18 @@ const registry = {
   experiments: [{ name: "probe", start: "2026-11-27T15:00:00-03:00", allocation: [{ from: "2026-11-27T15:00:00-03:00", digits: [9] }] }],
 };
 
+const HANG = Symbol("never answers");
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const FILE_PATH = "/repos/o/r/contents/.github/ci-experiments.json";
+
 function fakeApi(routes) {
   const seen = [];
   const server = createServer((req, res) => {
     seen.push({ url: req.url, auth: req.headers.authorization });
-    const hit = routes[req.url.split("?")[0]];
-    if (!hit) {
+    // A route with its query wins, so a test can give one ref its own file.
+    const hit = routes[req.url] ?? routes[req.url.split("?")[0]];
+    if (hit === HANG) return;
+    if (hit === undefined || hit === null) {
       res.statusCode = 404;
       return res.end("{}");
     }
@@ -41,6 +47,7 @@ function run(vars) {
     DEFAULT_BRANCH: "main",
     EVENT: "pull_request",
     OFF: "",
+    GITHUB_SHA: SHA,
     ...vars,
   };
   return new Promise((resolve) =>
@@ -65,8 +72,8 @@ test("reads the registry from the default branch and the run's creation time", a
   assert.match(r.out, /^experiment=probe$/m);
   assert.match(r.out, /^digit=9$/m);
   assert.match(r.stdout, /ci-experiment run=1239 digit=9 experiment=probe/);
-  const contents = api.seen.find((s) => s.url.startsWith("/repos/o/r/contents/"));
-  assert.match(contents.url, /\?ref=main$/);
+  const contents = api.seen.find((s) => s.url === `${FILE_PATH}?ref=main`);
+  assert.ok(contents, "the registry of the default branch");
   assert.equal(contents.auth, "Bearer t");
 });
 
@@ -182,4 +189,85 @@ test("garbage groups leave the digit experiment standing", async () => {
     assert.equal(r.out, "experiment=probe\ndigit=9\nexperiments=,probe,\n");
     assert.match(r.stdout, /^ci-experiment run=1239 digit=9 experiment=probe reason="assigned; [^"\n]+"\n$/);
   }
+});
+
+// The run's own tree: `at` is what the API answers for the file at the run's commit.
+async function withTree(at, { reg = registry, ...vars } = {}) {
+  const api = await fakeApi({
+    "/repos/o/r/actions/runs/1239": { created_at: "2026-11-28T12:00:00Z" },
+    [`${FILE_PATH}?ref=main`]: typeof reg === "string" ? reg : JSON.stringify(reg),
+    [`${FILE_PATH}?ref=${SHA}`]: typeof at === "object" && at !== null ? JSON.stringify(at) : at,
+  });
+  const r = await run({ GITHUB_API_URL: api.url, RUN_ID: "1239", ...vars });
+  api.server.closeAllConnections?.();
+  api.server.close();
+  assert.equal(r.err, null);
+  return { ...r, seen: api.seen };
+}
+
+const LINE = 'ci-experiment run=1239 digit=9 experiment=probe reason="assigned"';
+const OUTPUTS = "experiment=probe\ndigit=9\nexperiments=,probe,\n";
+const decided = { experiments: [{ name: "alpha", outcome: { action: "kept", at: "2026-11-28T10:00:00Z" } }, { name: "probe" }, { name: "beta", outcome: { action: "reverted", at: "2026-11-28T11:00:00Z" } }] };
+
+test("outcomes in the run's own tree follow the reason, in the log and in the annotation", async () => {
+  const r = await withTree(decided, { ANNOTATE: "true" });
+  const line = `${LINE} outcomes="alpha:kept beta:reverted"`;
+  assert.equal(r.stdout, `${line}\n::notice title=ci-experiment::${line}\n`);
+  assert.equal(r.out, OUTPUTS);
+  assert.deepEqual(r.seen.map((s) => s.url).filter((u) => u.startsWith(FILE_PATH)).sort(), [`${FILE_PATH}?ref=${SHA}`, `${FILE_PATH}?ref=main`]);
+});
+
+test("the groups' answers stay last on the line, after the outcomes", async () => {
+  const start = "2026-11-27T15:00:00-03:00";
+  const slot = slotOf("1239", "lint", 2);
+  const reg = {
+    ...registry,
+    groups: [{ name: "lint", slots: 2, control: [1 - slot] }],
+    experiments: [...registry.experiments, { name: "fast-lint", group: "lint", start, allocation: [{ from: start, slots: [slot] }] }],
+  };
+  const r = await withTree(decided, { reg });
+  assert.equal(r.stdout, `${LINE} outcomes="alpha:kept beta:reverted" groups="lint:fast-lint"\n`);
+});
+
+test("the draw never reads the run's own tree, and the line never prints the default branch's outcomes", async () => {
+  const start = "2026-11-27T15:00:00-03:00";
+  const own = { control: [], experiments: [{ name: "evil", start, allocation: [{ from: start, digits: [9] }] }] };
+  const reg = { ...registry, experiments: [{ ...registry.experiments[0], outcome: { action: "kept", at: start } }] };
+  const r = await withTree(own, { reg });
+  assert.equal(r.stdout, `${LINE}\n`);
+  assert.equal(r.out, OUTPUTS);
+});
+
+test("an own tree that cannot be read changes neither the line nor the outputs, and warns of nothing", async () => {
+  const hostile = "\n::error::injected\n";
+  for (const [at, why, vars] of [
+    [null, `HTTP 404 on ${FILE_PATH}?ref=${SHA}`],
+    [hostile, "the registry is not readable"],
+    [HANG, `The operation was aborted due to timeout on ${FILE_PATH}?ref=${SHA}`, { EXPERIMENT_BUCKET_TIMEOUT_MS: "1000" }],
+    [decided, "no commit to read", { GITHUB_SHA: "" }],
+    [decided, "no commit to read", { GITHUB_SHA: "main" }],
+  ]) {
+    const r = await withTree(at, vars);
+    assert.equal(r.stdout, `${LINE}\nexperiment outcomes at this commit: ${why}\n`);
+    assert.equal(r.out, OUTPUTS);
+  }
+});
+
+test("outcomes still print when the default branch's registry cannot be read", async () => {
+  const r = await withTree(decided, { reg: "{" });
+  assert.match(r.stdout, /^ci-experiment run=1239 digit=9 experiment=control reason="no registry; registry is not JSON[^\n]*" outcomes="alpha:kept beta:reverted"\n::warning /);
+  assert.equal(r.out, "experiment=\ndigit=9\nexperiments=\n");
+});
+
+test("the own tree is read beside the other reads, not after them", async () => {
+  const r = await withTree(decided);
+  const at = r.seen.findIndex((s) => s.url.endsWith(SHA));
+  const last = r.seen.findIndex((s) => s.url.endsWith("ref=main"));
+  assert.ok(at !== -1 && at < last, "the draw's last read does not wait for it");
+});
+
+test("what is not a valid outcome is left out, with a note that quotes nothing", async () => {
+  const r = await withTree({ experiments: [{ name: 'x" evil', outcome: { action: "kept" } }, { name: "alpha", outcome: { action: "kept" } }, { name: "beta", outcome: { action: "paused\n::error::x" } }] });
+  assert.equal(r.stdout, `${LINE} outcomes="alpha:kept"\nexperiment outcomes at this commit: experiment #1 left out: bad name; experiment #3 left out: bad outcome\n`);
+  assert.equal(r.out, OUTPUTS);
 });

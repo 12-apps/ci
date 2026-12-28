@@ -752,6 +752,13 @@ A group does not draw the registry's `control` digits, unless it says
 `"crossed": true`. On those digits `experiment` stays `''`, while `experiments`
 may name a crossed group's arm.
 
+When a decision is applied, the experiment may record it in the same commit, as
+`"outcome": { "action": "kept", "at": "<ISO date>" }` (`kept` or `reverted`). The
+log line of every run whose own tree has that commit then has
+` outcomes="<name>:<action>"` before the groups, so a report knows which runs
+carried the change.
+It is only printed: the draw reads the default branch alone.
+
 ### Replaying last run's failures first — the retry gate (opt-in)
 
 Every selector in this pipeline answers *what could this diff have broken?*
