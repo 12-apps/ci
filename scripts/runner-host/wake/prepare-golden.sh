@@ -79,10 +79,10 @@ if [[ -n "${PNPM_STORE_PACKAGES:-}" ]]; then
   done
   # The image this host was booted from may carry copies for more slots than
   # this one has. install.sh stopped those slots; nothing would replace them.
-  for old in /var/lib/ci-runner/slot-*-work; do
-    n="${old##*/slot-}"; n="${n%-work}"
+  for extra in /var/lib/ci-runner/slot-*-work; do
+    n="${extra##*/slot-}"; n="${n%-work}"
     [[ "$n" =~ ^[0-9]+$ ]] && (( n > slots )) || continue
-    rm -rf "$old" "/var/lib/ci-runner/slot-${n}.unused"
+    rm -rf "$extra" "/var/lib/ci-runner/slot-${n}.unused"
   done
 fi
 
