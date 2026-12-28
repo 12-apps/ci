@@ -236,6 +236,63 @@ test("keep adds no test to the selection, and changes nothing when no far test m
   assert.deepEqual({ ...plan, base: null }, { ...plain.plan, base: null });
 });
 
+test("keepGuards: a far test that walks the tree in code is kept and listed; a comment that names the walk does not count", () => {
+  const files = {
+    ...LADDER,
+    "src/s3.test.ts": `// readdirSync(\n${testOf(2)}`,
+    "src/s4.test.ts": `${testOf(3)}declare const readdirSync: (dir: string) => string[];\nreaddirSync("src");\n`,
+    "src/s5.test.ts": `${testOf(4)}declare const readdirSync: (dir: string) => string[];\nreaddirSync("src");\n`,
+  };
+  const source = String.raw`\breaddirSync\(`;
+  const { code, plan, err } = run({ files, distance: { maxSteps: 2, keepGuards: { source } }, lane: { skipGreen: { globals: [] } } });
+  assert.equal(code, 0, err);
+  assert.deepEqual(plan.tests, S(1, 2, 4, 5));
+  assert.deepEqual(plan.distance, {
+    maxSteps: 2,
+    applied: true,
+    why: "3 of 5 selected test(s) are more than 2 import step(s) from the change; 2 of them look like a guard over the whole repository",
+    dropped: { "src/s3.test.ts": 3 },
+    guarded: S(4, 5),
+  });
+  assert.deepEqual(Object.keys(plan.inputs), S(1, 2, 4, 5), "a kept test has its input hash");
+  const looked = run({ files, distance: { maxSteps: 2, keep: [String.raw`^src/s4\.`], keepGuards: { source, except: ["src/s5.test.ts", "src/gone.test.ts"] } } }).plan;
+  assert.deepEqual(looked.tests, S(1, 2, 4), "`except` takes a test out, and a path that is gone does nothing");
+  assert.equal("guarded" in looked.distance, false, "a test `keep` holds is not listed as found by the rule");
+});
+
+test("keepGuards: a far test is kept up to hubSteps from a hub, and never selected by it", () => {
+  // s5 → c4 → hub is two steps; s3 and s4 never reach the hub.
+  const files = {
+    ...LADDER,
+    "src/hub.ts": 'import { other } from "./other";\nexport const hub = [other];\n',
+    "src/c4.ts": 'import { f3 } from "./c3";\nimport { hub } from "./hub";\nexport function f4() {\n  return [f3(), hub];\n}\n',
+    "src/hub.test.ts": 'import { hub } from "./hub";\nhub;\n',
+  };
+  const at = (hubSteps) => run({ files, distance: { maxSteps: 2, keepGuards: { source: "^nothing$", hubs: ["src/other.ts", "src/hub.ts"], hubSteps } } }).plan;
+  assert.deepEqual(at(2).tests, S(1, 2, 5));
+  assert.deepEqual(at(2).distance.guarded, S(5));
+  assert.deepEqual(at(1).tests, S(1, 2));
+});
+
+test("keepGuards: a malformed setting fails the plan", () => {
+  const cases = [
+    [null, "distance.keepGuards must be an object"],
+    [[], "distance.keepGuards must be an object"],
+    [{}, "distance.keepGuards.source must be a regex string"],
+    [{ source: "(" }, "distance.keepGuards.source does not compile"],
+    [{ source: "a", hub: [] }, "distance.keepGuards has unknown key(s): hub"],
+    [{ source: "a", hubs: "a.ts", hubSteps: 1 }, "distance.keepGuards.hubs must be an array of file paths"],
+    [{ source: "a", except: [1] }, "distance.keepGuards.except must be an array of file paths"],
+    [{ source: "a", hubs: ["a.ts"] }, "distance.keepGuards.hubSteps must be a whole number >= 0"],
+    [{ source: "a", hubs: ["a.ts"], hubSteps: -1 }, "distance.keepGuards.hubSteps must be a whole number >= 0"],
+  ];
+  for (const [keepGuards, message] of cases) {
+    const { code, err } = run({ distance: { maxSteps: 1, keepGuards } });
+    assert.equal(code, 1, JSON.stringify(keepGuards));
+    assert.ok(err.includes(message), err);
+  }
+});
+
 test("a pull request carrying the whole-suite label is not cut, on a plan of any size", () => {
   const labelled = run({ distance: { maxSteps: 1 }, event: "pull_request", label: "whole" });
   assert.deepEqual(labelled.plan.tests, S(1, 2, 3, 4, 5));
