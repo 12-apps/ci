@@ -228,8 +228,9 @@ job time. Both now come with the host:
   `@actions/tool-cache`'s own layout, so `setup-node` finds `24` locally.
 - **A warm pnpm store.** `prepare-golden.sh` with `PNPM_STORE_PACKAGES` runs
   `warm-pnpm-store.sh`, which fills `/var/lib/ci-runner/pnpm-store` from the
-  job image. `supervisor.sh` mounts it into every job at `/opt/pnpm-store` with
-  `npm_config_store_dir` pointing there; the slots share it, since pnpm's store
+  job image, for pnpm 10 (`v10`) and pnpm 12 (`v11`, below). `supervisor.sh`
+  mounts it into every job at `/opt/pnpm-store` with `npm_config_store_dir` and
+  `pnpm_config_store_dir` pointing there; the slots share it, since pnpm's store
   is content-addressed and safe for concurrent installs. The package list comes
   from `pnpm-store-packages.mjs` over the consumer's lockfile, minus
   `@12-apps/*`, whose restricted packages need a token the image must not hold,
@@ -281,7 +282,8 @@ against 44 s. So `runner-image-refresh.yml` with `pnpm_store_lockfile` lists
 the caller's lockfile (`pnpm-store-packages.mjs`, minus `@12-apps/state-api`, the one restricted package), and
 `prepare-golden.sh` bakes those packages into `/var/lib/ci-runner/pnpm-store`.
 A slot's empty store is `cp -al` of it (`CI_RUNNER_PNPM_SEED`): the same
-filesystem, so nothing is copied, and the first job on a host reuses it too.
+filesystem, so nothing but pnpm 12's index (below) is copied, and the first job
+on a host reuses it too.
 
 **The image carries each slot's copy (FUT-8910).** Made at a host's first
 start, the copy read every inode of the store from a disk that is slow on first
@@ -294,7 +296,8 @@ likely cause, not one proven on a host. So:
   `/var/lib/ci-runner/slot-<n>-work/.pnpm-store`, through `supervisor.sh`'s
   `CI_RUNNER_SEED_ONLY=1`. It replaces the copy of the image before, and drops
   the copies of slots this image does not have. A copy that cannot be made
-  fails the image build. The copies add folders to the image, not file bytes.
+  fails the image build. The copies add folders and pnpm 12's index to the
+  image, not package bytes.
 - A slot with no copy makes its own before its first container, as before: an
   older image, more slots than the image was built with, a store emptied for its
   size, or a slot that was live (or about to restart) while its host was
@@ -308,6 +311,33 @@ likely cause, not one proven on a host. So:
   which the supervisor writes when the host's first job container has started.
   Nothing waits for the prewarm, so a late first job delays no boot, and a host
   that never starts a container never reads the store.
+
+**Two pnpm majors, one set of files (FUT-9348).** pnpm 10 reads only
+`<store>/v10` and pnpm 12 only `<store>/v11`, so the image carries both until
+nothing in the fleet installs with pnpm 10:
+
+- `warm-pnpm-store.sh` fills `v10`, hardlinks its files into `v11`, then runs
+  pnpm 12's `store add` over the same list. A file has the same name and bytes in
+  both, so pnpm 12 keeps the links and writes only its index and what `v10`
+  lacks: about 110 MB more for 2,187 packages, where a second store is 2.7 GB
+  (2026-12-28, on a dev container). It downloads the packages again, which
+  lengthens the image build. Its last line says what `v11` added.
+- A `v11` fill that fails, or leaves no index, stops `prepare-golden.sh` and says
+  so, before an image is made.
+- `PNPM_VERSION` (10) is the pnpm that fills first, as before.
+  `PNPM_12_VERSION` is exact: the `packageManager` pin future-pay moves to pnpm 12
+  with (FUT-9328). Nothing moves it here, and a newer pin needs no change while
+  that pnpm still keeps its store in `v11`. One that does not finds no store in
+  the image and downloads everything: change the script then.
+- pnpm 12 keeps one SQLite index, `v11/index.db` with its `-wal` and `-shm`, and
+  writes it in place. A hardlinked index would be one file under every slot, so
+  `supervisor.sh` gives each slot's copy its own. If it cannot, no copy is made:
+  the image build fails, and on a host the job downloads.
+- pnpm 10 reads the folder from `npm_config_store_dir` and pnpm 12 from
+  `pnpm_config_store_dir`; a job gets both.
+- The prewarm and the size limit (`du`) see a file in `v10` and `v11` as one:
+  its bytes are read from the disk, and counted, once. The prewarm reads the
+  image's store, so not a slot's own index.
 
 The copies are hardlinks: the slots of a host and the image's store share each
 file, so a job that writes into a store file in place changes it for all of them

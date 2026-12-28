@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, statSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, statSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -265,6 +265,7 @@ test("a warm pnpm store is shared into every job, and only when the host has one
   const argv = dockerRun(runOnce({ ...off, CI_RUNNER_PNPM_STORE: store }).calls).argv;
   assert.ok(argv.includes(`${store}:/opt/pnpm-store`), argv.join(" "));
   assert.ok(argv.includes("npm_config_store_dir=/opt/pnpm-store"), argv.join(" "));
+  assert.ok(argv.includes("pnpm_config_store_dir=/opt/pnpm-store"), "pnpm 12 reads this name alone (FUT-9348)");
   // Configured but missing on this host (an image made without one): no mount.
   const missing = dockerRun(runOnce({ ...off, CI_RUNNER_PNPM_STORE: path.join(store, "gone") }).calls).argv;
   assert.ok(!missing.some((a) => a.includes("/opt/pnpm-store")), missing.join(" "));
@@ -277,6 +278,7 @@ test("a slot that keeps a pnpm store mounts it inside the work folder, so pnpm h
   const work = path.join(dir, "slot-1-work");
   assert.ok(argv.includes(`${work}:/home/runner/work`), argv.join(" "));
   assert.ok(argv.includes("npm_config_store_dir=/home/runner/work/.pnpm-store"), argv.join(" "));
+  assert.ok(argv.includes("pnpm_config_store_dir=/home/runner/work/.pnpm-store"), "pnpm 12 reads this name alone (FUT-9348)");
   assert.ok(!argv.some((a) => a.includes("/opt/pnpm-store")), "the image's store is not mounted beside it");
   // Every slot keeps one by default; a list names some, and empty none.
   const two = dockerRun(runOnce({ CI_RUNNER_SLOTS: "2" }, { slot: "2" }).calls);
@@ -541,7 +543,7 @@ function imageStore() {
   writeFileSync(path.join(seed, "v10", "files", "blob"), "x");
   return { root, seed, env: { CI_RUNNER_DATA_DIR: root, CI_RUNNER_PNPM_SEED: seed }, blob: (slot) => path.join(root, `slot-${slot}-work`, ".pnpm-store", "v10", "files", "blob") };
 }
-const bakeCopy = (image, env = {}, slot = "1") => runOnce({ ...image.env, CI_RUNNER_SEED_ONLY: "1", ...env }, { slot });
+const bakeCopy = (image, env = {}, slot = "1", extraPath) => runOnce({ ...image.env, CI_RUNNER_SEED_ONLY: "1", ...env }, { slot, extraPath });
 
 /** The tools that can walk a store, recorded beside curl and docker, then run for real. */
 function walkers() {
@@ -661,6 +663,64 @@ test("every slot of a host starts on its own baked copy, and one slot's cap empt
   assert.ok(!existsSync(image.blob(1)));
   assert.ok(existsSync(image.blob(2)));
   assert.ok(existsSync(path.join(image.seed, "v10", "files", "blob")), "the image's store is untouched");
+});
+
+const INDEX = ["index.db", "index.db-shm", "index.db-wal"];
+/** imageStore() with pnpm 12's v11 beside v10: linked files, and an index with what SQLite keeps beside it. */
+function imageStoreV11() {
+  const image = imageStore();
+  const v11 = path.join(image.seed, "v11");
+  mkdirSync(path.join(v11, "files"), { recursive: true });
+  linkSync(path.join(image.seed, "v10", "files", "blob"), path.join(v11, "files", "blob"));
+  for (const f of INDEX) writeFileSync(path.join(v11, f), `image ${f}`, { mode: 0o640 });
+  return { ...image, v11: (slot) => (slot ? path.join(image.root, `slot-${slot}-work`, ".pnpm-store", "v11") : v11) };
+}
+
+test("no two slots share a pnpm 12 index file, baked or made at a first start, and the package files stay linked (FUT-9348)", () => {
+  const image = imageStoreV11();
+  assert.equal(bakeCopy(image).status, 0);
+  assert.equal(runOnce({ ...image.env, CI_RUNNER_SLOTS: "2" }, { slot: "2" }).status, 0);
+  for (const f of INDEX) {
+    const inodes = [0, 1, 2].map((slot) => statSync(path.join(image.v11(slot), f)).ino);
+    assert.equal(new Set(inodes).size, 3, `${f} is one file under two stores`);
+    // An install writes the index in place.
+    writeFileSync(path.join(image.v11(1), f), "slot 1 installed");
+    for (const slot of [0, 2]) assert.equal(readFileSync(path.join(image.v11(slot), f), "utf8"), `image ${f}`);
+    assert.equal(statSync(path.join(image.v11(2), f)).mode & 0o777, 0o640, "the job's user keeps its access");
+  }
+  for (const slot of [1, 2]) {
+    assert.deepEqual(readdirSync(image.v11(slot)).sort(), ["files", ...INDEX], "nothing of the copying stays");
+    assert.equal(statSync(path.join(image.v11(slot), "files", "blob")).ino, statSync(image.blob(slot)).ino, "one inode for v10 and v11");
+  }
+});
+
+test("a v11 store whose index is missing or half there is copied as it is (FUT-9348)", () => {
+  for (const missing of [INDEX, ["index.db-shm", "index.db-wal"], ["index.db"]]) {
+    const image = imageStoreV11();
+    for (const f of missing) rmSync(path.join(image.v11(), f));
+    const baked = bakeCopy(image);
+    assert.equal(baked.status, 0, baked.stderr);
+    assert.deepEqual(readdirSync(image.v11(1)).sort(), ["files", ...INDEX.filter((f) => !missing.includes(f))]);
+  }
+});
+
+test("an index file that cannot be copied leaves no store at all, never one with a shared index (FUT-9348)", () => {
+  const cp = execFileSync("bash", ["-c", "type -P cp"], { encoding: "utf8" }).trim();
+  for (const bad of INDEX) {
+    const image = imageStoreV11();
+    const full = mkdtempSync(path.join(tmpdir(), "full-"));
+    // The links fit, this one file's bytes do not.
+    writeFileSync(path.join(full, "cp"), `#!/usr/bin/env bash\n[[ "$1" == -al || "$2" != */${bad} ]] || exit 1\nexec ${cp} "$@"\n`, { mode: 0o755 });
+    const baked = bakeCopy(image, {}, "1", full);
+    assert.equal(baked.status, 1, `the image build fails on ${bad}`);
+    assert.match(baked.stderr, /could not seed the pnpm store/);
+    assert.deepEqual(readdirSync(path.join(image.root, "slot-1-work")), []);
+    // On a host the job still runs, and downloads.
+    const run = runOnce(image.env, { extraPath: full });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(dockerRun(run.calls));
+    for (const f of INDEX) assert.equal(readFileSync(path.join(image.v11(), f), "utf8"), `image ${f}`);
+  }
 });
 
 /** prepare-golden.sh's own bake step, with its three fixed folders moved under `dir`. */
