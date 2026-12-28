@@ -717,6 +717,8 @@ records the first way the test was found.
 - a selected test whose path matches a `keep` pattern, at any distance. It is for
   a test that checks a whole registry, route table or tree, and so sits far from
   everything it guards. `keep` never adds a test the selection does not hold;
+- a selected test that looks like a guard over the whole repository, with
+  `keepGuards` ([below](#guards-nobody-listed-keepguards));
 - a test whose distance is not known;
 - a plan that is not `narrowed`.
 
@@ -724,9 +726,35 @@ The whole-suite refusal judges the selection before the cut, so a plan refused
 without the setting is refused with it. When every test is dropped the plan is
 `none`, with no shard.
 
+#### Guards nobody listed (`keepGuards`)
+
+```json
+"distance": {
+  "maxSteps": 3,
+  "keepGuards": {
+    "source": "\\breaddirSync\\s*\\(",
+    "hubs": ["src/registry.generated.ts"],
+    "hubSteps": 4,
+    "except": ["tests/reads-its-own-folder.test.ts"]
+  }
+}
+```
+
+`keep` holds the guards somebody listed. `keepGuards` holds the ones nobody has:
+a selected test is kept, at any distance, when its source (comments removed)
+matches `source`, or when it imports one of `hubs` within `hubSteps` steps. A hub
+is a file that imports every member of a kind, so a test near it can check them
+all. `except` names, by exact path, the tests that somebody read and that guard
+nothing; they are cut as usual. A path there that no longer exists has no effect.
+
+The plan lists the tests kept only by this rule in `distance.guarded`; the key
+is absent when there are none. The rule sees only what the test file itself does:
+a test that walks the tree through a helper needs a `keep` pattern.
+
 A bad setting fails the plan and exits 1: `maxSteps` missing or not a whole
 number >= 0, `fullReach` or `keep` not an array of strings, a pattern that does not
-compile, an unknown key, or a `gherkin` block on the same lane (its caller runs
+compile, an unknown key (in `keepGuards` too), a `keepGuards` with no `source` or
+with `hubs` and no `hubSteps`, or a `gherkin` block on the same lane (its caller runs
 `gherkin.features`, which the cut does not reach).
 
 The plan document records the cut, and the log and the job summary print it in

@@ -23,7 +23,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import { dirname, join, resolve } from "node:path";
 
 import { databaseFacts, databaseInputRoutes, databaseRoutes } from "./lib/database.mjs";
-import { cutByDistance, distanceLine, distanceSetting, uncut } from "./lib/distance.mjs";
+import { cutByDistance, distanceLine, distanceSetting, guardTest, uncut } from "./lib/distance.mjs";
 import { explainByChange, explainByTest } from "./lib/explain.mjs";
 import { gherkinFeatures } from "./lib/gherkin.mjs";
 import { globalInputs, INPUTS_VERSION, testInputs, treeIndex } from "./lib/inputs.mjs";
@@ -639,6 +639,11 @@ if (distance && result.mode === "narrowed") {
     steps: result.steps,
     paths: [...changed, ...deleted],
     label: wholeSuiteApproval(),
+    isGuard: guardTest({
+      guards: distance.guards,
+      edges: result.graph.edges,
+      read: (file) => stripComments(readFileSync(resolve(repoRoot, file), "utf8")),
+    }),
   });
   result.selectedBeforeCut = result.tests.length;
   result.distance = cut.distance;
