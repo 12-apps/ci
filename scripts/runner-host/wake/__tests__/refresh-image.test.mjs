@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -448,4 +448,42 @@ test("a live TYPE_PRIORITY is carried over and named in the deploy line; without
     /deploying ami-new with the live settings: .*spot capacity-optimized-prioritized \(first: r7a\.2xlarge,m7a\.2xlarge\), settle 30$/m);
   const plain = { ...lambdaEnv, SPOT_STRATEGY: "capacity-optimized", SETTLE_SECONDS: "30" };
   assert.match(runWithLambda(plain, {}).stderr, /deploying ami-new with the live settings: .*spot capacity-optimized, settle 30$/m);
+});
+
+// FUT-9375: the smoke script the refresh sends to the fresh host runs for real
+// here. The fake docker runs the container's command on this machine, with the
+// tool cache moved to a temp folder.
+function smokeWith(...nodes) {
+  const dir = mkdtempSync(path.join(tmpdir(), "refresh-smoke-"));
+  for (const v of nodes) mkdirSync(path.join(dir, "cache/node", v), { recursive: true });
+  const bin = (name, body) => writeFileSync(path.join(dir, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  bin("systemctl", "exit 0");
+  bin("Runner.Listener", "echo 2.0.0");
+  bin("docker", 'if [[ "$1" == run ]]; then exec bash -c "${@: -1}"; fi');
+  const smoke = run().sent.find((s) => s.includes("SMOKE-OK"))
+    .replaceAll("/opt/hostedtoolcache", path.join(dir, "cache"))
+    .replaceAll("/home/runner/actions-runner/bin", dir);
+  return spawnSync("bash", ["-c", smoke], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, encoding: "utf8" });
+}
+
+test("the smoke check passes with a Node 24 and a Node 26 in the tool cache", () => {
+  const { status, stdout, stderr } = smokeWith("20.1.0", "22.1.0", "24.1.0", "26.1.0");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /^node 20\.1\.0 22\.1\.0 24\.1\.0 26\.1\.0$/m);
+  assert.match(stdout, /^SMOKE-OK$/m);
+});
+
+for (const [missing, nodes] of [["24", ["22.1.0", "26.1.0"]], ["26", ["22.1.0", "24.1.0"]]]) {
+  test(`the smoke check fails with no Node ${missing} in the tool cache`, () => {
+    const { status, stdout } = smokeWith(...nodes);
+    assert.notEqual(status, 0);
+    assert.match(stdout, /^runner 2\.0\.0$/m, "it got as far as the Node check");
+    assert.doesNotMatch(stdout, /SMOKE-OK/);
+  });
+}
+
+test("the Dockerfile puts the Node lines the smoke check asks for in the tool cache", () => {
+  const dockerfile = readFileSync(path.join(here, "..", "..", "Dockerfile"), "utf8");
+  const majors = /^ARG TOOLCACHE_NODE_MAJORS="([^"]*)"$/m.exec(dockerfile)[1].split(" ");
+  for (const major of ["24", "26"]) assert.ok(majors.includes(major), `${major} is in "${majors.join(" ")}"`);
 });

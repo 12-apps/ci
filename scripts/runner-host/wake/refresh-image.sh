@@ -379,7 +379,10 @@ docker run --rm --entrypoint bash ci-runner:latest -c '
   # Assigned first: set -e ignores a failed $(…) inside an echo.
   v=$(/home/runner/actions-runner/bin/Runner.Listener --version)
   echo "runner $v"
-  ls /opt/hostedtoolcache/node | grep -q "^24\." && echo "node $(ls /opt/hostedtoolcache/node | paste -sd " ")"'
+  echo "node $(ls /opt/hostedtoolcache/node | paste -sd " ")"
+  # One line each: set -e ignores a failure inside an && list.
+  ls /opt/hostedtoolcache/node | grep -q "^24\."
+  ls /opt/hostedtoolcache/node | grep -q "^26\."'
 echo SMOKE-OK
 EOF
 ssm "$fresh" "$work/smoke.sh" 900 || { log "the fresh host failed its checks — nothing deployed; ${ami} stays for inspection"; exit 1; }

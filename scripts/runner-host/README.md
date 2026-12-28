@@ -223,8 +223,8 @@ from GitHub (~4 s) and setup-node's pnpm cache (508 MB for future-pay, ~13 s,
 and ~50 MB/s from Stockholm). Together that was about a tenth of the fleet's
 job time. Both now come with the host:
 
-- **Node in the tool cache.** The image carries the newest 24.x, 22.x and 20.x
-  under `/opt/hostedtoolcache` (`TOOLCACHE_NODE_MAJORS`), in
+- **Node in the tool cache.** The image carries the newest 26.x, 24.x, 22.x
+  and 20.x under `/opt/hostedtoolcache` (`TOOLCACHE_NODE_MAJORS`), in
   `@actions/tool-cache`'s own layout, so `setup-node` finds `24` locally.
 - **A warm pnpm store.** `prepare-golden.sh` with `PNPM_STORE_PACKAGES` runs
   `warm-pnpm-store.sh`, which fills `/var/lib/ci-runner/pnpm-store` from the
