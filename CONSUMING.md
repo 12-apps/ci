@@ -748,6 +748,10 @@ runs-on: ${{ contains(needs.static.outputs.experiments, ',ts7,') && vars.CI_MEDI
 The log line gains ` groups="<group>:<answer>"` when a group drew the run. The
 answers `control` and `idle` (a slot nobody holds) mean the group changed nothing.
 
+A group does not draw the registry's `control` digits, unless it says
+`"crossed": true`. On those digits `experiment` stays `''`, while `experiments`
+may name a crossed group's arm.
+
 ### Replaying last run's failures first — the retry gate (opt-in)
 
 Every selector in this pipeline answers *what could this diff have broken?*
