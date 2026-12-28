@@ -268,7 +268,7 @@ test("keepGuards: a far test is kept up to hubSteps from a hub, and never select
     "src/c4.ts": 'import { f3 } from "./c3";\nimport { hub } from "./hub";\nexport function f4() {\n  return [f3(), hub];\n}\n',
     "src/hub.test.ts": 'import { hub } from "./hub";\nhub;\n',
   };
-  const at = (hubSteps) => run({ files, distance: { maxSteps: 2, keepGuards: { source: "^nothing$", hubs: ["src/hub.ts"], hubSteps } } }).plan;
+  const at = (hubSteps) => run({ files, distance: { maxSteps: 2, keepGuards: { source: "^nothing$", hubs: ["src/other.ts", "src/hub.ts"], hubSteps } } }).plan;
   assert.deepEqual(at(2).tests, S(1, 2, 5));
   assert.deepEqual(at(2).distance.guarded, S(5));
   assert.deepEqual(at(1).tests, S(1, 2));
