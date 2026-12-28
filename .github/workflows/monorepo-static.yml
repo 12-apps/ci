@@ -241,10 +241,11 @@ on:
         default: 30
       experiments-file:
         description: >-
-          Repo-relative path of the consumer's CI experiment registry (JSON),
-          read from the DEFAULT branch through the API, never from the pull
-          request's tree, so a pull request cannot put itself into an
-          experiment. Empty (the default) turns the bucket step off and the
+          Repo-relative path of the consumer's CI experiment registry (JSON).
+          The draw reads it from the DEFAULT branch through the API, never
+          from the pull request's tree, so a pull request cannot put itself
+          into an experiment; the file at the run's own commit is read only
+          to print its outcomes. Empty (the default) turns the bucket step off and the
           `experiment` output is always '' (control). Each pull_request run
           gets a bucket, the last digit of its run id; the registry says which
           experiment holds which digits from which moment (see
@@ -620,7 +621,8 @@ jobs:
       # Which CI experiment this run is in. First, and before the checkout: it
       # reads only the API (the registry on the default branch, the run's
       # creation time), so it costs one second and cannot be steered by the
-      # pull request's own tree. Skipped unless the caller opted in.
+      # pull request's own tree: the registry at the run's commit is read only
+      # to print its outcomes. Skipped unless the caller opted in.
       - name: Experiment bucket
         id: experiment
         if: ${{ inputs.experiments-file != '' }}

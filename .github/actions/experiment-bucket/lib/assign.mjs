@@ -142,6 +142,33 @@ function drawGroups({ runId, event, createdAt, registry, off = "" }) {
   return drawn;
 }
 
+const ACTIONS = ["kept", "reverted"];
+
+/**
+ * The outcomes a registry records, for the log line alone: {list, notes}, the
+ * list as "<name>:<action>" in registry order. An experiment gets its
+ * `outcome` in the commit that applies the decision, so the registry of a
+ * run's own tree tells what that run carries. Total over any parsed JSON.
+ */
+export function outcomesOf(registry) {
+  const list = [];
+  const notes = [];
+  const experiments = listOf(registry?.experiments);
+  const seen = new Set();
+  const twice = new Set();
+  for (const e of experiments) (seen.has(e?.name) ? twice : seen).add(e?.name);
+  experiments.forEach((e, i) => {
+    if (e?.outcome === undefined || e.outcome === null) return;
+    // Positions and not text, as in the groups' notes.
+    const leftOut = (why) => void notes.push(`experiment #${i + 1} left out: ${why}`);
+    if (!validName(e)) return leftOut("bad name");
+    if (twice.has(e.name)) return leftOut("duplicate name");
+    if (!ACTIONS.includes(e.outcome.action)) return leftOut("bad outcome");
+    list.push(`${e.name}:${e.outcome.action}`);
+  });
+  return { list, notes };
+}
+
 /**
  * The digit draw, then every group's own draw.
  *
