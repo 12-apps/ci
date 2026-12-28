@@ -104,7 +104,7 @@ RUN useradd --create-home --shell /bin/bash runner \
 # layout is @actions/tool-cache's own, node/<version>/x64 plus an
 # x64.complete marker. With check-latest off (the default), `node-version: 24`
 # takes the newest cached 24.x. A line missing here is still downloaded.
-ARG TOOLCACHE_NODE_MAJORS="24 22 20"
+ARG TOOLCACHE_NODE_MAJORS="26 24 22 20"
 RUN index=$(curl -fsSL https://nodejs.org/dist/index.json) \
  && for major in ${TOOLCACHE_NODE_MAJORS}; do \
       v=$(printf '%s' "$index" | jq -r --arg m "v${major}." '[.[] | select(.version | startswith($m))][0].version'); \
