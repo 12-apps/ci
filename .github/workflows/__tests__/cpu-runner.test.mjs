@@ -24,15 +24,19 @@ export const CPU_JOBS = new Map([
 ]);
 
 /**
- * `integration-runner` routes Integration Tests apart from Unit Tests and Build
- * (FUT-8318): this job reads it before `cpu-runner`, and no other job reads it.
+ * The inputs that route one job apart from the other two (FUT-8318): that job
+ * reads its own before `cpu-runner`, and no other job reads it.
  */
-const INTEGRATION_JOB = "integration-tests";
+const OWN_INPUT = new Map([
+  ["integration-tests", "integration-runner"],
+  ["build", "build-runner"],
+]);
 
 /** The operands a job of this workflow puts just before its usual runner, or "". */
 export const cpuOperand = (job, file) => {
   if (!CPU_JOBS.get(file)?.includes(job)) return "";
-  return job === INTEGRATION_JOB ? "inputs.integration-runner || inputs.cpu-runner || " : "inputs.cpu-runner || ";
+  const own = OWN_INPUT.get(job);
+  return `${own ? `inputs.${own} || ` : ""}inputs.cpu-runner || `;
 };
 
 const todayOf = (source) =>
@@ -63,13 +67,13 @@ const runnerOf = (source, name) => {
 };
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-const empty = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.integration-runner": "", "inputs.runner": "" };
+const empty = { "inputs.light-runner": "", "inputs.medium-runner": "", "inputs.memory-runner": "", "inputs.cpu-runner": "", "inputs.integration-runner": "", "inputs.build-runner": "", "inputs.runner": "" };
 
 for (const [file, cpu] of CPU_JOBS) {
   const source = read(file);
   const jobs = jobsOf(source).filter((j) => j.definesRunner);
 
-  for (const input of ["cpu-runner", "integration-runner"]) {
+  for (const input of ["cpu-runner", ...OWN_INPUT.values()]) {
     test(`${file}: ${input} is an optional input that defaults to empty`, () => {
       assert.ok(declaredInputs(source)?.includes(input), `${input} is declared`);
       const block = new RegExp(`^ {6}${input}:\\n([\\s\\S]*?)(?=^ {6}\\S|^ {4}\\S)`, "m").exec(source)?.[1];
@@ -102,11 +106,13 @@ for (const [file, cpu] of CPU_JOBS) {
     assert.deepEqual(moved.sort(), [...cpu].sort());
   });
 
-  // The two ways a caller splits the lanes, and where each job of the file goes.
+  // The ways a caller splits the lanes, and where each job of the file goes.
   const usual = "future-pay-ci";
   for (const [title, labels, expected] of [
     ["integration-runner alone moves only Integration Tests", { "inputs.integration-runner": "medium" }, ["integration-tests"]],
     ["the usual label next to cpu-runner moves only Unit Tests and Build", { "inputs.cpu-runner": "medium", "inputs.integration-runner": usual }, ["build", "unit-tests"]],
+    ["build-runner alone moves only Build", { "inputs.build-runner": "medium" }, ["build"]],
+    ["build-runner wins over cpu-runner", { "inputs.build-runner": "medium", "inputs.cpu-runner": usual }, ["build"]],
   ]) {
     test(`${file}: ${title}`, () => {
       const values = { ...empty, ...labels, "vars.CI_RUNNER": usual };
@@ -117,13 +123,15 @@ for (const [file, cpu] of CPU_JOBS) {
   }
 }
 
-test("only monorepo-tests.yml's Integration Tests reads integration-runner", () => {
-  for (const file of readdirSync(new URL("../", import.meta.url)).filter((f) => /\.ya?ml$/.test(f))) {
-    const source = read(file);
-    const reading = jobsOf(source).filter((j) => /inputs\.integration-runner/.test(runnerOf(source, j.name) ?? "")).map((j) => j.name);
-    assert.deepEqual(reading, file === "monorepo-tests.yml" ? [INTEGRATION_JOB] : [], file);
-  }
-});
+for (const [job, input] of OWN_INPUT) {
+  test(`only monorepo-tests.yml's ${job} reads ${input}`, () => {
+    for (const file of readdirSync(new URL("../", import.meta.url)).filter((f) => /\.ya?ml$/.test(f))) {
+      const source = read(file);
+      const reading = jobsOf(source).filter((j) => (runnerOf(source, j.name) ?? "").includes(`inputs.${input}`)).map((j) => j.name);
+      assert.deepEqual(reading, file === "monorepo-tests.yml" ? [job] : [], file);
+    }
+  });
+}
 
 test("no workflow outside the list reads or declares cpu-runner", () => {
   const files = readdirSync(new URL("../", import.meta.url)).filter((f) => /\.ya?ml$/.test(f));
@@ -156,9 +164,9 @@ test("a memory-heavy job or a plan given the cpu label is caught", () => {
 
 test("a cpu job that loses the label is caught", () => {
   const source = read("monorepo-tests.yml");
-  const lost = source.replace(/(^  build:\n(?:(?! {4}runs-on:).*\n)*? {4}runs-on: \$\{\{ )inputs\.cpu-runner \|\| /m, "$1");
+  const lost = source.replace(/(^  build:\n(?:(?! {4}runs-on:).*\n)*? {4}runs-on: \$\{\{ )inputs\.build-runner \|\| inputs\.cpu-runner \|\| /m, "$1inputs.build-runner || ");
   assert.notEqual(lost, source);
-  assert.notEqual(runnerOf(lost, "build"), `\${{ inputs.cpu-runner || ${todayOf(lost)} }}`);
+  assert.notEqual(runnerOf(lost, "build"), `\${{ ${cpuOperand("build", "monorepo-tests.yml")}${todayOf(lost)} }}`);
 });
 
 test("the hosted self-test executes this suite", () => {

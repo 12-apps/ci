@@ -36,6 +36,15 @@ on:
           .npmrc reads ${NODE_AUTH_TOKEN}.
         required: false
     inputs:
+      build-runner:
+        description: >-
+          Runner label for the Build job only, read before `cpu-runner`. It
+          lets a caller move Build alone to slots of another size. Empty (the
+          default) leaves Build where `cpu-runner` sends it, so a caller that
+          passes nothing sees no change.
+        type: string
+        required: false
+        default: ''
       cpu-runner:
         description: >-
           Runner label for the Unit Tests, Integration Tests and Build jobs
@@ -1781,7 +1790,7 @@ jobs:
 
   build:
     name: Build
-    runs-on: ${{ inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.build-runner || inputs.cpu-runner || inputs.runner || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Bound so a HANG fails in minutes instead of running to
     # GitHub's six-hour default; see job-timeouts.test.mjs.
     timeout-minutes: ${{ inputs.build-timeout-minutes }}
