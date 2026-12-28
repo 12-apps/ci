@@ -10,10 +10,11 @@ const expected = "inputs.runner || vars.CI_RUNNER || 'ubuntu-latest'";
 
 // A job light-runner.test.mjs (medium-runner.test.mjs, memory-runner.test.mjs, cpu-runner.test.mjs)
 // lists reads `inputs.light-runner` (`inputs.medium-runner`, `inputs.memory-runner`, `inputs.cpu-runner`)
-// first, and Integration Tests reads `inputs.integration-runner` before that; those suites pin it.
+// first, and Integration Tests and Build read `inputs.integration-runner` and `inputs.build-runner`
+// before that; those suites pin it.
 // With no such label the job falls through to the same choice.
 function expressions(source) {
-  return [...source.matchAll(/^    runs-on: \$\{\{ (.*?) \}\}$/gm)].map((m) => m[1].replace(/^(?:inputs\.integration-runner \|\| )?inputs\.(?:light|medium|memory|cpu)-runner \|\| /, ''));
+  return [...source.matchAll(/^    runs-on: \$\{\{ (.*?) \}\}$/gm)].map((m) => m[1].replace(/^(?:inputs\.(?:integration|build)-runner \|\| )?inputs\.(?:light|medium|memory|cpu)-runner \|\| /, ''));
 }
 
 function choose(expression, runner, inherited) {
