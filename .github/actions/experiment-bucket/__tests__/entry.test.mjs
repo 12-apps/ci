@@ -163,6 +163,19 @@ test("a group's answer follows the old line, in the log and in the annotation", 
   assert.deepEqual(line.match(/ci-experiment run=\d+ digit=(\d) experiment=([a-z0-9-]+)/).slice(1), ["9", "probe"]);
 });
 
+test("on a control digit a crossed group's arm is in `experiments` and never in `experiment`", async () => {
+  const live = { start: "2026-11-27T15:00:00-03:00" };
+  const slot = slotOf("1239", "lint", 2);
+  const group = { name: "lint", slots: 2, control: [1 - slot] };
+  const experiments = [{ name: "fast-lint", group: "lint", ...live, allocation: [{ from: live.start, slots: [slot] }] }];
+  const crossed = await entry({ control: [9], groups: [{ ...group, crossed: true }], experiments });
+  assert.equal(crossed.stdout, 'ci-experiment run=1239 digit=9 experiment=control reason="control digit" groups="lint:fast-lint"\n');
+  assert.equal(crossed.out, "experiment=\ndigit=9\nexperiments=,fast-lint,\n");
+  const ordinary = await entry({ control: [9], groups: [group], experiments });
+  assert.equal(ordinary.stdout, 'ci-experiment run=1239 digit=9 experiment=control reason="control digit"\n');
+  assert.equal(ordinary.out, "experiment=\ndigit=9\nexperiments=\n");
+});
+
 test("garbage groups leave the digit experiment standing", async () => {
   for (const groups of [7, "x", {}, [null], [{ name: 'a"\nexperiment=evil', slots: 5, control: [0] }], [{ name: "a", slots: "5" }]]) {
     const r = await entry({ ...registry, groups });

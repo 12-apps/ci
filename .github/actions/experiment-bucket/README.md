@@ -41,13 +41,19 @@ do not touch each other can share them (future-pay FUT-6297):
   modulo `slots` (2 to 20). A re-run keeps it, and two groups are independent.
 - **Who is drawn:** `pull_request` runs whose digit is not in the registry's
   `control`, nor held by an experiment the group `avoids`, even one switched off.
+- **`crossed`** (optional, `true` or `false`, default `false`): `true` draws the
+  `control` digits too (future-pay FUT-8949). Without it the group's arms are
+  absent from the digit experiments' control, which biases their read on a job
+  both touch. Slots, `avoids`, `combinations` and `off` work the same on every
+  digit; a digit an `avoids` leaves out is still left out.
 - **Control:** the group's `control` slots, never an experiment's, while the
   group has a live experiment. With none live the group gives no answer.
 - **`combinations`:** the exact sets of experiments that may hold one slot
   together. Any other overlap is `invalid`, and nobody gets an arm.
 - An experiment with a `group` never holds a digit.
 - **Fails open:** a malformed group gives no answer, with a note in the reason.
-  It never changes the digit answer.
+  It never changes the digit answer. On a control digit only the crossed groups
+  are read, so only their faults are noted there.
 
 Each group answers `control`, `idle` (a slot nobody holds), `off` (its
 experiment is switched off), `invalid`, or the experiments joined by `+`.
@@ -56,7 +62,9 @@ with both, but only over dates when the same slots were idle.
 
 ## Outputs and log line
 
-- `experiment` (`''` for control) and `digit`: the digit draw alone.
+- `experiment` (`''` for control) and `digit`: the digit draw alone. On a
+  control digit `experiment` is always `''`, while `experiments` may name a
+  crossed group's arm.
 - `experiments`: every experiment the run is in, digit experiment first, then
   the groups' in registry order, as `,a,b,` (`''` for none). Test it with
   `contains(<output>, ',<name>,')`; the commas keep `a` from matching `a-b`.

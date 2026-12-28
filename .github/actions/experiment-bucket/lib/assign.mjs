@@ -11,6 +11,10 @@
 // every eligible run again, on its own, into one of its slots, so experiments
 // that do not touch each other share the same runs. A group has its own control
 // slots. Whatever a group holds, the digit answer above does not change.
+//
+// The registry's control digits are drawn by no group, unless the group says
+// `"crossed": true` (future-pay FUT-8949): an arm missing from the digit
+// experiments' control would bias their read on every job both of them touch.
 import { createHash } from "node:crypto";
 
 const NAME = /^[a-z0-9][a-z0-9-]*$/;
@@ -69,15 +73,19 @@ const validName = (e) => typeof e?.name === "string" && NAME.test(e.name);
 // Even with an unusable group name: a group's experiment never holds a digit.
 const inGroup = (e) => e.group !== undefined;
 
+/** Whether a group also draws the registry's control digits. */
+const isCrossed = (group) => group?.crossed === true;
+
 /** What is wrong with a group's declaration, or '' when it can be drawn. */
 function groupFault(group, all) {
   if (!validName(group)) return "bad name";
   if (all.filter((g) => g?.name === group.name).length > 1) return "duplicate name";
-  const { slots, control, avoids = [] } = group;
+  const { slots, control, avoids = [], crossed = false } = group;
   if (!Number.isInteger(slots) || slots < 2 || slots > 20) return "bad slots";
   if (!Array.isArray(control) || !control.length || !control.every((s) => Number.isInteger(s) && s >= 0 && s < slots)) return "bad control";
   // Drawing past an unreadable `avoids` could treat a run it must leave alone.
   if (!Array.isArray(avoids) || !avoids.every((n) => typeof n === "string")) return "bad avoids";
+  if (typeof crossed !== "boolean") return "bad crossed";
   return "";
 }
 
@@ -107,13 +115,17 @@ function drawGroups({ runId, event, createdAt, registry, off = "" }) {
   const digit = digitOf(runId);
   if (digit === null || event !== "pull_request" || !registry || typeof registry !== "object") return drawn;
   const at = time(createdAt);
-  if (at === null || at === undefined || controlDigitsOf(registry).includes(digit)) return drawn;
-  if (registry.groups !== undefined && !Array.isArray(registry.groups)) drawn.notes.push("groups is not a list");
+  if (at === null || at === undefined) return drawn;
   const groups = listOf(registry.groups);
+  // A control digit is for the crossed groups alone: the others neither answer nor leave a note there.
+  const onControl = controlDigitsOf(registry).includes(digit);
+  if (onControl && !groups.some(isCrossed)) return drawn;
+  if (registry.groups !== undefined && !Array.isArray(registry.groups)) drawn.notes.push("groups is not a list");
   const experiments = listOf(registry.experiments).filter(validName);
   const offSet = offNames(off);
   // Positions, not names, in the notes: a bad name is arbitrary text in a log line.
   groups.forEach((group, i) => {
+    if (onControl && !isCrossed(group)) return;
     try {
       const fault = groupFault(group, groups);
       if (fault) return void drawn.notes.push(`group #${i + 1} not drawn: ${fault}`);
@@ -123,6 +135,7 @@ function drawGroups({ runId, event, createdAt, registry, off = "" }) {
       drawn.notes.push(`group #${i + 1} not drawn: it failed`);
     }
   });
+  if (onControl) return drawn;
   for (const e of experiments) {
     if (inGroup(e) && liveAt(e, at) && !groups.some((g) => g?.name === e.group)) drawn.notes.push(`${e.name} names an unknown group`);
   }
