@@ -290,17 +290,22 @@ from registration to its first step, against 23 s before the store. So:
 
 - `prepare-golden.sh` makes the copy for each slot, at
   `/var/lib/ci-runner/slot-<n>-work/.pnpm-store`, through `supervisor.sh`'s
-  `CI_RUNNER_SEED_ONLY=1`. It replaces the copy of the image before.
+  `CI_RUNNER_SEED_ONLY=1`. It replaces the copy of the image before, and drops
+  the copies of slots this image does not have. A copy that cannot be made
+  fails the image build. The copies add folders to the image, not file bytes.
 - A slot with no copy makes its own before its first container, as before: an
   older image, more slots than the image was built with, a store emptied for its
-  size, or a slot that was running while its host was prepared by hand.
-- `slot-<n>.unused`, beside the work folder, marks a copy no job has had. The
-  size limit skips it, because `du` reads every inode too. The marker goes just
-  before the slot's first container starts, so the limit holds from the end of
-  that job on.
+  size, or a slot that was live (or about to restart) while its host was
+  prepared by hand, whose folder is left alone.
+- `slot-<n>.unused`, beside the work folder, marks a copy no container has had.
+  The size limit skips it, because `du` reads every inode too. The marker goes
+  once the slot's first container has started, so the limit holds from the end
+  of that job on. A container that fails to start, or a reboot before the first
+  one, leaves the marker and costs no walk.
 - `ci-runner-prewarm.service` waits for `/run/ci-runner/container-started`,
-  which the supervisor writes when a job container has started. Nothing waits
-  for the prewarm, so a late first job delays no boot.
+  which the supervisor writes when the host's first job container has started.
+  Nothing waits for the prewarm, so a late first job delays no boot, and a host
+  that never starts a container never reads the store.
 
 The copies are hardlinks: the slots of a host and the image's store share each
 file, so a job that writes into a store file in place changes it for all of them

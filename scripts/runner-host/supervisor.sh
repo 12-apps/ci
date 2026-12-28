@@ -400,8 +400,8 @@ seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 # The image carries that copy ready made (SEED_ONLY below, FUT-8910): made at a
 # host's first start, it read every inode from a disk that is slow on first
 # touch, and the first job waited about 38 s more. While this marker exists no
-# job has had the copy, so its size is not checked either: `du` reads the same
-# inodes. It sits outside the work folder, where no job can write it.
+# container has had the copy, so its size is not checked either: `du` reads the
+# same inodes. It sits outside the work folder, where no job can write it.
 unused="${data_dir}/slot-${slot}.unused"
 # ── the slot's git objects and actions (FUT-6459) ────────────────────────────
 # With npm off the wire, a job's checkout was the bulk of what a host downloads:
@@ -812,11 +812,13 @@ run_one() {
   github_pin
   args+=("$image")
 
-  rm -f "$unused"   # from here on a job may write to the store
   if ! RUNNER_JITCONFIG="$1" docker "${args[@]}" >/dev/null; then
     fail "the job container did not start"
     return 1
   fi
+  # From here on a job may write to the store. Not before: a container that did
+  # not start left the copy as it was, and the next start must not `du` it.
+  rm -f "$unused"
   touch "${state_dir}/container-started" || true   # ci-runner-prewarm.service waits for it
   live=1; phase=idle; job=""; job_started=""; save_state
   log "registered ${runner_name}; waiting for a job"
@@ -826,15 +828,17 @@ run_one() {
 
 # ── one-shot modes (install.sh / uninstall.sh / idle-stop.sh / prepare-golden.sh) ──
 # SEED_ONLY: make this slot's copy of the image's store while the image is
-# built, in place of whatever an earlier image or job left, then exit.
+# built, in place of whatever an earlier image or job left, then exit. Exit 1
+# when there is no copy to show for it: an image without one is slow in silence.
 if [[ "${CI_RUNNER_SEED_ONLY:-}" == 1 ]]; then
   trap - EXIT
+  rm -rf "$work" "$unused"
   (( keep_store )) || exit 0
   umask 022
-  rm -rf "$work" "$unused"
   mkdir -p "$work"
   work_seed
-  [[ ! -d "$work/.pnpm-store" ]] || touch "$unused"
+  [[ -d "$work/.pnpm-store" ]] || { log "no store copy was made from ${seed}"; exit 1; }
+  touch "$unused"
   exit 0
 fi
 

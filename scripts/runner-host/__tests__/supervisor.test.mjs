@@ -604,26 +604,106 @@ test("baking a copy replaces the last image's, and makes none for a slot that ke
   assert.ok(existsSync(image.blob(1)));
   assert.deepEqual(readdirSync(work), [".pnpm-store"], "nothing of an earlier job goes into the image");
   assert.ok(!existsSync(path.join(work, ".pnpm-store", "v10", "old")));
+  // A copy the last image had for a slot that keeps no store any more goes too.
+  assert.equal(bakeCopy(image, { CI_RUNNER_SLOTS: "2" }, "2").status, 0);
+  assert.ok(existsSync(image.blob(2)));
   assert.equal(bakeCopy(image, { CI_RUNNER_SLOTS: "2", CI_RUNNER_PNPM_KEEP_SLOTS: "1" }, "2").status, 0);
   assert.ok(!existsSync(path.join(image.root, "slot-2-work")));
+  assert.ok(!existsSync(path.join(image.root, "slot-2.unused")));
 });
 
-test("the image build bakes a copy for each slot, but not under a slot that is running (FUT-8910)", () => {
+test("a copy that could not be made fails the image build and leaves no marker (FUT-8910)", () => {
+  const image = imageStore();
+  const half = mkdtempSync(path.join(tmpdir(), "half-"));
+  // Dies half way, as a full disk does.
+  writeFileSync(path.join(half, "cp"), '#!/usr/bin/env bash\nmkdir -p "${@: -1}/v10"; exit 1\n', { mode: 0o755 });
+  const { dir, log } = stubs();
+  const run = spawnSync("bash", [SCRIPT, "1"], { encoding: "utf8", env: { ...image.env, PATH: `${half}:${dir}:${process.env.PATH}`, CI_RUNNER_SEED_ONLY: "1", CI_RUNNER_TOKEN: "pat", CI_RUNNER_SCOPE: "repos/acme/app", CI_RUNNER_LABELS: "l", CI_RUNNER_STATE_DIR: dir } });
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /no store copy was made/);
+  assert.ok(!existsSync(log), "nothing was registered or started");
+  assert.deepEqual(readdirSync(path.join(image.root, "slot-1-work")), [], "no half copy stays");
+  assert.ok(!existsSync(path.join(image.root, "slot-1.unused")));
+});
+
+test("a half-made copy is thrown away and made again before the first container (FUT-8910)", () => {
+  for (const keep of ["1", "0"]) {
+    const image = imageStore();
+    mkdirSync(path.join(image.root, "slot-1-work", ".pnpm-store.tmp", "v10"), { recursive: true });
+    assert.equal(runOnce({ ...image.env, CI_RUNNER_GIT_KEEP: keep }).status, 0);
+    assert.ok(existsSync(image.blob(1)), "whole, not nested inside the half copy");
+    assert.ok(!existsSync(path.join(image.root, "slot-1-work", ".pnpm-store.tmp")));
+  }
+});
+
+test("a container that does not start leaves the copy unused, so the next start walks nothing (FUT-8910)", () => {
+  const image = imageStore();
+  assert.equal(bakeCopy(image).status, 0);
+  const broken = mkdtempSync(path.join(tmpdir(), "broken-"));
+  writeFileSync(path.join(broken, "docker"), '#!/usr/bin/env bash\n[[ "$1" != run ]]\n', { mode: 0o755 });
+  const failed = runOnce(image.env, { extraPath: `${broken}:${walkers()}` });
+  assert.match(failed.stderr, /the job container did not start/);
+  assert.deepEqual(failed.calls.filter(isWalk), [], "nor does the cleanup after it");
+  // A reboot is the same: the marker is on the disk, not in /run.
+  const next = runOnce(image.env, { extraPath: walkers() });
+  assert.deepEqual(aroundStart(next.calls).before, []);
+  assert.ok(!existsSync(path.join(image.root, "slot-1.unused")), "used from the first container on");
+});
+
+test("every slot of a host starts on its own baked copy, and one slot's cap empties only its own (FUT-8910)", () => {
+  const image = imageStore();
+  const two = { ...image.env, CI_RUNNER_SLOTS: "2" };
+  for (const slot of ["1", "2"]) assert.equal(bakeCopy(image, two, slot).status, 0);
+  for (const slot of ["1", "2"]) {
+    assert.deepEqual(aroundStart(runOnce(two, { slot, extraPath: walkers() }).calls).before, [], `slot ${slot}`);
+  }
+  runOnce({ ...two, CI_RUNNER_PNPM_KEEP_MAX_MB: "-1" });
+  assert.ok(!existsSync(image.blob(1)));
+  assert.ok(existsSync(image.blob(2)));
+  assert.ok(existsSync(path.join(image.seed, "v10", "files", "blob")), "the image's store is untouched");
+});
+
+/** prepare-golden.sh's own bake step, with its three fixed folders moved under `dir`. */
+function bakeStep({ dir, slots, states = {}, supervisor }) {
   const src = readFileSync(new URL("../wake/prepare-golden.sh", import.meta.url), "utf8");
   const start = src.indexOf("  for i in $(seq ");
   assert.ok(start > src.indexOf("warm-pnpm-store.sh\" "), "after the store is filled");
-  const dir = mkdtempSync(path.join(tmpdir(), "golden-"));
   writeFileSync(path.join(dir, "env"), "CI_RUNNER_TOKEN=\nCI_RUNNER_SCOPE=repos/acme/app\n");
   writeFileSync(path.join(dir, "token.env"), "CI_RUNNER_TOKEN=pat\n");
-  writeFileSync(path.join(dir, "supervisor.sh"), `#!/usr/bin/env bash\necho "$1 $CI_RUNNER_SEED_ONLY $CI_RUNNER_SCOPE $CI_RUNNER_TOKEN" >> "${dir}/baked"\n`, { mode: 0o755 });
+  writeFileSync(path.join(dir, "supervisor.sh"), `#!/usr/bin/env bash\n${supervisor}\n`, { mode: 0o755 });
   const step = src.slice(start, src.indexOf("\nfi\n", start))
-    .replaceAll("/etc/ci-runner/", `${dir}/`).replaceAll("/run/ci-runner-credential/", `${dir}/`).replaceAll("/opt/ci-runner/", `${dir}/`);
-  const res = spawnSync("bash", ["-c", `set -euo pipefail\nslots=3\nsystemctl() { [[ "$*" == *ci-runner@2.service ]]; }\n${step}`], { encoding: "utf8", env: { PATH: process.env.PATH } });
+    .replaceAll("/etc/ci-runner/", `${dir}/`).replaceAll("/run/ci-runner-credential/", `${dir}/`)
+    .replaceAll("/opt/ci-runner/", `${dir}/`).replaceAll("/var/lib/ci-runner/", `${dir}/`);
+  const cases = Object.entries(states).map(([slot, state]) => `*ci-runner@${slot}.service) echo ${state} ;;`).join(" ");
+  return spawnSync("bash", ["-c", `set -euo pipefail\nslots=${slots}\nsystemctl() { case "$*" in ${cases} *) echo inactive ;; esac; }\n${step}\necho DONE`], { encoding: "utf8", env: { PATH: process.env.PATH } });
+}
+
+test("the image build bakes a copy for each slot, but not under a slot that is live or about to start (FUT-8910)", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "golden-"));
+  // 3: drained for install.sh, and systemd starts it again within RestartSec.
+  const res = bakeStep({ dir, slots: 5, states: { 2: "active", 3: "activating", 4: "failed" }, supervisor: `echo "$1 $CI_RUNNER_SEED_ONLY $CI_RUNNER_SCOPE $CI_RUNNER_TOKEN" >> "${dir}/baked"` });
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(readFileSync(path.join(dir, "baked"), "utf8").trim().split("\n"), ["1 1 repos/acme/app pat", "3 1 repos/acme/app pat"]);
+  assert.deepEqual(readFileSync(path.join(dir, "baked"), "utf8").trim().split("\n"), [1, 4, 5].map((n) => `${n} 1 repos/acme/app pat`));
+  assert.match(res.stderr, /slot 3 is activating; no store copy was made/);
 });
 
-test("the prewarm reads nothing until the first job container has started, however late, and holds up no boot (FUT-8910)", async () => {
+test("a copy that fails stops the image build (FUT-8910)", () => {
+  const res = bakeStep({ dir: mkdtempSync(path.join(tmpdir(), "golden-")), slots: 1, supervisor: "exit 1" });
+  assert.notEqual(res.status, 0);
+  assert.doesNotMatch(res.stdout, /DONE/);
+});
+
+test("an image built from one with more slots drops the copies nobody has (FUT-8910)", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "golden-"));
+  for (const slot of [1, 2, 3, 10]) {
+    mkdirSync(path.join(dir, `slot-${slot}-work`, ".pnpm-store"), { recursive: true });
+    writeFileSync(path.join(dir, `slot-${slot}.unused`), "");
+  }
+  assert.equal(bakeStep({ dir, slots: 2, supervisor: "exit 0" }).status, 0);
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith("slot-")).sort(), ["slot-1-work", "slot-1.unused", "slot-2-work", "slot-2.unused"]);
+});
+
+test("the prewarm reads nothing until the first job container has started, however late, and holds up no boot (FUT-8910)", { timeout: 60_000 }, async (t) => {
   const install = readFileSync(new URL("../install.sh", import.meta.url), "utf8");
   const from = install.indexOf("cat > /etc/systemd/system/ci-runner-prewarm.service <<UNIT\n");
   const heredoc = install.slice(install.indexOf("\n", from) + 1, install.indexOf("\nUNIT\n", from));
@@ -637,7 +717,12 @@ test("the prewarm reads nothing until the first job container has started, howev
   const reads = path.join(state, "reads");
   writeFileSync(path.join(state, "cat"), `#!/usr/bin/env bash\necho "$@" >> "${reads}"\n`, { mode: 0o755 });
   const env = { PATH: `${state}:${process.env.PATH}`, CI_RUNNER_PNPM_STORE: image.seed, CI_RUNNER_STATE_DIR: state };
+  // A host that never ran a slot has no state folder at all: it waits too.
+  const bare = spawnSync("bash", ["-c", command], { env: { ...env, CI_RUNNER_STATE_DIR: path.join(state, "none") }, timeout: 1500, killSignal: "SIGTERM" });
+  assert.equal(bare.signal, "SIGTERM", "still waiting, and a stop of the unit ends it at once");
+  assert.ok(!existsSync(reads));
   const child = spawn("bash", ["-c", command], { env, stdio: "ignore" });
+  t.after(() => child.kill("SIGKILL")); // it waits for ever by design
   const ended = new Promise((resolve) => child.on("exit", resolve));
   await new Promise((resolve) => setTimeout(resolve, 1500));
   assert.equal(child.exitCode, null, "still waiting");
