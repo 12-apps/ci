@@ -285,8 +285,10 @@ filesystem, so nothing is copied, and the first job on a host reuses it too.
 
 **The image carries each slot's copy (FUT-8910).** Made at a host's first
 start, the copy read every inode of the store from a disk that is slow on first
-touch, while the prewarm read the same disk. A first job then waited about 61 s
-from registration to its first step, against 23 s before the store. So:
+touch, while the prewarm read the same disk. On the main pool a fresh host's
+first job waited a median of 62 s from registration to its first step
+(2026-12-23), against 22 s before the store (2026-12-08). Those reads are the
+likely cause, not one proven on a host. So:
 
 - `prepare-golden.sh` makes the copy for each slot, at
   `/var/lib/ci-runner/slot-<n>-work/.pnpm-store`, through `supervisor.sh`'s

@@ -399,7 +399,7 @@ store_max_mb="${CI_RUNNER_PNPM_KEEP_MAX_MB:-16000}"
 seed="${CI_RUNNER_PNPM_SEED:-${data_dir}/pnpm-store}"
 # The image carries that copy ready made (SEED_ONLY below, FUT-8910): made at a
 # host's first start, it read every inode from a disk that is slow on first
-# touch, and the first job waited about 38 s more. While this marker exists no
+# touch, the likely cause of a first job's longer wait. While this marker exists no
 # container has had the copy, so its size is not checked either: `du` reads the
 # same inodes. It sits outside the work folder, where no job can write it.
 unused="${data_dir}/slot-${slot}.unused"
