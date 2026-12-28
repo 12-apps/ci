@@ -58,6 +58,32 @@ if [[ -n "${PNPM_STORE_PACKAGES:-}" ]]; then
   "$here/../warm-pnpm-store.sh" "$PNPM_STORE_PACKAGES" /var/lib/ci-runner/pnpm-store
   sed -i '/^CI_RUNNER_PNPM_STORE=/d' /etc/ci-runner/env
   echo "CI_RUNNER_PNPM_STORE=/var/lib/ci-runner/pnpm-store" >> /etc/ci-runner/env
+  # Each slot's hardlink copy of it, so no host makes one before its first job
+  # (FUT-8910). refresh-image.sh holds the slots; on a host prepared by hand a
+  # live slot is left alone, since its job has that folder mounted. Live is any
+  # state but inactive or failed: a slot that drained for install.sh is
+  # "activating" for RestartSec and would start in the middle of the copy.
+  for i in $(seq 1 "$slots"); do
+    state=$(systemctl show -p ActiveState --value "ci-runner@${i}.service")
+    if [[ "$state" != inactive && "$state" != failed ]]; then
+      echo "prepare-golden: slot ${i} is ${state}; no store copy was made for it" >&2
+      continue
+    fi
+    (
+      set -a
+      . /etc/ci-runner/env
+      [[ ! -r /run/ci-runner-credential/token.env ]] || . /run/ci-runner-credential/token.env
+      set +a
+      CI_RUNNER_SEED_ONLY=1 /opt/ci-runner/supervisor.sh "$i"
+    )
+  done
+  # The image this host was booted from may carry copies for more slots than
+  # this one has. install.sh stopped those slots; nothing would replace them.
+  for extra in /var/lib/ci-runner/slot-*-work; do
+    n="${extra##*/slot-}"; n="${n%-work}"
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n > slots )) || continue
+    rm -rf "$extra" "/var/lib/ci-runner/slot-${n}.unused"
+  done
 fi
 
 # The image is built here and nowhere else: the kit's weekly rebuild timer
