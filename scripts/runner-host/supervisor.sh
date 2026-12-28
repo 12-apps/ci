@@ -549,10 +549,21 @@ work_reset() {
     rm -rf "$work/.pnpm-store"
   fi
 }
+# pnpm 12 keeps one SQLite index per store (v11/index.db, with a -wal and a -shm
+# beside it while in use) and writes it in place. Hard-linked, it is one file
+# under every slot: an install in one slot writes the others' index, and they
+# list packages they do not hold (FUT-9348). So a slot's copy gets index files
+# of its own. Copied beside the link, then renamed over it:
+# the image's file is never written through. A store with no such file (v10
+# alone) passes; one that fails to copy fails the whole copy.
+own_index() { # <store copy>
+  find "$1" -maxdepth 2 -name 'index.db*' -type f \
+    -exec bash -c 'for f; do cp -p "$f" "$f.own" && mv -f "$f.own" "$f" || exit 1; done' _ {} + 2>/dev/null
+}
 work_seed() {
   (( keep_store )) || return 0
   [[ -d "$seed" && ! -e "$work/.pnpm-store" ]] || return 0
-  if cp -al "$seed" "$work/.pnpm-store.tmp" 2>/dev/null; then
+  if cp -al "$seed" "$work/.pnpm-store.tmp" 2>/dev/null && own_index "$work/.pnpm-store.tmp"; then
     mv "$work/.pnpm-store.tmp" "$work/.pnpm-store"
   else
     rm -rf "$work/.pnpm-store.tmp"
@@ -789,13 +800,15 @@ run_one() {
     args+=(--volume /var/lib/docker)
   fi
   [[ "${CI_RUNNER_LOG_DRIVER:-journald}" == journald ]] && args+=(--log-opt "tag=ci-runner-${slot}")
+  # The store's folder goes in twice: pnpm 10 reads npm_config_store_dir alone,
+  # pnpm 12 pnpm_config_store_dir alone (FUT-9348).
   # The host's warm pnpm store (warm-pnpm-store.sh), shared by the slots:
   # pnpm's store is content-addressed and safe for concurrent installs, so a
   # job links from local disk what setup-node's cache would otherwise download.
   if (( keep_store )); then
-    args+=(--volume "${work}:/home/runner/work" --env npm_config_store_dir=/home/runner/work/.pnpm-store)
+    args+=(--volume "${work}:/home/runner/work" --env npm_config_store_dir=/home/runner/work/.pnpm-store --env pnpm_config_store_dir=/home/runner/work/.pnpm-store)
   elif [[ -n "${CI_RUNNER_PNPM_STORE:-}" && -d "${CI_RUNNER_PNPM_STORE}" ]]; then
-    args+=(--volume "${CI_RUNNER_PNPM_STORE}:/opt/pnpm-store" --env npm_config_store_dir=/opt/pnpm-store)
+    args+=(--volume "${CI_RUNNER_PNPM_STORE}:/opt/pnpm-store" --env npm_config_store_dir=/opt/pnpm-store --env pnpm_config_store_dir=/opt/pnpm-store)
   fi
   local memory="${CI_RUNNER_MEMORY:-}" slots="${CI_RUNNER_SLOTS:-1}"
   if [[ "$memory" == auto ]]; then
