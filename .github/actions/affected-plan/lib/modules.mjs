@@ -65,8 +65,9 @@ const FROM_STATEMENT = /(?:^|[\n;])[ \t]*(import|export)\b([^;]*?)\bfrom\s*["'](
 /** `import "./side-effect"` — no clause, always a value edge. */
 const BARE_IMPORT = /(?:^|[\n;])[ \t]*import\s*["']([^"']+)["']/g;
 /** `import("./x")` and `require("./x")` — dynamic, always a value edge. */
-const GLOB_ACCESS = /(?<![\w$.])import\s*\.\s*meta\s*\.\s*glob(?:Eager)?\b/g;
-const DYNAMIC_CALL = /(?<![\w$.])\b(import|require)\s*\(/g;
+// The lookbehind refuses a member (`x.import`) and accepts a spread (`...import`).
+const GLOB_ACCESS = /(?<![\w$]|(?<!\.\.)\.)import\s*\.\s*meta\s*\.\s*glob(?:Eager)?\b/g;
+const DYNAMIC_CALL = /(?<![\w$]|(?<!\.\.)\.)\b(import|require)\s*\(/g;
 // Anything beyond a single plain string argument is opaque to this parser.
 // In particular, computed paths MUST produce a blind dependency, not vanish.
 const LITERAL_ARGUMENT = /^\s*(["'])([^"'\\\r\n]*)\1\s*\)/;
@@ -493,7 +494,14 @@ function dynamicReads(masked, start, end) {
   return m ? patternKeys(m[1]) : null;
 }
 
-/** Resolve a repo-relative path that may omit its extension or name a folder. */
+/** The sources TypeScript accepts for an import written with the emitted extension. */
+const SOURCES_OF = { ".js": [".ts", ".tsx"], ".jsx": [".tsx"], ".mjs": [".mts"], ".cjs": [".cts"] };
+
+/**
+ * Resolve a repo-relative path that may omit its extension, name a folder, or
+ * carry the emitted extension of a TypeScript source (`./build.js` for
+ * `build.ts`). The last is tried when nothing else is on disk (FUT-9417).
+ */
 export function resolveFile(repoRoot, candidate) {
   const abs = join(repoRoot, candidate);
   if (existsSync(abs) && statSync(abs).isFile()) return candidate;
@@ -502,7 +510,10 @@ export function resolveFile(repoRoot, candidate) {
     const index = join(abs, `index${ext}`);
     if (existsSync(index)) return relative(repoRoot, index);
   }
-  return null;
+  const emitted = candidate.slice(candidate.lastIndexOf("."));
+  const stem = candidate.slice(0, -emitted.length);
+  const source = (SOURCES_OF[emitted] ?? []).find((ext) => existsSync(join(repoRoot, stem + ext)));
+  return source ? stem + source : null;
 }
 
 /**

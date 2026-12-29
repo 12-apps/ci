@@ -56,6 +56,36 @@ test("a dotted NAME is not an extension", () => {
   assert.equal(resolved.file, "server/routes.generated.ts");
 });
 
+test("an import of the emitted name resolves to its TypeScript source (FUT-9417)", () => {
+  // TypeScript lets `build.ts` be imported as `./build.js`. Unresolved, each
+  // importer was blind, so all its tests ran in every pull request.
+  const root = fixture({
+    "a/build.ts": "", "a/view.tsx": "", "a/page.tsx": "", "a/m.mts": "", "a/c.cts": "",
+    "a/both.js": "", "a/both.ts": "",
+  });
+  const file = (spec) => resolveSpecifier(root, spec, "a/x.ts", {}).file;
+  assert.equal(file("./build.js"), "a/build.ts");
+  assert.equal(file("./view.js"), "a/view.tsx");
+  assert.equal(file("./page.jsx"), "a/page.tsx");
+  assert.equal(file("./m.mjs"), "a/m.mts");
+  assert.equal(file("./c.cjs"), "a/c.cts");
+  // The file on disk wins, and a name with no source is still a hole.
+  assert.equal(file("./both.js"), "a/both.js");
+  assert.equal(file("./gone.js"), null);
+  assert.equal(file("./m.js"), null);
+});
+
+test("a test that imports by the emitted name is not blind (FUT-9417)", () => {
+  const root = fixture({
+    "a/x.test.ts": 'import { build } from "./build.js";\nbuild();\n',
+    "a/build.ts": 'import { data } from "./data.js";\nexport const build = () => data;\n',
+    "a/data.ts": "export const data = 1;\n",
+  });
+  const { edges, unresolved } = buildGraph(root, ["a/x.test.ts"], {});
+  assert.deepEqual(unresolved, []);
+  assert.deepEqual([...edges.keys()].sort(), ["a/build.ts", "a/data.ts", "a/x.test.ts"]);
+});
+
 test("an unknown extension resolves as a module rather than being ignored", () => {
   const root = fixture({ "a/thing.weird.ts": "export const x = 1;\n" });
   const resolved = resolveSpecifier(root, "./thing.weird", "a/b.ts", {});
@@ -241,4 +271,12 @@ test("import records preserve source order across bare and named statements", ()
   const records = parseImports('import "./first";\nimport { value as local } from "./second";\n');
   assert.deepEqual(records.map((record) => record.spec), ["./first", "./second"]);
   assert.deepEqual(records[1].bindings, [["value", "local"]]);
+});
+
+test("a glob, import() or require() behind a spread is an edge; a member call is not (FUT-9417)", () => {
+  const specs = (code) => parseImports(code).map((imp) => imp.spec);
+  assert.equal(parseImports('const a = { ...import.meta.glob("./d/*.ts", { eager: true }) };')[0]?.glob?.patterns[0], "./d/*.ts");
+  assert.deepEqual(specs('const b = [...require("./r")];'), ["./r"]);
+  assert.deepEqual(specs('const c = { ...import("./i") };'), ["./i"]);
+  assert.deepEqual(specs('loader.require("./no"); loader.import("./no");'), []);
 });

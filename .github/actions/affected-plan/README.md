@@ -169,6 +169,7 @@ when its inventory or selection context cannot be established:
 | unknown lane | `full` — refused on a pull request |
 | the diff cannot be computed | `full`, with a positive shard count even when the test list is unknown — refused on a pull request |
 | an import is unresolved/computed | run its owner and dependent tests; never reuse an unbounded closure |
+| an import names a `.js`, `.jsx`, `.mjs` or `.cjs` file that is not on disk | its TypeScript source, when there is one (FUT-9417); otherwise unresolved, as above |
 | a declaration cannot be bracketed | that file reports `*` (all exports) |
 | a changed path matching no rule | **`unclassified` — the action exits 1** |
 
