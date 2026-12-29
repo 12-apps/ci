@@ -65,8 +65,9 @@ const FROM_STATEMENT = /(?:^|[\n;])[ \t]*(import|export)\b([^;]*?)\bfrom\s*["'](
 /** `import "./side-effect"` — no clause, always a value edge. */
 const BARE_IMPORT = /(?:^|[\n;])[ \t]*import\s*["']([^"']+)["']/g;
 /** `import("./x")` and `require("./x")` — dynamic, always a value edge. */
-const GLOB_ACCESS = /(?<![\w$.])import\s*\.\s*meta\s*\.\s*glob(?:Eager)?\b/g;
-const DYNAMIC_CALL = /(?<![\w$.])\b(import|require)\s*\(/g;
+// The lookbehind refuses a member (`x.import`) and accepts a spread (`...import`).
+const GLOB_ACCESS = /(?<![\w$]|(?<!\.\.)\.)import\s*\.\s*meta\s*\.\s*glob(?:Eager)?\b/g;
+const DYNAMIC_CALL = /(?<![\w$]|(?<!\.\.)\.)\b(import|require)\s*\(/g;
 // Anything beyond a single plain string argument is opaque to this parser.
 // In particular, computed paths MUST produce a blind dependency, not vanish.
 const LITERAL_ARGUMENT = /^\s*(["'])([^"'\\\r\n]*)\1\s*\)/;

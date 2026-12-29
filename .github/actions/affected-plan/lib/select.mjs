@@ -184,7 +184,7 @@ export function computedQueryImport(unresolved, sourceOf) {
     const lines = source.split("\n");
     for (const u of unresolved) if (u.file === file && /^<computed /.test(u.spec) && /[?#]/.test(lines[u.line - 1] ?? "")) return reason(u.line);
     const { masked } = scan(source);
-    for (const m of masked.matchAll(/(?<![\w$.])(?:import|require)\s*\(/g)) {
+    for (const m of masked.matchAll(/(?<![\w$]|(?<!\.\.)\.)(?:import|require)\s*\(/g)) {
       let depth = 1;
       let i = m.index + m[0].length;
       for (; i < masked.length && depth > 0; i += 1) {

@@ -272,3 +272,11 @@ test("import records preserve source order across bare and named statements", ()
   assert.deepEqual(records.map((record) => record.spec), ["./first", "./second"]);
   assert.deepEqual(records[1].bindings, [["value", "local"]]);
 });
+
+test("a glob, import() or require() behind a spread is an edge; a member call is not (FUT-9417)", () => {
+  const specs = (code) => parseImports(code).map((imp) => imp.spec);
+  assert.equal(parseImports('const a = { ...import.meta.glob("./d/*.ts", { eager: true }) };')[0]?.glob?.patterns[0], "./d/*.ts");
+  assert.deepEqual(specs('const b = [...require("./r")];'), ["./r"]);
+  assert.deepEqual(specs('const c = { ...import("./i") };'), ["./i"]);
+  assert.deepEqual(specs('loader.require("./no"); loader.import("./no");'), []);
+});
