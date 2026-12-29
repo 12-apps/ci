@@ -175,11 +175,14 @@ async function recentReclaims() {
   }));
   return counts;
 }
-// The one line that says which regions a launch moved last, and why.
-function logHot(order, reclaims) {
+// The one line that says which regions a launch moved last, and why. The
+// placement score is only printed, to learn whether a low one comes before the
+// reclaims: on 2026-12-29 eu-west-3 scored 8 while it was losing hosts.
+function logHot(order, reclaims, scored) {
+  const score = (r) => (scored.has(r) ? `score ${scored.get(r)}` : "no score");
   const hot = order.filter((r) => reclaims.get(r) >= HOT_RECLAIMS);
   if (!hot.length) return;
-  console.log(`fleet: spot hosts reclaimed in the last ${HOT_MINUTES} min: ${hot.map((r) => `${r}=${reclaims.get(r)}`).join(" ")}; ` +
+  console.log(`fleet: spot hosts reclaimed in the last ${HOT_MINUTES} min: ${hot.map((r) => `${r}=${reclaims.get(r)} (${score(r)})`).join(" ")}; ` +
     (hot.length === order.length ? "every region is hot, the price order stands" : `moved last: ${hot.join(" ")}`));
 }
 // Which region each host was last seen in, for start().
@@ -407,7 +410,7 @@ const fleet = {
     const byRegion = await offerings();
     const [prices, scored, reclaims] = await Promise.all([regionPrices(byRegion), placementScores(), recentReclaims()]);
     const order = regionOrder(regions, scored, prices, reclaims).filter((r) => byRegion.get(r)?.length);
-    logHot(order, reclaims);
+    logHot(order, reclaims, scored);
     // At most MAX_PER_POOL live hosts in one spot pool (type + zone). Each
     // position is its own request, so without a cap every host of a burst goes
     // to whichever pool looks best at that second: on 2026-09-24 seven landed

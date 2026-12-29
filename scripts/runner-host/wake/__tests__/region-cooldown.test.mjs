@@ -68,10 +68,10 @@ let scenario = 0;
 
 /**
  * One sweep of the real handler over a queue of `queued` jobs.
- * @param {{ ended?: Record<string, object[] | Error>, live?: number, queued?: number, spent?: number, full?: string[] }} s
- *   `ended`: what AWS lists as reclaimed per region; `full`: regions with no spot room
+ * @param {{ ended?: Record<string, object[] | Error>, live?: number, queued?: number, spent?: number, full?: string[], scores?: Record<string, number> }} s
+ *   `ended`: what AWS lists as reclaimed per region; `full`: regions with no spot room; `scores`: placement scores
  */
-async function sweep({ ended = {}, live = 0, queued = 2, spent = 0, full = [] }) {
+async function sweep({ ended = {}, live = 0, queued = 2, spent = 0, full = [], scores = {} }) {
   const launched = [];
   const asked = [];
   const logs = [];
@@ -86,7 +86,7 @@ async function sweep({ ended = {}, live = 0, queued = 2, spent = 0, full = [] })
     DescribeSubnets: (r) => ({ Subnets: [{ AvailabilityZone: `${r}a`, SubnetId: `subnet-${r}` }] }),
     DescribeInstanceTypeOfferings: (r) => ({ InstanceTypeOfferings: [{ InstanceType: "m7a.2xlarge", Location: `${r}a` }] }),
     DescribeSpotPriceHistory: (r) => ({ SpotPriceHistory: [{ InstanceType: "m7a.2xlarge", AvailabilityZone: `${r}a`, SpotPrice: String(PRICES.get(r)) }] }),
-    GetSpotPlacementScores: () => ({ SpotPlacementScores: [] }),
+    GetSpotPlacementScores: () => ({ SpotPlacementScores: Object.entries(scores).map(([Region, Score]) => ({ Region, Score })) }),
     DescribeInstances: (r, { Filters }) => {
       const filter = Object.fromEntries(Filters.map((f) => [f.Name, f.Values]));
       assert.deepEqual(filter["tag:ci-runner-fleet"], ["fp-ci"], "only this fleet's hosts are read");
@@ -136,9 +136,9 @@ test("no reclaim, or one: the launch goes to the cheapest region and nothing is 
 });
 
 test("two reclaims in 60 minutes send the next launch elsewhere, and one line says why", async () => {
-  const { launched, moved } = await sweep({ ended: { paris: [reclaimed(5), reclaimed(59)] } });
+  const { launched, moved } = await sweep({ ended: { paris: [reclaimed(5), reclaimed(59)] }, scores: { paris: 8, stockholm: 9 } });
   assert.deepEqual(launched, ["stockholm"]);
-  assert.deepEqual(moved, ["fleet: spot hosts reclaimed in the last 60 min: paris=2; moved last: paris"]);
+  assert.deepEqual(moved, ["fleet: spot hosts reclaimed in the last 60 min: paris=2 (score 8); moved last: paris"]);
 });
 
 test("the 61st minute brings the region back, with the host still in AWS's list", async () => {
@@ -157,7 +157,7 @@ test("with every region hot the price order stands, and the line says so", async
   const hot = [reclaimed(1), reclaimed(2)];
   const { launched, moved } = await sweep({ ended: { paris: hot, stockholm: hot, ohio: hot } });
   assert.deepEqual(launched, ["paris"]);
-  assert.deepEqual(moved, ["fleet: spot hosts reclaimed in the last 60 min: paris=2 stockholm=2 ohio=2; every region is hot, the price order stands"]);
+  assert.deepEqual(moved, ["fleet: spot hosts reclaimed in the last 60 min: paris=2 (no score) stockholm=2 (no score) ohio=2 (no score); every region is hot, the price order stands"]);
 });
 
 test("a list that cannot be read never stops a launch: that region keeps its place", async () => {
