@@ -2154,6 +2154,72 @@ surface left to hang it on:
   malformed is an error, because a guard that cannot read what it guards must
   never report success.
 
+# An APK that carries only what it declares
+
+What an Android app ships is decided by its libraries as much as by its own
+code. A sound library can bring an audio permission, a video player and
+the `WebView` that player draws subtitles with, and nothing in the app's diff
+says so. A store or a device maker reads the APK, so this check does too.
+
+`apk-policy` opens the built APK (its merged manifest, every `classes*.dex`, its
+native libraries and its JavaScript bundle) and fails on anything the policy in
+your repository does not declare. It uses node builtins only and needs no
+Android SDK.
+
+From `expo-apk.yml`, name the policy. The build then fails before the APK is
+uploaded:
+
+```yaml
+    with:
+      app-path: apps/courier
+      apk-policy: apps/courier/apk-policy.json
+```
+
+From a job of your own:
+
+```yaml
+      - uses: 12-apps/ci/.github/actions/apk-policy@v2
+        with:
+          apk: out/app-release.apk
+          policy: apps/courier/apk-policy.json
+```
+
+The policy, with every field optional:
+
+```json
+{
+  "permissions": ["android.permission.INTERNET"],
+  "exportedComponents": ["${applicationId}.MainActivity"],
+  "nativeLibraries": ["libhermesvm.so"],
+  "forbiddenPackages": ["androidx.media3"],
+  "forbiddenClasses": {
+    "android.webkit.WebView": {
+      "allowedMethods": { "findAddress": "a static text parser, it opens no page" }
+    }
+  },
+  "forbiddenBundleText": ["dangerouslySetInnerHTML"]
+}
+```
+
+- `permissions`, `exportedComponents` and `nativeLibraries` are **closed lists**:
+  whatever the APK has beyond them fails, so a new library's permission is read
+  by a person before it ships.
+- `forbiddenClasses` fails on a class that extends the named one and on any call
+  to it. A call that is not the refused use is allowed by method, with its reason.
+- `forbiddenBundleText` finds text a Hermes or plain bundle holds, whether it is
+  kept in one byte a letter or in two. It says the
+  text is there, not that it runs.
+- A field you leave out is not checked, and the job summary says so. An unknown
+  field, a value of the wrong shape, a class name that could match nothing
+  (`com/player`, `com.player.*`), an empty policy and an APK that cannot be read
+  are errors (exit 2).
+
+It reads names. An interface, a class that is only named and never called, and
+a view named in a layout file are not looked at. A class loaded by reflection from a string is not seen, and an
+obfuscated build renames an app's and a library's own packages, so a
+`forbiddenPackages` entry finds nothing there. Framework classes such as
+`android.webkit.WebView` keep their names.
+
 # Job timeouts (nothing to configure)
 
 Every job these workflows define carries `timeout-minutes`. Without one a job

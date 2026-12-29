@@ -508,6 +508,11 @@ jobs:
       - name: Expo APK Gradle cache key
         shell: bash
         run: node --test .github/workflows/__tests__/expo-apk-gradle-cache-key.test.mjs
+      # The check of what a built APK carries, against small APKs built byte by
+      # byte: one that stops seeing a permission or a WebView stays green.
+      - name: APK policy
+        shell: bash
+        run: node --test .github/actions/apk-policy/__tests__/apk-policy.test.mjs .github/workflows/__tests__/expo-apk-policy.test.mjs
       # The signing fingerprint expo-apk.yml prints into its job summary: its
       # step body RUNS against a stub apksigner, on the release-signed path, the
       # debug-signed one and the missing-APK / missing-tool failures.
