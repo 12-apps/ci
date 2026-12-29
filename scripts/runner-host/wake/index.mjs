@@ -17,11 +17,11 @@ import {
 import { DeleteItemCommand, DynamoDBClient, PutItemCommand, ScanCommand, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { GetParameterCommand, PutParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { makeAppToken } from "./app-token.mjs";
-import { accrue, hostCap, reclaimLine } from "./budget.mjs";
+import { accrue, hostCap, RECLAIMED, reclaimedAt, reclaimLine } from "./budget.mjs";
 import { makeGithub } from "./github.mjs";
 import { makeIdlePublisher } from "./idle.mjs";
 import { makeQueue } from "./queue.mjs";
-import { fleetRequest, makeScaler, regionOrder, spotAttempts } from "./scale.mjs";
+import { fleetRequest, HOT_MINUTES, HOT_RECLAIMS, makeScaler, regionOrder, spotAttempts } from "./scale.mjs";
 import { makeHandler } from "./wake.mjs";
 
 const env = process.env;
@@ -153,6 +153,38 @@ const liveFilter = (states) => [
 ];
 const instancesIn = async (r, states) => (await client(r).send(new DescribeInstancesCommand({ Filters: liveFilter(states) })))
   .Reservations?.flatMap((res) => res.Instances ?? []) ?? [];
+// How many of this fleet's hosts AWS took back in each region in the last
+// HOT_MINUTES, for regionOrder. The memory is AWS's own list of ended hosts, so
+// a new container knows what the last one saw and nothing is stored: a
+// terminated host stays describable, tags included, for about an hour. AWS
+// promises no exact time. A host that leaves the list early stops counting
+// early, and a region that cannot be read counts none: both fall back to the
+// order without reclaims, and neither stops a launch.
+async function recentReclaims() {
+  const since = Date.now() - HOT_MINUTES * 60_000;
+  const counts = new Map();
+  await Promise.all(regions.map(async (r) => {
+    try {
+      const out = await client(r).send(new DescribeInstancesCommand({ Filters: [
+        { Name: `tag:${FLEET_TAG}`, Values: [env.RUNNER_LABEL] }, { Name: "state-reason-code", Values: [RECLAIMED] },
+      ] }));
+      counts.set(r, (out.Reservations ?? []).flatMap((res) => res.Instances ?? []).filter((i) => reclaimedAt(i) > since).length);
+    } catch (e) {
+      console.log(`fleet: ${r}: cannot read its reclaims (${e.name}); it keeps its place`);
+    }
+  }));
+  return counts;
+}
+// The one line that says which regions a launch moved last, and why. The
+// placement score is only printed, to learn whether a low one comes before the
+// reclaims: on 2026-12-29 eu-west-3 scored 8 while it was losing hosts.
+function logHot(order, reclaims, scored) {
+  const score = (r) => (scored.has(r) ? `score ${scored.get(r)}` : "no score");
+  const hot = order.filter((r) => reclaims.get(r) >= HOT_RECLAIMS);
+  if (!hot.length) return;
+  console.log(`fleet: spot hosts reclaimed in the last ${HOT_MINUTES} min: ${hot.map((r) => `${r}=${reclaims.get(r)} (${score(r)})`).join(" ")}; ` +
+    (hot.length === order.length ? "every region is hot, the price order stands" : `moved last: ${hot.join(" ")}`));
+}
 // Which region each host was last seen in, for start().
 const regionOf = new Map();
 
@@ -376,8 +408,9 @@ const fleet = {
   // capacity and the one AWS reclaimed a host from, mid-job.
   async launch(tokens) {
     const byRegion = await offerings();
-    const prices = await regionPrices(byRegion);
-    const order = regionOrder(regions, await placementScores(), prices).filter((r) => byRegion.get(r)?.length);
+    const [prices, scored, reclaims] = await Promise.all([regionPrices(byRegion), placementScores(), recentReclaims()]);
+    const order = regionOrder(regions, scored, prices, reclaims).filter((r) => byRegion.get(r)?.length);
+    logHot(order, reclaims, scored);
     // At most MAX_PER_POOL live hosts in one spot pool (type + zone). Each
     // position is its own request, so without a cap every host of a burst goes
     // to whichever pool looks best at that second: on 2026-09-24 seven landed

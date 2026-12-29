@@ -156,22 +156,37 @@ export function fleetRequest({ clientToken, market, overrides, template, strateg
 }
 
 /**
+ * A region is hot when AWS took back at least HOT_RECLAIMS of the fleet's spot
+ * hosts there in the last HOT_MINUTES (FUT-9414). On 2026-12-29 the scaler
+ * went back to the cheapest region 2 minutes after each reclaim and lost the
+ * new hosts too: 71 jobs in five hours. The region and not the pool, because a
+ * wave takes several types and zones in the same second: a cool-down per pool
+ * would have reached 25 to 29 of the 71, per region 51.
+ */
+export const HOT_RECLAIMS = 2;
+export const HOT_MINUTES = 60;
+
+/**
  * Regions in the order a launch tries them: cheapest first, by the median
  * spot price of the region's offered pools (FUT-6459; on 2026-12-26
  * eu-west-3 was at 0.059 US$/h, eu-north-1 0.094 and us-east-1 0.179 for the
  * same m 2xlarge types). AWS's spot placement score (1-10) only demotes a
  * region that is unlikely to fill (1-3): a refusal is still tried in the
  * next region. Without a price, the configured order places a region after
- * every priced one.
+ * every priced one. A hot region goes last, after a crowded one too, and is
+ * never dropped: with no room anywhere else it still gets the launch, and with
+ * every region hot the order is the one without reclaims.
  * @param {string[]} regions configured order
  * @param {Map<string, number>} scores
  * @param {Map<string, number>} [prices] median spot US$/h per region
+ * @param {Map<string, number>} [reclaims] hosts AWS took back in the last HOT_MINUTES per region
  */
-export function regionOrder(regions, scores, prices = new Map()) {
+export function regionOrder(regions, scores, prices = new Map(), reclaims = new Map()) {
+  const hot = (r) => (reclaims.get(r) ?? 0) >= HOT_RECLAIMS;
   const crowded = (r) => (scores.get(r) ?? 10) < 4;
   const price = (r) => prices.get(r) ?? Infinity;
   return regions.map((r, i) => ({ r, i }))
-    .sort((a, b) => crowded(a.r) - crowded(b.r) || price(a.r) - price(b.r) || a.i - b.i)
+    .sort((a, b) => hot(a.r) - hot(b.r) || crowded(a.r) - crowded(b.r) || price(a.r) - price(b.r) || a.i - b.i)
     .map((x) => x.r);
 }
 
