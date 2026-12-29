@@ -49,6 +49,10 @@
 # build runs exactly as before and the app ships with no DSN (see the
 # `Hand the build its Sentry DSN` step).
 #
+# `apk-policy: apps/<app>/apk-policy.json` makes the build fail when the APK
+# carries a permission, component, library, class or bundle text the app has not
+# declared (see CONSUMING.md, "An APK that carries only what it declares").
+#
 # ## Map the secrets; do not `inherit` them unless the names already match
 #
 # The example above spells every secret out, and an earlier draft of it said
@@ -196,6 +200,17 @@ on:
         type: string
         required: false
         default: 'SENTRY_DSN'
+      apk-policy:
+        description: >-
+          Repo-relative path of the app's APK policy, a JSON file that declares
+          the permissions, exported components and native libraries the APK may
+          carry and the classes and bundle text it may not (the `apk-policy`
+          action documents the fields). The build fails, and nothing is
+          uploaded, when the APK has something the policy does not declare.
+          Empty: no check.
+        type: string
+        required: false
+        default: ''
     secrets:
       NPM_TOKEN:
         description: >-
@@ -770,6 +785,16 @@ jobs:
             echo ""
             echo "Download it from this run's artifacts, then open it on an Android phone."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # What the APK carries is decided by its libraries as much as by the app:
+      # one dependency adds a permission, a WebView or an HTML write with no line
+      # of the app changing. So the finished APK is read, before it is uploaded.
+      - name: The APK carries only what its policy declares
+        if: inputs.apk-policy != ''
+        uses: 12-apps/ci/.github/actions/apk-policy@v2
+        with:
+          apk: ${{ inputs.app-path }}/android/${{ steps.assemble.outputs.apk }}
+          policy: ${{ inputs.apk-policy }}
 
       # ── The certificate the APK was signed with, for developer verification ─
       #

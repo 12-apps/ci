@@ -1,0 +1,28 @@
+name: 'APK policy'
+description: >-
+  Fail when a built APK carries something its caller has not declared: a
+  permission, an exported component, a native library, a class the store or the
+  device maker refuses (a WebView, a library's package), or a word in the
+  JavaScript bundle. It reads the APK itself, never the sources, because a
+  library adds all of these without a line of the app's own code changing.
+
+inputs:
+  apk:
+    description: 'Path of the APK to read.'
+    required: true
+  policy:
+    description: >-
+      Path of the policy, a JSON file in the caller's repository. Its fields are
+      documented in `apk-policy.mjs`; a field that is absent is not checked, and
+      the report says so.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: The APK carries only what its policy declares
+      shell: bash
+      env:
+        APK: ${{ inputs.apk }}
+        POLICY: ${{ inputs.policy }}
+      run: node "$GITHUB_ACTION_PATH/apk-policy.mjs" "$APK" "$POLICY"
