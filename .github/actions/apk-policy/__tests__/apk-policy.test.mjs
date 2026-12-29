@@ -110,6 +110,16 @@ test("a forbidden text in the bundle fails with how often it is there", () => {
   assert.deepEqual(problems(build({ bundle: "a.innerHTML=b;c.innerHTML" })), ["innerHTML: 2 time(s)"]);
 });
 
+test("a forbidden text is found in a string Hermes keeps as UTF-16, at any offset", () => {
+  const wide = Buffer.from("<b innerHTML>“preço”</b>", "utf16le");
+  assert.deepEqual(problems(build({ bundle: wide })), ["innerHTML: 1 time(s)"]);
+  assert.deepEqual(problems(build({ bundle: Buffer.concat([Buffer.from("x"), wide]) })), ["innerHTML: 1 time(s)"]);
+});
+
+test("a forbidden text with an accent is found in a plain bundle", () => {
+  assert.deepEqual(problems(build({ bundle: "var a='não informada'" }), { forbiddenBundleText: ["não"] }), ["não: 1 time(s)"]);
+});
+
 test("a declared entry the APK does not have is a note, never a problem", () => {
   const policy = { permissions: [...POLICY.permissions, "android.permission.CAMERA"] };
   const [result] = comparePolicy(readApk(build()), policy);
@@ -158,7 +168,17 @@ for (const [name, apk, policy, message] of [
   ["no bundle", without(BUNDLE), POLICY, /the APK has no assets\/index\.android\.bundle/],
   ["a misspelt field", build(), { permission: [] }, /unknown field\(s\): permission/],
   ["an empty policy", build(), {}, /the policy checks nothing/],
-  ["a list that is not one", build(), { permissions: "INTERNET" }, /permissions is not a list/],
+  ["a policy that is a list", build(), [], /the policy is not an object/],
+  ["a list that is not one", build(), { permissions: "INTERNET" }, /permissions is not a list of texts/],
+  ["a list with an object in it", build(), { forbiddenPackages: [{ name: "com.player" }] }, /forbiddenPackages is not a list of texts/],
+  ["a list with an empty text", build(), { forbiddenBundleText: [""] }, /forbiddenBundleText is not a list of texts/],
+  ["classes given as a list", build(), { forbiddenClasses: [VIEW] }, /forbiddenClasses is not an object of/],
+  ["classes given as a text", build(), { forbiddenClasses: VIEW }, /forbiddenClasses is not an object of/],
+  ["a class with no rule object", build(), { forbiddenClasses: { [VIEW]: null } }, /forbiddenClasses is not an object of/],
+  ["a package written as a pattern", build(), { forbiddenPackages: ["com.player.*"] }, /can match nothing: com\.player\.\*/],
+  ["a class written as a path", build(), { forbiddenClasses: { "android/webkit/WebView": {} } }, /can match nothing: android\/webkit\/WebView/],
+  ["a second DEX behind the first", build({ files: { "classes3.dex": Buffer.concat([dex({ A: "B" }), dex({ C: VIEW })]) } }), POLICY, /size is not the one it declares/],
+  ["an attribute with its name taken out", build({ components: [["service", { name: "com.lib.S", "": true }]] }), POLICY, /has no name/],
 ]) {
   test(`what cannot be checked never passes: ${name}`, () => {
     const { status, stderr } = run(apk, policy);

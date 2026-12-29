@@ -83,6 +83,7 @@ export function dex(classes, calls = []) {
     header.writeUInt32LE(start, Number(offset) + 4);
   }
   const typeOf = (name) => types.indexOf(descriptor(name));
+  header.writeUInt32LE(at, 32); // the file's size: `at` is past the last string
   return Buffer.concat([
     header,
     u32(...offsets),

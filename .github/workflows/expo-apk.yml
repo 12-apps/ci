@@ -205,8 +205,8 @@ on:
           Repo-relative path of the app's APK policy, a JSON file that declares
           the permissions, exported components and native libraries the APK may
           carry and the classes and bundle text it may not (the `apk-policy`
-          action documents the fields). The build fails, and nothing is
-          uploaded, when the APK has something the policy does not declare.
+          action documents the fields). The build fails, and the APK is not
+          uploaded, when it has something the policy does not declare.
           Empty: no check.
         type: string
         required: false

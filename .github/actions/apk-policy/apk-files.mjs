@@ -82,7 +82,10 @@ function element(xml, chunk, strings) {
   const attributes = {};
   for (let i = 0; i < xml.readUInt16LE(chunk + 28); i++) {
     const at = first + 20 * i;
-    attributes[strings[xml.readUInt32LE(at + 4)]] = attributeValue(xml, at, strings);
+    const name = strings[xml.readUInt32LE(at + 4)];
+    // Android reads an attribute by its resource id, so one with its name taken out still counts there.
+    if (!name) throw new Error("an attribute of AndroidManifest.xml has no name");
+    attributes[name] = attributeValue(xml, at, strings);
   }
   return { name: strings[xml.readUInt32LE(chunk + 20)], attributes, children: [] };
 }
@@ -127,6 +130,8 @@ const className = (descriptor) => (/^L.*;$/.test(descriptor) ? descriptor.slice(
 export function readDex(dex) {
   if (dex.toString("latin1", 0, 4) !== "dex\n") throw new Error("not a DEX file");
   const u32 = (at) => dex.readUInt32LE(at);
+  // One file can hold several DEX, one after the other: reading only the first would pass the rest.
+  if (u32(32) !== dex.length) throw new Error("a DEX file whose size is not the one it declares");
   const table = (sizeAt, step, read) => Array.from({ length: u32(sizeAt) }, (_, i) => read(u32(sizeAt + 4) + step * i));
   const strings = table(56, 4, (at) => {
     const [, start] = uleb(dex, u32(at));

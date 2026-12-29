@@ -2206,12 +2206,16 @@ The policy, with every field optional:
   by a person before it ships.
 - `forbiddenClasses` fails on a class that extends the named one and on any call
   to it. A call that is not the refused use is allowed by method, with its reason.
-- `forbiddenBundleText` finds text a Hermes or plain bundle holds. It says the
+- `forbiddenBundleText` finds text a Hermes or plain bundle holds, whether it is
+  kept in one byte a letter or in two. It says the
   text is there, not that it runs.
 - A field you leave out is not checked, and the job summary says so. An unknown
-  field, an empty policy and an APK that cannot be read are errors (exit 2).
+  field, a value of the wrong shape, a class name that could match nothing
+  (`com/player`, `com.player.*`), an empty policy and an APK that cannot be read
+  are errors (exit 2).
 
-It reads names. A class loaded by reflection from a string is not seen, and an
+It reads names. An interface, a class that is only named and never called, and
+a view named in a layout file are not looked at. A class loaded by reflection from a string is not seen, and an
 obfuscated build renames an app's and a library's own packages, so a
 `forbiddenPackages` entry finds nothing there. Framework classes such as
 `android.webkit.WebView` keep their names.

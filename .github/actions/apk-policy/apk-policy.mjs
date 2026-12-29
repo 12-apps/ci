@@ -24,8 +24,8 @@
 //       "android.webkit.WebView": { "allowedMethods": { "findAddress": "a static text parser" } }
 //     },
 //
-//     // Text the JavaScript bundle may not hold (a Hermes bundle keeps every
-//     // property name and string as plain bytes).
+//     // Text the JavaScript bundle may not hold. A Hermes bundle keeps every
+//     // property name and string, in one byte a letter or in two: both are read.
 //     "forbiddenBundleText": ["dangerouslySetInnerHTML", …],
 //     "bundle": "assets/index.android.bundle"   // this is the default
 //   }
@@ -127,8 +127,17 @@ function forbiddenClasses(rules, { classes, methods }) {
   return { title: "Forbidden classes", problems, notes, detail: `${Object.keys(rules).length} class(es) looked for` };
 }
 
+/** How often `wanted` is in `bytes`, at any offset. */
+function occurrences(bytes, wanted) {
+  let count = 0;
+  for (let at = bytes.indexOf(wanted); at !== -1; at = bytes.indexOf(wanted, at + wanted.length)) count += 1;
+  return count;
+}
+
 function bundleText(forbidden, bundle) {
-  const times = (text) => bundle.toString("latin1").split(text).length - 1;
+  // Hermes keeps a string with any character beyond Latin-1 as UTF-16, whole:
+  // an HTML text beside "não" is kept in one byte a letter, beside "“" in two.
+  const times = (text) => occurrences(bundle, Buffer.from(text, "utf8")) + occurrences(bundle, Buffer.from(text, "utf16le"));
   const problems = forbidden.flatMap((text) => {
     const count = times(text);
     return count === 0 ? [] : [`${text}: ${count} time(s)`];
@@ -145,15 +154,31 @@ const CHECKS = {
   forbiddenBundleText: (texts, apk) => bundleText(texts, apk.bundle()),
 };
 
+const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+/** `com.a.B$C`: an entry written any other way (`com/a`, `com.a.*`) would match nothing and look like a pass. */
+const isJavaName = (value) => /^[\w$]+(\.[\w$]+)*$/.test(value);
+
+function checkField(field, value) {
+  if (field === "forbiddenClasses") {
+    if (!isObject(value) || !Object.values(value).every((rule) => isObject(rule) && isObject(rule.allowedMethods ?? {}))) {
+      throw new Error(`the policy's ${field} is not an object of { "<class>": { "allowedMethods": {…} } }`);
+    }
+  } else if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string" && entry !== "")) {
+    throw new Error(`the policy's ${field} is not a list of texts`);
+  }
+  const names = { forbiddenClasses: () => Object.keys(value), forbiddenPackages: () => value }[field]?.() ?? [];
+  const odd = names.filter((name) => !isJavaName(name));
+  if (odd.length > 0) throw new Error(`the policy's ${field} has a name that can match nothing: ${odd.join(", ")}`);
+}
+
 /** A policy's shape, refused here rather than read as "nothing to check". */
 function checkPolicy(policy) {
+  if (!isObject(policy)) throw new Error("the policy is not an object");
   const unknown = Object.keys(policy).filter((field) => !FIELDS.includes(field));
   if (unknown.length > 0) throw new Error(`the policy has unknown field(s): ${unknown.join(", ")}`);
   const checked = Object.keys(CHECKS).filter((field) => field in policy);
   if (checked.length === 0) throw new Error("the policy checks nothing");
-  for (const field of checked) {
-    if (field !== "forbiddenClasses" && !Array.isArray(policy[field])) throw new Error(`the policy's ${field} is not a list`);
-  }
+  for (const field of checked) checkField(field, policy[field]);
   return checked;
 }
 
