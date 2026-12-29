@@ -135,8 +135,8 @@ function occurrences(bytes, wanted) {
 }
 
 function bundleText(forbidden, bundle) {
-  // Hermes keeps a string with any character beyond Latin-1 as UTF-16, whole:
-  // an HTML text beside "não" is kept in one byte a letter, beside "“" in two.
+  // Hermes keeps a string with any character beyond ASCII as UTF-16, whole: an
+  // HTML text in the same string as "não" takes two bytes a letter.
   const times = (text) => occurrences(bundle, Buffer.from(text, "utf8")) + occurrences(bundle, Buffer.from(text, "utf16le"));
   const problems = forbidden.flatMap((text) => {
     const count = times(text);
