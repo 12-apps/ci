@@ -20,6 +20,9 @@
 
 const HOUR = 3_600_000;
 
+/** The StateReason code of a spot host AWS took back. */
+export const RECLAIMED = "Server.SpotInstanceTermination";
+
 export function localDay(nowMs, utcOffsetHours) {
   return new Date(nowMs + utcOffsetHours * HOUR).toISOString().slice(0, 10);
 }
@@ -67,6 +70,18 @@ export function hostCap(state, { budget, maxHosts, degradedMaxHosts }) {
 }
 
 /**
+ * When AWS took a spot host back, in ms, or NaN for a host that ended any
+ * other way or whose reason carries no time. Never the launch time: a host can
+ * live for hours before it is reclaimed.
+ * @param {{ StateReason?: { Code?: string }, StateTransitionReason?: string }} i
+ */
+export function reclaimedAt(i) {
+  if (i.StateReason?.Code !== RECLAIMED) return NaN;
+  const at = /\((\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) GMT\)/.exec(i.StateTransitionReason ?? "");
+  return at ? Date.parse(`${at[1].replace(" ", "T")}Z`) : NaN;
+}
+
+/**
  * A log line for a host that AWS took back, or null for one that ended any
  * other way (idle-stop's own poweroff is `Client.InstanceInitiatedShutdown`).
  * The line carries the pool and the host's age, so the reclaim rate of each
@@ -77,9 +92,8 @@ export function hostCap(state, { budget, maxHosts, degradedMaxHosts }) {
  * @param {string} region
  */
 export function reclaimLine(i, region) {
-  if (i.StateReason?.Code !== "Server.SpotInstanceTermination") return null;
-  const at = /\((\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) GMT\)/.exec(i.StateTransitionReason ?? "");
-  const ended = at ? Date.parse(`${at[1].replace(" ", "T")}Z`) : NaN;
+  if (i.StateReason?.Code !== RECLAIMED) return null;
+  const ended = reclaimedAt(i);
   const age = Number.isNaN(ended) ? "?" : Math.round((ended - new Date(i.LaunchTime).getTime()) / 60_000);
   return `reclaimed: ${i.InstanceId} ${i.InstanceType}@${i.Placement?.AvailabilityZone} (${region}) after ${age} min`;
 }
