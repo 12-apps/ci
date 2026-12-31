@@ -21,7 +21,7 @@ import { accrue, hostCap, RECLAIMED, reclaimedAt, reclaimLine } from "./budget.m
 import { makeGithub } from "./github.mjs";
 import { makeIdlePublisher } from "./idle.mjs";
 import { makeQueue } from "./queue.mjs";
-import { fleetRequest, HOT_MINUTES, HOT_RECLAIMS, makeScaler, regionOrder, spotAttempts } from "./scale.mjs";
+import { fleetRequest, HOT_MINUTES, hotSpots, makeScaler, regionOrder, spotAttempts } from "./scale.mjs";
 import { makeHandler } from "./wake.mjs";
 
 const env = process.env;
@@ -154,7 +154,7 @@ const liveFilter = (states) => [
 const instancesIn = async (r, states) => (await client(r).send(new DescribeInstancesCommand({ Filters: liveFilter(states) })))
   .Reservations?.flatMap((res) => res.Instances ?? []) ?? [];
 // How many of this fleet's hosts AWS took back in each region in the last
-// HOT_MINUTES, for regionOrder. The memory is AWS's own list of ended hosts, so
+// HOT_MINUTES, per type, for hotSpots. The memory is AWS's own list of ended hosts, so
 // a new container knows what the last one saw and nothing is stored: a
 // terminated host stays describable, tags included, for about an hour. AWS
 // promises no exact time. A host that leaves the list early stops counting
@@ -168,22 +168,31 @@ async function recentReclaims() {
       const out = await client(r).send(new DescribeInstancesCommand({ Filters: [
         { Name: `tag:${FLEET_TAG}`, Values: [env.RUNNER_LABEL] }, { Name: "state-reason-code", Values: [RECLAIMED] },
       ] }));
-      counts.set(r, (out.Reservations ?? []).flatMap((res) => res.Instances ?? []).filter((i) => reclaimedAt(i) > since).length);
+      const byType = new Map();
+      for (const i of (out.Reservations ?? []).flatMap((res) => res.Instances ?? []).filter((x) => reclaimedAt(x) > since)) {
+        byType.set(i.InstanceType, (byType.get(i.InstanceType) ?? 0) + 1);
+      }
+      counts.set(r, byType);
     } catch (e) {
       console.log(`fleet: ${r}: cannot read its reclaims (${e.name}); it keeps its place`);
     }
   }));
   return counts;
 }
-// The one line that says which regions a launch moved last, and why. The
-// placement score is only printed, to learn whether a low one comes before the
-// reclaims: on 2026-12-29 eu-west-3 scored 8 while it was losing hosts.
-function logHot(order, reclaims, scored) {
+// The lines that say which regions a launch moved last, which types it moved
+// out of their region, and why. The placement score is only printed, to learn
+// whether a low one comes before the reclaims: on 2026-12-29 eu-west-3 scored
+// 8 while it was losing hosts.
+function logHot(order, reclaims, scored, hot) {
   const score = (r) => (scored.has(r) ? `score ${scored.get(r)}` : "no score");
-  const hot = order.filter((r) => reclaims.get(r) >= HOT_RECLAIMS);
-  if (!hot.length) return;
-  console.log(`fleet: spot hosts reclaimed in the last ${HOT_MINUTES} min: ${hot.map((r) => `${r}=${reclaims.get(r)} (${score(r)})`).join(" ")}; ` +
-    (hot.length === order.length ? "every region is hot, the price order stands" : `moved last: ${hot.join(" ")}`));
+  const count = (r) => [...(reclaims.get(r)?.values() ?? [])].reduce((a, b) => a + b, 0);
+  const regions = order.filter((r) => hot.regions.has(r));
+  if (regions.length) {
+    console.log(`fleet: spot hosts reclaimed in the last ${HOT_MINUTES} min: ${regions.map((r) => `${r}=${count(r)} (${score(r)})`).join(" ")}; ` +
+      (regions.length === order.length ? "every region is hot, the price order stands" : `moved last: ${regions.join(" ")}`));
+  }
+  const types = order.flatMap((r) => [...(hot.types.get(r) ?? [])].map((t) => `${t}@${r}=${reclaims.get(r).get(t)}`));
+  if (types.length) console.log(`fleet: one type reclaimed in the last ${HOT_MINUTES} min, moved after every other pool: ${types.join(" ")}`);
 }
 // Which region each host was last seen in, for start().
 const regionOf = new Map();
@@ -409,8 +418,9 @@ const fleet = {
   async launch(tokens) {
     const byRegion = await offerings();
     const [prices, scored, reclaims] = await Promise.all([regionPrices(byRegion), placementScores(), recentReclaims()]);
-    const order = regionOrder(regions, scored, prices, reclaims).filter((r) => byRegion.get(r)?.length);
-    logHot(order, reclaims, scored);
+    const hot = hotSpots(reclaims);
+    const order = regionOrder(regions, scored, prices, hot.regions).filter((r) => byRegion.get(r)?.length);
+    logHot(order, reclaims, scored, hot);
     // At most MAX_PER_POOL live hosts in one spot pool (type + zone). Each
     // position is its own request, so without a cap every host of a burst goes
     // to whichever pool looks best at that second: on 2026-09-24 seven landed
@@ -457,7 +467,7 @@ const fleet = {
     };
     const one = async (clientToken) => {
       const usable = (set) => order.filter((r) => !set.has(r) && !broken.has(r));
-      for (const { region, overrides } of spotAttempts(usable(spotFull), byRegion, inPool, perPool)) {
+      for (const { region, overrides } of spotAttempts(usable(spotFull), byRegion, inPool, perPool, hot.types)) {
         const ids = await attempt(region, clientToken, "spot", overrides);
         if (ids === TAKEN) return [];
         if (ids.length) {
