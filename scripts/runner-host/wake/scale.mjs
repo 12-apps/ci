@@ -82,17 +82,26 @@ export function retryPolicy(run, defaultBranch) {
  * region beats an empty one in a dear region (FUT-6459): on 2026-12-23 the
  * cap sent 172 of 439 hosts to us-east-1 at about twice eu-north-1's price
  * while eu-north-1 refused capacity 24 times.
+ *
+ * A hot type (hotSpots) leaves its region's attempts and is tried only after
+ * every region's other pools, the same two ways: the type moves, the region's
+ * other types stay where they are cheapest. Over 2026-12-15..30 AWS took back
+ * 26% of the m6i.2xlarge hosts in eu-north-1 and 2% of its m7a.2xlarge.
  * @param {string[]} regions in preference order (regionOrder)
  * @param {Map<string, { InstanceType: string, SubnetId: string }[]>} offered pools per region
  * @param {Map<string, number>} inPool live hosts per `type@subnet` (subnet ids are unique across regions)
+ * @param {number} perPool MAX_PER_POOL
+ * @param {Map<string, Set<string>>} [hotTypes] per region, the types moved out of it (hotSpots)
  * @returns {{ region: string, overrides: { InstanceType: string, SubnetId: string }[] }[]}
  */
-export function spotAttempts(regions, offered, inPool, perPool) {
-  return regions.flatMap((region) => {
-    const all = offered.get(region) ?? [];
+export function spotAttempts(regions, offered, inPool, perPool, hotTypes = new Map()) {
+  const hot = (region, o) => hotTypes.get(region)?.has(o.InstanceType) ?? false;
+  const pass = (keep) => regions.flatMap((region) => {
+    const all = (offered.get(region) ?? []).filter((o) => keep(region, o));
     const room = all.filter((o) => (inPool.get(`${o.InstanceType}@${o.SubnetId}`) ?? 0) < perPool);
     return [room, all].filter((o, i) => o.length && (i === 0 || room.length < all.length)).map((overrides) => ({ region, overrides }));
   });
+  return [...pass((r, o) => !hot(r, o)), ...pass(hot)];
 }
 
 export const PRIORITIZED = "capacity-optimized-prioritized";
@@ -156,15 +165,37 @@ export function fleetRequest({ clientToken, market, overrides, template, strateg
 }
 
 /**
- * A region is hot when AWS took back at least HOT_RECLAIMS of the fleet's spot
+ * A spot pool is hot when AWS took back at least HOT_RECLAIMS of the fleet's
  * hosts there in the last HOT_MINUTES (FUT-9414). On 2026-12-29 the scaler
  * went back to the cheapest region 2 minutes after each reclaim and lost the
- * new hosts too: 71 jobs in five hours. The region and not the pool, because a
- * wave takes several types and zones in the same second: a cool-down per pool
- * would have reached 25 to 29 of the 71, per region 51.
+ * new hosts too: 71 jobs in five hours.
+ *
+ * What moves depends on what was taken. Reclaims of one type only: that type
+ * moves (spotAttempts) and the region keeps its other types, which AWS was
+ * not taking. Reclaims across two or more types: a wave, and the whole region
+ * goes last, because a wave takes several types and zones in the same second
+ * (on 2026-12-29 a cool-down per pool would have reached 25 to 29 of the 71
+ * lost jobs, per region 51).
  */
 export const HOT_RECLAIMS = 2;
 export const HOT_MINUTES = 60;
+
+/**
+ * Which regions and which types in a region are hot (HOT_RECLAIMS).
+ * @param {Map<string, Map<string, number>>} reclaims per region, hosts AWS took back in the last HOT_MINUTES per type
+ * @returns {{ regions: Set<string>, types: Map<string, Set<string>> }}
+ */
+export function hotSpots(reclaims) {
+  const regions = new Set();
+  const types = new Map();
+  for (const [region, byType] of reclaims) {
+    const total = [...byType.values()].reduce((a, b) => a + b, 0);
+    if (total < HOT_RECLAIMS) continue;
+    if (byType.size > 1) regions.add(region);
+    else types.set(region, new Set(byType.keys()));
+  }
+  return { regions, types };
+}
 
 /**
  * Regions in the order a launch tries them: cheapest first, by the median
@@ -175,14 +206,15 @@ export const HOT_MINUTES = 60;
  * next region. Without a price, the configured order places a region after
  * every priced one. A hot region goes last, after a crowded one too, and is
  * never dropped: with no room anywhere else it still gets the launch, and with
- * every region hot the order is the one without reclaims.
+ * every region hot the order is the one without reclaims. A region that only
+ * lost hosts of one type keeps its place (hotSpots).
  * @param {string[]} regions configured order
  * @param {Map<string, number>} scores
  * @param {Map<string, number>} [prices] median spot US$/h per region
- * @param {Map<string, number>} [reclaims] hosts AWS took back in the last HOT_MINUTES per region
+ * @param {Set<string>} [hotRegions] regions in a reclaim wave (hotSpots)
  */
-export function regionOrder(regions, scores, prices = new Map(), reclaims = new Map()) {
-  const hot = (r) => (reclaims.get(r) ?? 0) >= HOT_RECLAIMS;
+export function regionOrder(regions, scores, prices = new Map(), hotRegions = new Set()) {
+  const hot = (r) => hotRegions.has(r);
   const crowded = (r) => (scores.get(r) ?? 10) < 4;
   const price = (r) => prices.get(r) ?? Infinity;
   return regions.map((r, i) => ({ r, i }))
