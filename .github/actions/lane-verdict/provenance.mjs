@@ -149,10 +149,12 @@ export function executionIdentity({
       : { implementation: implementationHash(sourceRoot) }),
     // Workflow commits can advance without changing execution semantics. Hash
     // their actual blobs instead of GITHUB_WORKFLOW_SHA (which keys every push
-    // separately and defeats reuse on content-identical reruns).
-    callerWorkflows: execFileSync("git", ["ls-tree", "-r", "--full-tree", consumerRef, "--", ".github/workflows"], {
-      cwd: consumerRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    }),
+    // separately and defeats reuse on content-identical reruns). Scoped to a
+    // workflow, only the caller jobs that call it count (callerJobs).
+    callerWorkflows: (workflow && callerJobs({ consumerRoot, consumerRef, workflow }))
+      || execFileSync("git", ["ls-tree", "-r", "--full-tree", consumerRef, "--", ".github/workflows"], {
+        cwd: consumerRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      }),
     nodeVersion,
     platform,
     arch,
@@ -162,4 +164,47 @@ export function executionIdentity({
     imageOS: env.ImageOS ?? "",
     imageVersion: env.ImageVersion ?? "",
   })).digest("hex");
+}
+
+/**
+ * The caller's jobs that call `workflow` (`uses: …/<workflow>@…`), across every
+ * file in the caller's `.github/workflows` at `consumerRef`: a map of file to
+ * the text of each such job, comment lines dropped. What else a caller file
+ * holds (other jobs, other workflows, comments) does not change what the
+ * scoped lanes run, so a change there keeps every proof keyed on it (FUT-6459:
+ * 77 of 90 workflow commits on future-pay's main in two weeks touched no line
+ * of the job that calls the test lanes). Null when no job calls `workflow`, or
+ * a file has no top-level `jobs:`: the caller then hashes its whole tree.
+ */
+export function callerJobs({ consumerRoot = process.cwd(), consumerRef = "HEAD", workflow }) {
+  const git = (...args) => execFileSync("git", args, { cwd: consumerRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
+  const files = git("ls-tree", "-r", "--full-tree", "--name-only", consumerRef, "--", ".github/workflows")
+    .split("\n").filter((f) => /\.ya?ml$/.test(f)).sort();
+  const escaped = workflow.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const calls = new RegExp(`^\\s+uses:\\s*["']?\\S*/${escaped}@`);
+  const found = {};
+  for (const file of files) {
+    const text = git("show", `${consumerRef}:${file}`);
+    if (!text.split("\n").some((line) => calls.test(line))) continue;
+    const blocks = jobBlocks(text);
+    if (!blocks) return null;
+    const mine = blocks.filter((block) => block.some((line) => calls.test(line)));
+    if (!mine.length) return null;
+    found[file] = mine.map((block) => block.filter((line) => !/^\s*#/.test(line)).join("\n"));
+  }
+  return Object.keys(found).length ? JSON.stringify(found) : null;
+}
+
+// Each job under the top-level `jobs:` key, as its lines; null without one.
+function jobBlocks(text) {
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => /^jobs:\s*(#.*)?$/.test(line));
+  if (start < 0) return null;
+  const blocks = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^\S/.test(line)) break;
+    if (/^  [^\s#][^:]*:\s*(#.*)?$/.test(line)) blocks.push([line]);
+    else if (blocks.length) blocks.at(-1).push(line);
+  }
+  return blocks;
 }

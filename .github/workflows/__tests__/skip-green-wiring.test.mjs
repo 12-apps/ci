@@ -153,7 +153,7 @@ test("integration-skip-green is read by the two filters' policy and nowhere else
 test("a run under one policy reads what a run under the other recorded: same key, same manifest", () => {
   const key = jobs["integration-plan"].slice(jobs["integration-plan"].indexOf("- name: Key the green manifest to how this lane runs"));
   const env = [...key.slice(0, key.indexOf("run: |")).matchAll(/^\s+([A-Z_]+): \$\{\{ (.*?) \}\}$/gm)].map((m) => ({ name: m[1], expression: m[2] }));
-  assert.deepEqual(env.map((e) => e.name), ["LANE_NODE", "EXECUTION_ID", "LANE_VARS", "LANE_PRE", "LANE_CMD", "PR_NUMBER"], "every input of the key is known here; a new one must be judged for policy dependence");
+  assert.deepEqual(env.map((e) => e.name), ["LANE_NODE", "EXECUTION_ID", "LANE_VARS", "LANE_PRE", "LANE_CMD", "NEUTRAL_ENV", "PR_NUMBER"], "every input of the key is known here; a new one must be judged for policy dependence");
   const TMP = mkdtempSync(path.join(tmpdir(), "skip-green-policy-"));
   try {
     // The key step as the workflow runs it, each value a function of its own
@@ -161,7 +161,8 @@ test("a run under one policy reads what a run under the other recorded: same key
     const keyUnder = (inputs) => {
       const out = path.join(TMP, "output");
       writeFileSync(out, "");
-      const values = Object.fromEntries(env.map(({ name, expression }) => [name, `${expression}=${inputs[expression.replace("inputs.", "")] ?? "fixed"}`]));
+      // NEUTRAL_ENV holds variable names, so its probe value is the input itself.
+      const values = Object.fromEntries(env.map(({ name, expression }) => [name, name === "NEUTRAL_ENV" ? inputs["skip-green-neutral-env"] ?? "" : `${expression}=${inputs[expression.replace("inputs.", "")] ?? "fixed"}`]));
       const run = spawnSync("bash", ["-c", runBlock(source.slice(source.indexOf("\n  integration-plan:")), "Key the green manifest to how this lane runs")], { env: { PATH: process.env.PATH, ...values, GITHUB_OUTPUT: out }, encoding: "utf8" });
       assert.equal(run.status, 0, run.stderr);
       return /^value=(.+)$/m.exec(readFileSync(out, "utf8"))[1];

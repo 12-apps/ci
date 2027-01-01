@@ -75,6 +75,19 @@ for (const lane of ['unit', 'integration']) {
     assert.notEqual(execute(green, { EXECUTION_ID: 'e'.repeat(64) }).outputs.value, baseline);
     assert.equal(execute(green, { EXECUTION_ID: '' }).outputs.value, '');
   });
+  test(`${lane}: a neutral env prefix does not move the green manifest key; any other prefix does (FUT-6459)`, () => {
+    const cmd = 'CI_AFFECTED_BASE=FETCH_HEAD node scripts/ci-planned-tests.mjs';
+    const plain = execute(green, { LANE_CMD: cmd }).outputs.value;
+    assert.ok(plain);
+    assert.equal(execute(green, { LANE_CMD: cmd, NEUTRAL_ENV: 'ADMIN_VITEST_PREBUNDLE' }).outputs.value, plain, 'a neutral name with no prefix keys as before');
+    assert.equal(execute(green, { LANE_CMD: `ADMIN_VITEST_PREBUNDLE=0 ${cmd}`, NEUTRAL_ENV: 'ADMIN_VITEST_PREBUNDLE' }).outputs.value, plain);
+    assert.equal(execute(green, { LANE_CMD: `FOO=1 ADMIN_VITEST_PREBUNDLE=0 ${cmd}`, NEUTRAL_ENV: 'OTHER ADMIN_VITEST_PREBUNDLE' }).outputs.value, execute(green, { LANE_CMD: `FOO=1 ${cmd}` }).outputs.value);
+    assert.notEqual(execute(green, { LANE_CMD: `ADMIN_VITEST_PREBUNDLE=0 ${cmd}` }).outputs.value, plain, 'counterexample: not declared neutral');
+    assert.notEqual(execute(green, { LANE_CMD: `XADMIN_VITEST_PREBUNDLE=0 ${cmd}`, NEUTRAL_ENV: 'ADMIN_VITEST_PREBUNDLE' }).outputs.value, plain, 'counterexample: another name');
+    const bad = execute(green, { LANE_CMD: cmd, NEUTRAL_ENV: 'bad;name' });
+    assert.notEqual(bad.status, 0, 'a name that is not a variable name fails the step');
+    assert.equal(bad.outputs.value, undefined);
+  });
   test(`${lane}: cache identity resolves actual Node and the correct pre-command, then pins shard execution`, () => {
     const pre = lane === 'unit' ? 'pre-test-command' : 'pre-integration-command';
     assert.match(fp, new RegExp(`LANE_PRE: \\$\\{\\{ inputs\\.${pre} \\}\\}`));

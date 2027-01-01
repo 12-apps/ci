@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 
-import { executionIdentity, implementationHash, laneImplementationFiles, laneImplementationHash } from "../provenance.mjs";
+import { callerJobs, executionIdentity, implementationHash, laneImplementationFiles, laneImplementationHash } from "../provenance.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "scoped-identity-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -152,4 +152,45 @@ test("FUT-4549 + FUT-4550: the scoped identity also reads the caller's workflows
   const atHead = executionIdentity({ ...options, consumerRef: head });
   assert.notEqual(executionIdentity(options), atHead, "the checkout's workflows differ");
   assert.equal(executionIdentity({ ...options, consumerRef: head }), atHead);
+});
+
+test("FUT-6459: scoped, only the caller jobs that call the workflow count; the rest of the caller's workflows does not", () => {
+  const caller = join(root, "caller-jobs");
+  mkdirSync(join(caller, ".github/workflows"), { recursive: true });
+  const git = (...args) => execFileSync("git", args, { cwd: caller, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-q");
+  const ci = (tests, other) => `on: pull_request\njobs:\n  static:\n    runs-on: x\n    steps:\n      - run: ${other}\n  tests:\n    needs: static\n    # a comment\n    uses: 12-apps/ci/.github/workflows/tests.yml@v2\n    with:\n      unit-test-command: ${tests}\n`;
+  const commit = (path, body) => {
+    writeFileSync(join(caller, path), body);
+    git("add", ".");
+    git("-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-qm", path);
+    return git("rev-parse", "HEAD");
+  };
+  const options = { sourceRoot: central, consumerRoot: caller, env: {}, nodeVersion: "v24.1.0", platform: "linux", arch: "x64", workflow: "tests.yml" };
+  const id = (consumerRef) => executionIdentity({ ...options, consumerRef });
+  const first = id(commit(".github/workflows/ci.yml", ci("vitest", "lint")));
+  assert.equal(id(commit(".github/workflows/apk.yml", "on: push\njobs:\n  a:\n    runs-on: x\n")), first, "another workflow file");
+  assert.equal(id(commit(".github/workflows/ci.yml", ci("vitest", "lint --fix"))), first, "another job of the caller");
+  assert.equal(id(commit(".github/workflows/ci.yml", ci("vitest", "lint --fix").replace("# a comment", "# another comment"))), first, "a comment in the calling job");
+  assert.notEqual(id(commit(".github/workflows/ci.yml", ci("vitest --bail", "lint --fix"))), first, "counterexample: the calling job's inputs");
+  const whole = git("ls-tree", "-r", "--full-tree", "HEAD", "--", ".github/workflows");
+  assert.notEqual(whole, "", "fixture sanity");
+});
+
+test("FUT-6459: with no job calling the workflow, or no top-level jobs, the whole caller tree is hashed as before", () => {
+  const caller = join(root, "caller-none");
+  mkdirSync(join(caller, ".github/workflows"), { recursive: true });
+  const git = (...args) => execFileSync("git", args, { cwd: caller, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-q");
+  const commit = (path, body) => {
+    writeFileSync(join(caller, path), body);
+    git("add", ".");
+    git("-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-qm", path);
+    return git("rev-parse", "HEAD");
+  };
+  assert.equal(callerJobs({ consumerRoot: caller, consumerRef: commit(".github/workflows/ci.yml", "jobs:\n  a:\n    uses: 12-apps/ci/.github/workflows/other.yml@v2\n"), workflow: "tests.yml" }), null);
+  assert.equal(callerJobs({ consumerRoot: caller, consumerRef: commit(".github/workflows/ci.yml", "uses: 12-apps/ci/.github/workflows/tests.yml@v2\n"), workflow: "tests.yml" }), null, "a call outside any job is never narrowed");
+  const options = { sourceRoot: central, consumerRoot: caller, env: {}, nodeVersion: "v24.1.0", platform: "linux", arch: "x64", workflow: "tests.yml" };
+  const before = executionIdentity({ ...options, consumerRef: commit(".github/workflows/ci.yml", "on: push\n") });
+  assert.notEqual(executionIdentity({ ...options, consumerRef: commit(".github/workflows/apk.yml", "on: push\n") }), before, "unnarrowed, any workflow file moves it");
 });

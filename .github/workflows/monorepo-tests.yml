@@ -524,9 +524,23 @@ on:
           in the plan config — a lane with no `skipGreen` block gets no hashes
           and nothing is ever skipped). A green lane records them post-matrix
           under `green-<lane>-<key>-pr<N>-<run_id>`; the next run restores by
-          prefix. `<key>` is the lane's Node version and commands, so changing
-          HOW the lane runs invalidates every entry. Never active off a pull
+          prefix. `<key>` is the lane's Node version and commands (less any
+          `skip-green-neutral-env` prefix) and the caller jobs that call this
+          workflow, so changing HOW the lane runs invalidates every entry. Never active off a pull
           request. Empty (default) disables it.
+        type: string
+        required: false
+        default: ''
+      skip-green-neutral-env:
+        description: >-
+          Environment variable NAMES (space separated) whose `NAME=value`
+          prefix in `pre-test-command`, `unit-test-command` or
+          `integration-command` the green manifest's key ignores. For a flag
+          that changes how fast a lane runs and not what it proves, such as
+          one arm of a caller's CI experiment, so a run in the arm and the
+          next run out of it read the same manifest. A name with no such
+          prefix changes nothing, and a command without any of these names
+          keys exactly as before. Empty (default) strips nothing.
         type: string
         required: false
         default: ''
@@ -876,6 +890,7 @@ jobs:
           LANE_VARS: ${{ toJSON(vars) }}
           LANE_PRE: ${{ inputs.pre-test-command }}
           LANE_CMD: ${{ inputs.unit-test-command }}
+          NEUTRAL_ENV: ${{ inputs.skip-green-neutral-env }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -884,6 +899,13 @@ jobs:
             echo "value=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # A `NAME=value ` prefix of a neutral name is not part of HOW the lane
+          # runs (input `skip-green-neutral-env`).
+          for name in ${NEUTRAL_ENV:-}; do
+            [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::skip-green-neutral-env: '$name' is not a variable name"; exit 1; }
+            LANE_PRE="$(printf '%s' "$LANE_PRE" | sed -E "s/(^| )${name}=[^ ]+ /\\1/g")"
+            LANE_CMD="$(printf '%s' "$LANE_CMD" | sed -E "s/(^| )${name}=[^ ]+ /\\1/g")"
+          done
           key="$(printf '%s\0' ci-green-v2 "$EXECUTION_ID" "$LANE_VARS" "$LANE_NODE" "$LANE_PRE" "$LANE_CMD" | sha256sum | cut -c1-16)"
           echo "value=${key}" >> "$GITHUB_OUTPUT"
           echo "unit green manifest key prefix: green-unit-${key}-pr${PR_NUMBER:-?}-"
@@ -2203,6 +2225,7 @@ jobs:
           LANE_VARS: ${{ toJSON(vars) }}
           LANE_PRE: ${{ inputs.pre-integration-command }}
           LANE_CMD: ${{ inputs.integration-command }}
+          NEUTRAL_ENV: ${{ inputs.skip-green-neutral-env }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -2211,6 +2234,13 @@ jobs:
             echo "value=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # A `NAME=value ` prefix of a neutral name is not part of HOW the lane
+          # runs (input `skip-green-neutral-env`).
+          for name in ${NEUTRAL_ENV:-}; do
+            [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::skip-green-neutral-env: '$name' is not a variable name"; exit 1; }
+            LANE_PRE="$(printf '%s' "$LANE_PRE" | sed -E "s/(^| )${name}=[^ ]+ /\\1/g")"
+            LANE_CMD="$(printf '%s' "$LANE_CMD" | sed -E "s/(^| )${name}=[^ ]+ /\\1/g")"
+          done
           key="$(printf '%s\0' ci-green-v2 "$EXECUTION_ID" "$LANE_VARS" "$LANE_NODE" "$LANE_PRE" "$LANE_CMD" | sha256sum | cut -c1-16)"
           echo "value=${key}" >> "$GITHUB_OUTPUT"
           echo "integration green manifest key prefix: green-integration-${key}-pr${PR_NUMBER:-?}-"
