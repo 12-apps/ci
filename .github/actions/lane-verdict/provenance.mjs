@@ -172,7 +172,7 @@ export function executionIdentity({
  * the text of each such job, comment lines dropped. What else a caller file
  * holds (other jobs, other workflows, comments) does not change what the
  * scoped lanes run, so a change there keeps every proof keyed on it (FUT-6459:
- * 77 of 90 workflow commits on future-pay's main in two weeks touched no line
+ * 76 of 90 workflow commits on future-pay's main, 2026-12-15..31, touched no line
  * of the job that calls the test lanes). Null when no job calls `workflow`, or
  * a file has no top-level `jobs:`: the caller then hashes its whole tree.
  */
